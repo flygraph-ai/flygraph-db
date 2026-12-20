@@ -1,0 +1,221 @@
+use crate::crc32c::crc32c;
+
+pub const MAGIC: &[u8; 8] = b"FLYG_LOG";
+pub const HEADER_LEN: usize = 32;
+pub const MAX_FRAME_LEN: usize = 16_777_216;
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub first_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameEvent {
+    pub seq: u64,
+    pub timestamp: i64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodecError {
+    CorruptHeader,
+    BadVersion,
+    CorruptBody,
+    SeqGap,
+    ClockRewind,
+    FrameTooLarge,
+}
+
+pub fn encode_header(first_seq: u64) -> [u8; 32] {
+    let mut hdr = [0u8; 32];
+    hdr[..8].copy_from_slice(MAGIC);
+    hdr[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    hdr[16..24].copy_from_slice(&first_seq.to_le_bytes());
+    let crc = crc32c(&hdr[..28]);
+    hdr[28..32].copy_from_slice(&crc.to_le_bytes());
+    hdr
+}
+
+fn read_u32(bs: &[u8], off: usize) -> Option<u32> {
+    let slice = bs.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64(bs: &[u8], off: usize) -> Option<u64> {
+    let slice = bs.get(off..off + 8)?;
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(slice);
+    Some(u64::from_le_bytes(raw))
+}
+
+fn read_i64(bs: &[u8], off: usize) -> Option<i64> {
+    let slice = bs.get(off..off + 8)?;
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(slice);
+    Some(i64::from_le_bytes(raw))
+}
+
+pub fn decode_header(bs: &[u8]) -> Result<(Header, usize), CodecError> {
+    if bs.len() < HEADER_LEN {
+        return Err(CodecError::CorruptHeader);
+    }
+    if &bs[..8] != MAGIC {
+        return Err(CodecError::CorruptHeader);
+    }
+    let ver = read_u32(bs, 8).ok_or(CodecError::CorruptHeader)?;
+    if ver != FORMAT_VERSION {
+        return Err(CodecError::BadVersion);
+    }
+    let flags = read_u32(bs, 12).ok_or(CodecError::CorruptHeader)?;
+    if flags != 0 {
+        return Err(CodecError::CorruptHeader);
+    }
+    let first_seq = read_u64(bs, 16).ok_or(CodecError::CorruptHeader)?;
+    if first_seq == 0 {
+        return Err(CodecError::CorruptHeader);
+    }
+    let reserved = read_u32(bs, 24).ok_or(CodecError::CorruptHeader)?;
+    if reserved != 0 {
+        return Err(CodecError::CorruptHeader);
+    }
+    let crc = read_u32(bs, 28).ok_or(CodecError::CorruptHeader)?;
+    if crc != crc32c(&bs[..28]) {
+        return Err(CodecError::CorruptHeader);
+    }
+    Ok((Header { first_seq }, HEADER_LEN))
+}
+
+pub fn encode_record(seq: u64, timestamp: i64, payload: &[u8]) -> Result<Vec<u8>, CodecError> {
+    if payload.len() > u32::MAX as usize {
+        return Err(CodecError::FrameTooLarge);
+    }
+    let mut out = Vec::with_capacity(20 + payload.len());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&timestamp.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+pub fn encode_frame(events: &[FrameEvent]) -> Result<Vec<u8>, CodecError> {
+    if events.is_empty() {
+        return Err(CodecError::CorruptBody);
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&(events.len() as u32).to_le_bytes());
+    for e in events {
+        body.extend_from_slice(&encode_record(e.seq, e.timestamp, &e.payload)?);
+    }
+    if body.len() < 4 || body.len() > MAX_FRAME_LEN {
+        return Err(CodecError::FrameTooLarge);
+    }
+    let len = body.len() as u32;
+    let mut crc_src = Vec::with_capacity(4 + body.len());
+    crc_src.extend_from_slice(&len.to_le_bytes());
+    crc_src.extend_from_slice(&body);
+    let crc = crc32c(&crc_src);
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn decode_record(bs: &[u8], off: usize) -> Result<(FrameEvent, usize), CodecError> {
+    let seq = read_u64(bs, off).ok_or(CodecError::CorruptBody)?;
+    let timestamp = read_i64(bs, off + 8).ok_or(CodecError::CorruptBody)?;
+    let plen = read_u32(bs, off + 16).ok_or(CodecError::CorruptBody)? as usize;
+    let start = off + 20;
+    let end = start.checked_add(plen).ok_or(CodecError::CorruptBody)?;
+    let payload = bs.get(start..end).ok_or(CodecError::CorruptBody)?.to_vec();
+    Ok((
+        FrameEvent {
+            seq,
+            timestamp,
+            payload,
+        },
+        end,
+    ))
+}
+
+pub fn decode_frame_body(
+    body: &[u8],
+    expected_seq: u64,
+    last_ts: Option<i64>,
+) -> Result<Vec<FrameEvent>, CodecError> {
+    let count = read_u32(body, 0).ok_or(CodecError::CorruptBody)?;
+    if count == 0 {
+        return Err(CodecError::CorruptBody);
+    }
+    let mut off = 4usize;
+    let mut events = Vec::new();
+    let mut next = expected_seq;
+    let mut prev_ts = last_ts;
+    for _ in 0..count {
+        let (event, next_off) = decode_record(body, off)?;
+        if event.seq != next {
+            return Err(CodecError::SeqGap);
+        }
+        if let Some(prev) = prev_ts
+            && event.timestamp < prev
+        {
+            return Err(CodecError::ClockRewind);
+        }
+        prev_ts = Some(event.timestamp);
+        next = next.saturating_add(1);
+        events.push(event);
+        off = next_off;
+    }
+    if off != body.len() {
+        return Err(CodecError::CorruptBody);
+    }
+    Ok(events)
+}
+
+pub enum FrameRead {
+    Eof,
+    Torn,
+    Bad(CodecError),
+    Got {
+        events: Vec<FrameEvent>,
+        next: usize,
+    },
+}
+
+pub fn read_frame(bs: &[u8], off: usize, expected_seq: u64, last_ts: Option<i64>) -> FrameRead {
+    if off == bs.len() {
+        return FrameRead::Eof;
+    }
+    if off > bs.len() {
+        return FrameRead::Torn;
+    }
+    let rest = &bs[off..];
+    let Some(len) = read_u32(rest, 0) else {
+        return FrameRead::Torn;
+    };
+    let n = len as usize;
+    if !(4..=MAX_FRAME_LEN).contains(&n) {
+        return FrameRead::Torn;
+    }
+    let Some(crc) = read_u32(rest, 4) else {
+        return FrameRead::Torn;
+    };
+    if rest.len() < 8 + n {
+        return FrameRead::Torn;
+    }
+    let body = &rest[8..8 + n];
+    let mut crc_src = Vec::with_capacity(4 + n);
+    crc_src.extend_from_slice(&len.to_le_bytes());
+    crc_src.extend_from_slice(body);
+    if crc != crc32c(&crc_src) {
+        return FrameRead::Torn;
+    }
+    match decode_frame_body(body, expected_seq, last_ts) {
+        Ok(events) => FrameRead::Got {
+            events,
+            next: off + 8 + n,
+        },
+        Err(err) => FrameRead::Bad(err),
+    }
+}

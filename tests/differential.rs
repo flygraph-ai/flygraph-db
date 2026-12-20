@@ -1,0 +1,398 @@
+#[allow(clippy::cognitive_complexity)]
+mod oracle;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+use flygraph_db::{EventLog, LogError};
+use oracle::{Input, LogState, step_append_batch};
+use proptest::prelude::*;
+
+struct XorShift64 {
+    state: u64,
+}
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "-".into();
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::new();
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn lean_bin() -> &'static PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = std::env::temp_dir().join("flygraph-db-lean-trace");
+        let _ = std::fs::create_dir_all(&dir);
+        let source = dir.join("trace.lean");
+        let c_file = dir.join("trace.c");
+        let bin = dir.join("trace");
+        let spec = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/flygraph-db.lean"),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let trace = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/flygraph-db-trace.lean"),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        std::fs::write(&source, format!("{spec}\n{trace}\n")).unwrap_or_else(|e| panic!("{e:?}"));
+        let compiled = Command::new("lean")
+            .arg("--root")
+            .arg(&dir)
+            .arg("-c")
+            .arg(&c_file)
+            .arg(&source)
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let linked = Command::new("leanc")
+            .arg("-O2")
+            .arg("-o")
+            .arg(&bin)
+            .arg(&c_file)
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            linked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        bin
+    })
+}
+
+fn run_lean(input: &str) -> Vec<String> {
+    let mut child = Command::new(lean_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    {
+        let mut stdin = child.stdin.take().unwrap_or_else(|| panic!("stdin"));
+        stdin
+            .write_all(input.as_bytes())
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let output = child.wait_with_output().unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn oracle_error(err: oracle::LogError) -> &'static str {
+    match err {
+        oracle::LogError::EmptyBatch => "error EmptyBatch",
+        oracle::LogError::ClockRewind => "error ClockRewind",
+        oracle::LogError::FrameTooLarge => "error FrameTooLarge",
+        oracle::LogError::SeqGap => "error SeqGap",
+        oracle::LogError::CorruptHeader => "error CorruptHeader",
+        oracle::LogError::BadVersion => "error BadVersion",
+        oracle::LogError::CorruptBody => "error CorruptBody",
+    }
+}
+
+fn rust_error(err: LogError) -> String {
+    match err {
+        LogError::EmptyBatch => "error EmptyBatch".into(),
+        LogError::ClockRewind => "error ClockRewind".into(),
+        LogError::FrameTooLarge => "error FrameTooLarge".into(),
+        LogError::SeqGap => "error SeqGap".into(),
+        LogError::CorruptHeader => "error CorruptHeader".into(),
+        LogError::BadVersion => "error BadVersion".into(),
+        LogError::CorruptBody => "error CorruptBody".into(),
+        other => format!("error {other:?}"),
+    }
+}
+
+fn render_oracle_state(state: &LogState) -> Vec<String> {
+    let events = state.events();
+    let ts = match state.last_timestamp() {
+        Some(t) => t.to_string(),
+        None => "none".into(),
+    };
+    let mut lines = vec![format!("head {} {} {}", state.last_seq(), ts, events.len())];
+    for e in events {
+        lines.push(format!(
+            "event {} {} {}",
+            e.seq,
+            e.timestamp,
+            hex_encode(&e.payload)
+        ));
+    }
+    lines
+}
+
+fn render_log_state(log: &EventLog) -> Vec<String> {
+    let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    let ts = match log.last_timestamp() {
+        Some(t) => t.to_string(),
+        None => "none".into(),
+    };
+    let mut lines = vec![format!("head {} {} {}", log.last_seq(), ts, events.len())];
+    for e in events {
+        lines.push(format!(
+            "event {} {} {}",
+            e.id.0,
+            e.timestamp,
+            hex_encode(&e.payload)
+        ));
+    }
+    lines
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Append { ts: i64, payload: Vec<u8> },
+    Batch { inputs: Vec<(i64, Vec<u8>)> },
+    ReadAfter { after: u64, limit: usize },
+    IterAll,
+}
+
+fn op_line(op: &Op) -> String {
+    match op {
+        Op::Append { ts, payload } => format!("A {ts} {}", hex_encode(payload)),
+        Op::Batch { inputs } => {
+            let mut line = format!("B {}", inputs.len());
+            for (ts, payload) in inputs {
+                line.push_str(&format!(" {ts} {}", hex_encode(payload)));
+            }
+            line
+        }
+        Op::ReadAfter { after, limit } => format!("R {after} {limit}"),
+        Op::IterAll => "I".into(),
+    }
+}
+
+fn apply_oracle(state: &mut LogState, op: &Op) -> Vec<String> {
+    match op {
+        Op::Append { ts, payload } => {
+            let inputs = [Input {
+                timestamp: *ts,
+                payload: payload.clone(),
+            }];
+            match step_append_batch(state, &inputs) {
+                Ok(next) => {
+                    *state = next;
+                    vec![format!("ok {}", state.last_seq())]
+                }
+                Err(err) => vec![oracle_error(err).into()],
+            }
+        }
+        Op::Batch { inputs } => {
+            let mapped: Vec<Input> = inputs
+                .iter()
+                .map(|(ts, payload)| Input {
+                    timestamp: *ts,
+                    payload: payload.clone(),
+                })
+                .collect();
+            match step_append_batch(state, &mapped) {
+                Ok(next) => {
+                    let start = state.events().len();
+                    *state = next;
+                    state
+                        .events()
+                        .into_iter()
+                        .skip(start)
+                        .map(|e| format!("ok {}", e.seq))
+                        .collect()
+                }
+                Err(err) => vec![oracle_error(err).into()],
+            }
+        }
+        Op::ReadAfter { after, limit } => oracle::read_after(state, *after, *limit)
+            .into_iter()
+            .map(|e| format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload)))
+            .collect(),
+        Op::IterAll => state
+            .events()
+            .into_iter()
+            .map(|e| format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload)))
+            .collect(),
+    }
+}
+
+fn apply_log(log: &mut EventLog, op: &Op) -> Vec<String> {
+    match op {
+        Op::Append { ts, payload } => match log.append(*ts, payload) {
+            Ok(rec) => vec![format!("ok {}", rec.id.0)],
+            Err(err) => vec![rust_error(err)],
+        },
+        Op::Batch { inputs } => {
+            let refs: Vec<(i64, &[u8])> =
+                inputs.iter().map(|(ts, p)| (*ts, p.as_slice())).collect();
+            match log.append_batch(&refs) {
+                Ok(recs) => recs.into_iter().map(|r| format!("ok {}", r.id.0)).collect(),
+                Err(err) => vec![rust_error(err)],
+            }
+        }
+        Op::ReadAfter { after, limit } => log
+            .read_after(*after, *limit)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .into_iter()
+            .map(|e| {
+                format!(
+                    "event {} {} {}",
+                    e.id.0,
+                    e.timestamp,
+                    hex_encode(&e.payload)
+                )
+            })
+            .collect(),
+        Op::IterAll => log
+            .iter_all()
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .into_iter()
+            .map(|e| {
+                format!(
+                    "event {} {} {}",
+                    e.id.0,
+                    e.timestamp,
+                    hex_encode(&e.payload)
+                )
+            })
+            .collect(),
+    }
+}
+
+fn run_oracle(ops: &[Op]) -> Vec<String> {
+    let mut state = LogState::empty();
+    let mut lines = render_oracle_state(&state);
+    for op in ops {
+        lines.extend(apply_oracle(&mut state, op));
+        lines.extend(render_oracle_state(&state));
+    }
+    lines.push("end".into());
+    lines
+}
+
+fn run_log(ops: &[Op]) -> Vec<String> {
+    let mut log = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+    let mut lines = render_log_state(&log);
+    for op in ops {
+        lines.extend(apply_log(&mut log, op));
+        lines.extend(render_log_state(&log));
+    }
+    lines.push("end".into());
+    lines
+}
+
+fn lean_input(ops: &[Op]) -> String {
+    let mut out = String::from("1\n");
+    out.push_str(&format!("{}\n", ops.len()));
+    for op in ops {
+        out.push_str(&op_line(op));
+        out.push('\n');
+    }
+    out
+}
+
+fn gen_ops(rng: &mut XorShift64, n: usize) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let mut clock = 0i64;
+    for _ in 0..n {
+        match rng.next() % 6 {
+            0 | 1 => {
+                clock += (rng.next() % 3) as i64;
+                let len = (rng.next() % 8) as usize;
+                let mut payload = vec![0u8; len];
+                for b in &mut payload {
+                    *b = rng.next() as u8;
+                }
+                ops.push(Op::Append { ts: clock, payload });
+            }
+            2 => {
+                let count = (rng.next() % 3) as usize;
+                let mut inputs = Vec::new();
+                for _ in 0..count {
+                    clock += (rng.next() % 2) as i64;
+                    inputs.push((clock, vec![rng.next() as u8]));
+                }
+                ops.push(Op::Batch { inputs });
+            }
+            3 => ops.push(Op::ReadAfter {
+                after: rng.next() % 8,
+                limit: (rng.next() % 8) as usize,
+            }),
+            4 => ops.push(Op::IterAll),
+            _ => {
+                ops.push(Op::Append {
+                    ts: clock.saturating_sub(1),
+                    payload: vec![1],
+                });
+            }
+        }
+    }
+    ops
+}
+
+#[test]
+fn crc32c_test_vector() {
+    assert_eq!(flygraph_db::crc32c(b"123456789"), 0xE306_9283);
+    assert_eq!(oracle::crc32c(b"123456789"), 0xE306_9283);
+}
+
+#[test]
+fn three_way_deterministic_parity() {
+    let mut rng = XorShift64::new(0xC0FF_EE00_D15E_A5E5);
+    for _ in 0..12 {
+        let ops = gen_ops(&mut rng, 8);
+        let oracle_lines = run_oracle(&ops);
+        let log_lines = run_log(&ops);
+        let lean_lines = run_lean(&lean_input(&ops));
+        assert_eq!(oracle_lines, log_lines);
+        assert_eq!(oracle_lines, lean_lines);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+    #[test]
+    fn three_way_proptest_parity(seed in 1u64..10_000) {
+        let mut rng = XorShift64::new(seed);
+        let ops = gen_ops(&mut rng, 6);
+        let oracle_lines = run_oracle(&ops);
+        let log_lines = run_log(&ops);
+        prop_assert_eq!(oracle_lines, log_lines);
+    }
+}

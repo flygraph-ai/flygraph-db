@@ -1,0 +1,282 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::codec::{
+    CodecError, FrameEvent, FrameRead, decode_header, encode_frame, encode_header, read_frame,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventRecord {
+    pub id: EventId,
+    pub timestamp: i64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Durability {
+    Full,
+    Buffered,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogError {
+    EmptyBatch,
+    ClockRewind,
+    FrameTooLarge,
+    SeqGap,
+    CorruptHeader,
+    BadVersion,
+    CorruptBody,
+    NotFound,
+    Io(String),
+}
+
+impl From<CodecError> for LogError {
+    fn from(value: CodecError) -> Self {
+        match value {
+            CodecError::CorruptHeader => Self::CorruptHeader,
+            CodecError::BadVersion => Self::BadVersion,
+            CodecError::CorruptBody => Self::CorruptBody,
+            CodecError::SeqGap => Self::SeqGap,
+            CodecError::ClockRewind => Self::ClockRewind,
+            CodecError::FrameTooLarge => Self::FrameTooLarge,
+        }
+    }
+}
+
+fn io_err(err: std::io::Error) -> LogError {
+    LogError::Io(err.to_string())
+}
+
+enum Backend {
+    Memory,
+    Disk { file: File, _lock: File },
+}
+
+pub struct EventLog {
+    backend: Backend,
+    durability: Durability,
+    first_seq: u64,
+    events: Vec<EventRecord>,
+    bytes: Vec<u8>,
+}
+
+impl EventLog {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, LogError> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir).map_err(io_err)?;
+        Self::open_dir(dir, true)
+    }
+
+    pub fn open_existing(dir: impl AsRef<Path>) -> Result<Self, LogError> {
+        let dir = dir.as_ref();
+        if !dir.exists() {
+            return Err(LogError::NotFound);
+        }
+        Self::open_dir(dir, false)
+    }
+
+    pub fn open_in_memory() -> Result<Self, LogError> {
+        let header = encode_header(1);
+        Ok(Self {
+            backend: Backend::Memory,
+            durability: Durability::Full,
+            first_seq: 1,
+            events: Vec::new(),
+            bytes: header.to_vec(),
+        })
+    }
+
+    fn open_dir(dir: &Path, create: bool) -> Result<Self, LogError> {
+        let lock_path = dir.join("LOCK");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(io_err)?;
+        lock.lock().map_err(io_err)?;
+        let log_path = dir.join("log.fglog");
+        if !log_path.exists() {
+            if !create {
+                return Err(LogError::NotFound);
+            }
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&log_path)
+                .map_err(io_err)?;
+            file.write_all(&encode_header(1)).map_err(io_err)?;
+            file.sync_data().map_err(io_err)?;
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&log_path)
+            .map_err(io_err)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io_err)?;
+        let (first_seq, events, valid_len) = replay_active(&bytes)?;
+        if valid_len < bytes.len() {
+            file.set_len(valid_len as u64).map_err(io_err)?;
+            file.sync_data().map_err(io_err)?;
+            bytes.truncate(valid_len);
+        }
+        Ok(Self {
+            backend: Backend::Disk { file, _lock: lock },
+            durability: Durability::Full,
+            first_seq,
+            events,
+            bytes,
+        })
+    }
+
+    pub fn set_durability(&mut self, durability: Durability) {
+        self.durability = durability;
+    }
+
+    pub fn durability(&self) -> Durability {
+        self.durability
+    }
+
+    pub fn sync(&mut self) -> Result<(), LogError> {
+        match &mut self.backend {
+            Backend::Memory => Ok(()),
+            Backend::Disk { file, .. } => file.sync_data().map_err(io_err),
+        }
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.events
+            .last()
+            .map(|e| e.id.0)
+            .unwrap_or(self.first_seq.saturating_sub(1))
+    }
+
+    pub fn last_timestamp(&self) -> Option<i64> {
+        self.events.last().map(|e| e.timestamp)
+    }
+
+    pub fn append(&mut self, timestamp: i64, payload: &[u8]) -> Result<EventRecord, LogError> {
+        let mut recs = self.append_batch(&[(timestamp, payload)])?;
+        recs.pop().ok_or(LogError::EmptyBatch)
+    }
+
+    pub fn append_batch(&mut self, inputs: &[(i64, &[u8])]) -> Result<Vec<EventRecord>, LogError> {
+        if inputs.is_empty() {
+            return Err(LogError::EmptyBatch);
+        }
+        self.check_clock(inputs)?;
+        let events = self.assign_events(inputs)?;
+        let frame_events: Vec<FrameEvent> = events
+            .iter()
+            .map(|e| FrameEvent {
+                seq: e.id.0,
+                timestamp: e.timestamp,
+                payload: e.payload.clone(),
+            })
+            .collect();
+        let frame = encode_frame(&frame_events)?;
+        self.write_frame(&frame)?;
+        self.events.extend(events.iter().cloned());
+        if self.durability == Durability::Full {
+            self.sync()?;
+        }
+        Ok(events)
+    }
+
+    pub fn read_after(&self, after_seq: u64, limit: usize) -> Result<Vec<EventRecord>, LogError> {
+        Ok(self
+            .events
+            .iter()
+            .filter(|e| e.id.0 > after_seq)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    pub fn iter_all(&self) -> Result<Vec<EventRecord>, LogError> {
+        Ok(self.events.clone())
+    }
+
+    fn check_clock(&self, inputs: &[(i64, &[u8])]) -> Result<(), LogError> {
+        let mut prev = self.last_timestamp();
+        for &(ts, _) in inputs {
+            if let Some(last) = prev
+                && ts < last
+            {
+                return Err(LogError::ClockRewind);
+            }
+            prev = Some(ts);
+        }
+        Ok(())
+    }
+
+    fn assign_events(&self, inputs: &[(i64, &[u8])]) -> Result<Vec<EventRecord>, LogError> {
+        let mut next = self.last_seq().saturating_add(1);
+        let mut out = Vec::with_capacity(inputs.len());
+        for &(timestamp, payload) in inputs {
+            out.push(EventRecord {
+                id: EventId(next),
+                timestamp,
+                payload: payload.to_vec(),
+            });
+            next = next.checked_add(1).ok_or(LogError::SeqGap)?;
+        }
+        Ok(out)
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) -> Result<(), LogError> {
+        match &mut self.backend {
+            Backend::Memory => {
+                self.bytes.extend_from_slice(frame);
+                Ok(())
+            }
+            Backend::Disk { file, .. } => {
+                file.seek(SeekFrom::End(0)).map_err(io_err)?;
+                file.write_all(frame).map_err(io_err)?;
+                self.bytes.extend_from_slice(frame);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn replay_active(bytes: &[u8]) -> Result<(u64, Vec<EventRecord>, usize), LogError> {
+    let (header, mut off) = decode_header(bytes)?;
+    if header.first_seq == 0 {
+        return Err(LogError::CorruptHeader);
+    }
+    let mut expected = header.first_seq;
+    let mut last_ts = None;
+    let mut events = Vec::new();
+    loop {
+        match read_frame(bytes, off, expected, last_ts) {
+            FrameRead::Eof | FrameRead::Torn => {
+                return Ok((header.first_seq, events, off));
+            }
+            FrameRead::Bad(err) => return Err(err.into()),
+            FrameRead::Got {
+                events: batch,
+                next,
+            } => {
+                for e in &batch {
+                    last_ts = Some(e.timestamp);
+                    events.push(EventRecord {
+                        id: EventId(e.seq),
+                        timestamp: e.timestamp,
+                        payload: e.payload.clone(),
+                    });
+                }
+                expected = expected.saturating_add(batch.len() as u64);
+                off = next;
+            }
+        }
+    }
+}
