@@ -964,3 +964,212 @@ pub fn append_segments(log: &SegmentedLog, inputs: &[Input]) -> Result<Segmented
         })
     }
 }
+
+pub const MAX_SNAPSHOT_LEN: usize = 256 * 1024 * 1024;
+pub const SNAPSHOT_HEADER_LEN: usize = 32;
+pub const SNAPSHOT_TRAILER_LEN: usize = 4;
+pub const SNAPSHOT_MAGIC: &[u8; 8] = b"FLYG_SNP";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotError {
+    CorruptSnapshot,
+    Log(LogError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub through_seq: u64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotStore {
+    pub log: SegmentedLog,
+    pub snapshot: Option<Vec<u8>>,
+    pub tmp: Option<Vec<u8>>,
+}
+
+pub fn empty_snapshot_store(max_segment_bytes: usize) -> SnapshotStore {
+    SnapshotStore {
+        log: empty_segmented_log(max_segment_bytes),
+        snapshot: None,
+        tmp: None,
+    }
+}
+
+fn snapshot_header_prefix(through_seq: u64, payload_len: u32) -> Vec<u8> {
+    let mut pre = Vec::with_capacity(28);
+    pre.extend_from_slice(SNAPSHOT_MAGIC);
+    pre.extend_from_slice(&1u32.to_le_bytes());
+    pre.extend_from_slice(&0u32.to_le_bytes());
+    pre.extend_from_slice(&through_seq.to_le_bytes());
+    pre.extend_from_slice(&payload_len.to_le_bytes());
+    pre
+}
+
+pub fn encode_snapshot(snap: &Snapshot) -> Vec<u8> {
+    let payload_len = snap.payload.len() as u32;
+    let pre = snapshot_header_prefix(snap.through_seq, payload_len);
+    let mut hdr = pre.clone();
+    hdr.extend_from_slice(&crc32c(&pre).to_le_bytes());
+    let mut body = hdr;
+    body.extend_from_slice(&snap.payload);
+    let crc = crc32c(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    body
+}
+
+fn decode_snapshot_header(bs: &[u8]) -> Result<(u64, u32, &[u8]), SnapshotError> {
+    if bs.len() < SNAPSHOT_HEADER_LEN {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    let hdr = &bs[..SNAPSHOT_HEADER_LEN];
+    let rest = &bs[SNAPSHOT_HEADER_LEN..];
+    if &hdr[..8] != SNAPSHOT_MAGIC {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if ver != 1 {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    let flags = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    if flags != 0 {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    let mut seq_raw = [0u8; 8];
+    seq_raw.copy_from_slice(&hdr[16..24]);
+    let through_seq = u64::from_le_bytes(seq_raw);
+    let payload_len = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let crc = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+    if crc != crc32c(&hdr[..28]) {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    if payload_len as usize > MAX_SNAPSHOT_LEN {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    Ok((through_seq, payload_len, rest))
+}
+
+pub fn decode_snapshot(bs: &[u8]) -> Result<Snapshot, SnapshotError> {
+    let (through_seq, payload_len, rest) = decode_snapshot_header(bs)?;
+    let n = payload_len as usize;
+    if bs.len() != SNAPSHOT_HEADER_LEN + n + SNAPSHOT_TRAILER_LEN {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    if rest.len() < n + SNAPSHOT_TRAILER_LEN {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    let payload = rest[..n].to_vec();
+    let trailer = &rest[n..];
+    if trailer.len() != 4 {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    let mut body = bs[..SNAPSHOT_HEADER_LEN].to_vec();
+    body.extend_from_slice(&payload);
+    if crc != crc32c(&body) {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    Ok(Snapshot {
+        through_seq,
+        payload,
+    })
+}
+
+pub fn validate_snapshot(snap: &Snapshot, last_seq: u64) -> Result<Snapshot, SnapshotError> {
+    if snap.through_seq > last_seq {
+        Err(SnapshotError::CorruptSnapshot)
+    } else {
+        Ok(snap.clone())
+    }
+}
+
+pub fn load_snapshot(
+    snap_bytes: Option<&[u8]>,
+    last_seq: u64,
+) -> Result<Option<Snapshot>, SnapshotError> {
+    match snap_bytes {
+        None => Ok(None),
+        Some(bs) => {
+            let snap = decode_snapshot(bs)?;
+            Ok(Some(validate_snapshot(&snap, last_seq)?))
+        }
+    }
+}
+
+pub fn write_snapshot(last_seq: u64, snap: &Snapshot) -> Result<Vec<u8>, SnapshotError> {
+    if snap.through_seq > last_seq {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    if snap.payload.len() > MAX_SNAPSHOT_LEN {
+        return Err(SnapshotError::CorruptSnapshot);
+    }
+    Ok(encode_snapshot(snap))
+}
+
+pub fn save_snapshot(
+    store: &SnapshotStore,
+    through_seq: u64,
+    payload: &[u8],
+) -> Result<SnapshotStore, SnapshotError> {
+    let flat = decode_segments(&segment_files(&store.log)).map_err(SnapshotError::Log)?;
+    let bytes = write_snapshot(
+        flat.last_seq(),
+        &Snapshot {
+            through_seq,
+            payload: payload.to_vec(),
+        },
+    )?;
+    Ok(SnapshotStore {
+        log: store.log.clone(),
+        snapshot: Some(bytes),
+        tmp: None,
+    })
+}
+
+fn snapshot_acceptable(bs: &[u8], last_seq: u64) -> bool {
+    matches!(load_snapshot(Some(bs), last_seq), Ok(Some(_)))
+}
+
+pub fn repair_snapshot(snap_bytes: Option<&[u8]>, last_seq: u64) -> Option<Vec<u8>> {
+    match snap_bytes {
+        None => None,
+        Some(bs) => {
+            if snapshot_acceptable(bs, last_seq) {
+                Some(bs.to_vec())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn repair_snapshot_store(store: &SnapshotStore) -> Result<SnapshotStore, SnapshotError> {
+    let (files, _) = repair_segments(&segment_files(&store.log)).map_err(SnapshotError::Log)?;
+    let Some(active) = files.last().cloned() else {
+        return Err(SnapshotError::Log(LogError::CorruptHeader));
+    };
+    let closed = files[..files.len() - 1].to_vec();
+    let flat = decode_segments(&files).map_err(SnapshotError::Log)?;
+    Ok(SnapshotStore {
+        log: SegmentedLog {
+            closed,
+            active,
+            max_segment_bytes: store.log.max_segment_bytes,
+        },
+        snapshot: repair_snapshot(store.snapshot.as_deref(), flat.last_seq()),
+        tmp: None,
+    })
+}
+
+pub fn replay_plan(
+    files: &[SegmentFile],
+    snap_bytes: Option<&[u8]>,
+) -> Result<(Option<Snapshot>, Vec<Event>), SnapshotError> {
+    let flat = decode_segments(files).map_err(SnapshotError::Log)?;
+    let loaded = load_snapshot(snap_bytes, flat.last_seq())?;
+    let after = loaded.as_ref().map(|s| s.through_seq).unwrap_or(0);
+    let tail =
+        read_after_segments(files, after, flat.events().len()).map_err(SnapshotError::Log)?;
+    Ok((loaded, tail))
+}
