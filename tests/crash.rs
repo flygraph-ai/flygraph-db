@@ -141,6 +141,77 @@ fn empty_active_tail_opens_and_appends() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn active_seg(dir: &Path) -> PathBuf {
+    let mut seq = 1u64;
+    loop {
+        let next = dir.join("log").join(format!("{:020}.fglog", seq + 1));
+        if !next.exists() {
+            return seg(dir, seq);
+        }
+        seq += 1;
+    }
+}
+
+fn extend_active(dir: &Path, extra: usize) {
+    let path = active_seg(dir);
+    let mut bytes = fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    bytes.extend(std::iter::repeat_n(0xff, extra));
+    fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+#[test]
+fn leftover_tail_before_rotate_does_not_corrupt_closed_segment() {
+    let dir = temp_dir("crash");
+    let mut log =
+        EventLog::open_with_max_segment_bytes(&dir, 40).unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(2, b"longer-payload")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    extend_active(&dir, 18);
+    log.append(3, b"s").unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(4, b"t").unwrap_or_else(|e| panic!("{e:?}"));
+    drop(log);
+    let reopened = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let events = reopened.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2].payload, b"s");
+    drop(reopened);
+    EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn leftover_tail_retry_keeps_single_segment_clean() {
+    let dir = temp_dir("crash");
+    let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(1, b"first").unwrap_or_else(|e| panic!("{e:?}"));
+    extend_active(&dir, 18);
+    log.append(2, b"s").unwrap_or_else(|e| panic!("{e:?}"));
+    drop(log);
+    let reopened = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let events = reopened.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].payload, b"s");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_repair_leaves_tmp_in_place() {
+    let dir = temp_dir("crash");
+    let (closed, _) = write_rotated(&dir);
+    let mut bad = closed.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    fs::write(seg(&dir, 1), &bad).unwrap_or_else(|e| panic!("{e:?}"));
+    let tmp = dir.join("log").join("00000000000000000003.fglog.tmp");
+    fs::write(&tmp, b"orphan").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(matches!(EventLog::repair(&dir), Err(LogError::CorruptBody)));
+    assert!(tmp.exists());
+    let after = fs::read(seg(&dir, 1)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(after, bad);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn oversized_length_prefix_on_tiny_file_is_corrupt() {
     let dir = temp_dir("crash");

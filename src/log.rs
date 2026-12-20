@@ -71,6 +71,44 @@ pub struct EventLog {
     durability: Durability,
     max_segment_bytes: u64,
     segments: Vec<SegmentMeta>,
+    poisoned: bool,
+}
+
+trait SegmentIo: Read + Write + Seek {
+    fn truncate_to(&mut self, len: u64) -> Result<(), LogError>;
+    fn sync_store(&mut self) -> Result<(), LogError>;
+}
+
+impl SegmentIo for File {
+    fn truncate_to(&mut self, len: u64) -> Result<(), LogError> {
+        self.set_len(len).map_err(io_err)
+    }
+
+    fn sync_store(&mut self) -> Result<(), LogError> {
+        self.sync_data().map_err(io_err)
+    }
+}
+
+impl SegmentIo for Cursor<Vec<u8>> {
+    fn truncate_to(&mut self, len: u64) -> Result<(), LogError> {
+        let n = usize::try_from(len).map_err(|_| LogError::CorruptBody)?;
+        self.get_mut().truncate(n);
+        if self.position() > len {
+            self.set_position(len);
+        }
+        Ok(())
+    }
+
+    fn sync_store(&mut self) -> Result<(), LogError> {
+        Ok(())
+    }
+}
+
+fn active_io(storage: &mut Storage) -> &mut dyn SegmentIo {
+    match storage {
+        Storage::Disk { active, .. } => active,
+        Storage::Memory { active, .. } => active,
+    }
 }
 
 fn lock_io(io: &Mutex<IoState>) -> Result<std::sync::MutexGuard<'_, IoState>, LogError> {
@@ -455,6 +493,7 @@ impl EventLog {
             durability: Durability::Full,
             max_segment_bytes,
             segments: vec![empty_meta(1)],
+            poisoned: false,
         })
     }
 
@@ -502,6 +541,7 @@ impl EventLog {
             durability: Durability::Full,
             max_segment_bytes,
             segments,
+            poisoned: false,
         })
     }
 
@@ -514,7 +554,6 @@ impl EventLog {
             return Err(LogError::NotFound);
         }
         let lock = lock_dir(dir)?;
-        remove_tmp_files(&log_dir)?;
         let files = discover_segments(&log_dir)?;
         let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
             return Err(LogError::NotFound);
@@ -535,6 +574,7 @@ impl EventLog {
             active.set_len(valid_bytes).map_err(io_err)?;
             active.sync_data().map_err(io_err)?;
         }
+        remove_tmp_files(&log_dir)?;
         let events_kept = segments.iter().map(|seg| seg.events_kept).sum();
         drop(lock);
         Ok(RepairReport {
@@ -553,6 +593,7 @@ impl EventLog {
     }
 
     pub fn sync(&mut self) -> Result<(), LogError> {
+        self.check_poisoned()?;
         let mut io = lock_io(&self.io)?;
         sync_active(&mut io.storage)
     }
@@ -571,6 +612,7 @@ impl EventLog {
     }
 
     pub fn append_batch(&mut self, inputs: &[(i64, &[u8])]) -> Result<Vec<EventRecord>, LogError> {
+        self.check_poisoned()?;
         if inputs.is_empty() {
             return Err(LogError::EmptyBatch);
         }
@@ -632,31 +674,27 @@ impl EventLog {
         } else {
             0
         };
-        let mut expected = seek_seq(first_seq, &self.segments[index].entries, start);
-        let mut last_ts = seek_ts(
+        let expected = seek_seq(first_seq, &self.segments[index].entries, start);
+        let last_ts = seek_ts(
             prev_last_ts(&self.segments, index),
             &self.segments[index].entries,
             start,
         );
-        let total_entries = self.segments[index].entries.len();
-        for offset in start..total_entries {
-            let entry = self.segments[index].entries[offset];
-            let batch = read_segment_frame(
-                io,
-                index,
-                self.segments.len(),
-                first_seq,
-                &entry,
+        decode_segment_entries(
+            io,
+            index,
+            self.segments.len(),
+            first_seq,
+            DecodeWalk {
+                entries: &self.segments[index].entries,
+                start,
                 expected,
                 last_ts,
-            )?;
-            expected = batch.last().and_then(|event| event.seq.checked_add(1));
-            last_ts = batch.last().map(|event| event.timestamp).or(last_ts);
-            if take_after(out, batch, after, limit) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+                after,
+                limit,
+            },
+            out,
+        )
     }
 
     fn check_clock(&self, inputs: &[(i64, &[u8])]) -> Result<(), LogError> {
@@ -694,7 +732,9 @@ impl EventLog {
             active.next_seq,
         );
         let next_seq = active.next_seq;
+        let current_offset = active.write_offset;
         let mut io = lock_io(&self.io)?;
+        truncate_active(&mut io.storage, current_offset)?;
         if rotate {
             let next = next_seq.ok_or(LogError::SeqGap)?;
             if durability == Durability::Full {
@@ -708,38 +748,42 @@ impl EventLog {
             .last()
             .map(|seg| seg.write_offset)
             .ok_or(LogError::CorruptBody)?;
-        write_active(&mut io.storage, offset, frame)?;
-        if durability == Durability::Full {
-            sync_active(&mut io.storage)?;
+        match write_and_sync(&mut io.storage, offset, frame, durability) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if truncate_active(&mut io.storage, offset).is_err() {
+                    self.poisoned = true;
+                }
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     fn commit_events(&mut self, events: &[EventRecord], byte_len: u64) {
         let Some(active) = self.segments.last_mut() else {
             return;
         };
-        let framed: Vec<FrameEvent> = events
-            .iter()
-            .map(|rec| FrameEvent {
-                seq: rec.id.0,
-                timestamp: rec.timestamp,
-                payload: Vec::new(),
-            })
-            .collect();
         if active.first_ts.is_none() {
-            active.first_ts = framed.first().map(|event| event.timestamp);
+            active.first_ts = events.first().map(|event| event.timestamp);
         }
         active
             .entries
-            .push(mk_entry(&framed, active.write_offset, byte_len));
-        active.next_seq = framed.last().and_then(|event| event.seq.checked_add(1));
-        active.last_ts = framed
+            .push(mk_record_entry(events, active.write_offset, byte_len));
+        active.next_seq = events.last().and_then(|event| event.id.0.checked_add(1));
+        active.last_ts = events
             .last()
             .map(|event| event.timestamp)
             .or(active.last_ts);
-        active.events_kept = active.events_kept.saturating_add(framed.len());
+        active.events_kept = active.events_kept.saturating_add(events.len());
         active.write_offset = active.write_offset.saturating_add(byte_len);
+    }
+
+    fn check_poisoned(&self) -> Result<(), LogError> {
+        if self.poisoned {
+            Err(LogError::Io(String::from("poisoned handle")))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -771,26 +815,52 @@ fn records_from(start: u64, inputs: &[(i64, &[u8])]) -> Vec<EventRecord> {
     out
 }
 
-fn sync_active(storage: &mut Storage) -> Result<(), LogError> {
-    match storage {
-        Storage::Disk { active, .. } => active.sync_data().map_err(io_err),
-        Storage::Memory { .. } => Ok(()),
+fn mk_record_entry(events: &[EventRecord], offset: u64, byte_len: u64) -> FrameEntry {
+    match (events.first(), events.last()) {
+        (Some(first), Some(last)) => FrameEntry {
+            first_seq: first.id.0,
+            last_seq: last.id.0,
+            last_ts: last.timestamp,
+            offset,
+            byte_len,
+        },
+        _ => FrameEntry {
+            first_seq: 0,
+            last_seq: 0,
+            last_ts: 0,
+            offset,
+            byte_len,
+        },
     }
 }
 
+fn sync_active(storage: &mut Storage) -> Result<(), LogError> {
+    active_io(storage).sync_store()
+}
+
+fn truncate_active(storage: &mut Storage, len: u64) -> Result<(), LogError> {
+    active_io(storage).truncate_to(len)
+}
+
 fn write_active(storage: &mut Storage, offset: u64, frame: &[u8]) -> Result<(), LogError> {
-    match storage {
-        Storage::Disk { active, .. } => {
-            active.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-            active.write_all(frame).map_err(io_err)?;
-            Ok(())
-        }
-        Storage::Memory { active, .. } => {
-            active.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-            active.write_all(frame).map_err(io_err)?;
-            Ok(())
-        }
+    let io = active_io(storage);
+    io.truncate_to(offset)?;
+    io.seek(SeekFrom::Start(offset)).map_err(io_err)?;
+    io.write_all(frame).map_err(io_err)?;
+    Ok(())
+}
+
+fn write_and_sync(
+    storage: &mut Storage,
+    offset: u64,
+    frame: &[u8],
+    durability: Durability,
+) -> Result<(), LogError> {
+    write_active(storage, offset, frame)?;
+    if durability == Durability::Full {
+        sync_active(storage)?;
     }
+    Ok(())
 }
 
 fn rotate_storage(storage: &mut Storage, next: u64) -> Result<(), LogError> {
@@ -809,32 +879,59 @@ fn rotate_storage(storage: &mut Storage, next: u64) -> Result<(), LogError> {
     }
 }
 
-fn read_segment_frame(
+struct DecodeWalk<'a> {
+    entries: &'a [FrameEntry],
+    start: usize,
+    expected: Option<u64>,
+    last_ts: Option<i64>,
+    after: Option<u64>,
+    limit: usize,
+}
+
+fn decode_entries<T: Read + Seek>(
+    reader: &mut T,
+    scratch: &mut Vec<u8>,
+    walk: DecodeWalk<'_>,
+    out: &mut Vec<EventRecord>,
+) -> Result<bool, LogError> {
+    let mut expected = walk.expected;
+    let mut last_ts = walk.last_ts;
+    for entry in walk.entries.iter().skip(walk.start) {
+        let batch = read_exact_frame(reader, scratch, entry, expected, last_ts)?;
+        expected = batch.last().and_then(|event| event.seq.checked_add(1));
+        last_ts = batch.last().map(|event| event.timestamp).or(last_ts);
+        if take_after(out, batch, walk.after, walk.limit) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn decode_segment_entries(
     io: &mut IoState,
     index: usize,
     total: usize,
     seq: u64,
-    entry: &FrameEntry,
-    expected: Option<u64>,
-    last_ts: Option<i64>,
-) -> Result<Vec<FrameEvent>, LogError> {
+    walk: DecodeWalk<'_>,
+    out: &mut Vec<EventRecord>,
+) -> Result<bool, LogError> {
     let IoState { storage, scratch } = io;
     match storage {
         Storage::Disk { log_dir, active } => {
             if index + 1 == total {
-                read_exact_frame(active, scratch, entry, expected, last_ts)
+                decode_entries(active, scratch, walk, out)
             } else {
                 let mut file = File::open(segment_path(log_dir, seq)).map_err(io_err)?;
-                read_exact_frame(&mut file, scratch, entry, expected, last_ts)
+                decode_entries(&mut file, scratch, walk, out)
             }
         }
         Storage::Memory { closed, active } => {
             if index + 1 == total {
-                read_exact_frame(active, scratch, entry, expected, last_ts)
+                decode_entries(active, scratch, walk, out)
             } else {
                 let bytes = closed.get(index).ok_or(LogError::CorruptBody)?;
                 let mut cursor = Cursor::new(bytes.as_slice());
-                read_exact_frame(&mut cursor, scratch, entry, expected, last_ts)
+                decode_entries(&mut cursor, scratch, walk, out)
             }
         }
     }
