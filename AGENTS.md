@@ -15,7 +15,6 @@
 
 ## Workflow
 Lean first, then Oracle, then Tests, then Implementation. One component at a time.
-Keep PRs small, focused, and simple.
 
 ## Verification
 ```

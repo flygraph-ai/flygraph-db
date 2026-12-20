@@ -1,3 +1,5 @@
+#[path = "common/mod.rs"]
+mod common;
 #[allow(clippy::cognitive_complexity)]
 mod oracle;
 
@@ -7,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use flygraph_db::{EventLog, LogError};
-use oracle::{Input, LogState, step_append_batch};
+use oracle::{Event, Input, LogState, SegmentMode, step_append_batch};
 use proptest::prelude::*;
 
 struct XorShift64 {
@@ -373,6 +375,52 @@ fn crc32c_test_vector() {
 }
 
 #[test]
+fn oracle_decode_roundtrip_and_max_bounds() {
+    let mut state = LogState::empty();
+    state = step_append_batch(
+        &state,
+        &[Input {
+            timestamp: 1,
+            payload: b"a".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let bytes = oracle::encode_segment(&state);
+    let decoded =
+        oracle::decode_segment(SegmentMode::Active, &bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(decoded, state);
+
+    let max_state = LogState {
+        first_seq: u64::MAX,
+        batches: vec![vec![Event {
+            seq: u64::MAX,
+            timestamp: 1,
+            payload: b"max".to_vec(),
+        }]],
+    };
+    let max_bytes = oracle::encode_segment(&max_state);
+    let reopened =
+        oracle::decode_segment(SegmentMode::Active, &max_bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(reopened, max_state);
+
+    let mut wrap = oracle::encode_header(u64::MAX);
+    wrap.extend_from_slice(&oracle::encode_frame(&[
+        Event {
+            seq: u64::MAX,
+            timestamp: 1,
+            payload: b"a".to_vec(),
+        },
+        Event {
+            seq: 0,
+            timestamp: 2,
+            payload: b"b".to_vec(),
+        },
+    ]));
+    let err = oracle::decode_segment(SegmentMode::Closed, &wrap);
+    assert!(matches!(err, Err(oracle::LogError::SeqGap)));
+}
+
+#[test]
 fn three_way_deterministic_parity() {
     let mut rng = XorShift64::new(0xC0FF_EE00_D15E_A5E5);
     for _ in 0..12 {
@@ -385,18 +433,8 @@ fn three_way_deterministic_parity() {
     }
 }
 
-fn temp_dir(tag: &str) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{e:?}"))
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("flygraph-db-diff-{tag}-{nanos}"));
-    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    dir
-}
-
 fn apply_disk(ops: &[Op]) -> Vec<String> {
-    let dir = temp_dir("disk");
+    let dir = common::temp_dir("disk");
     {
         let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
         for op in ops {
@@ -435,7 +473,7 @@ proptest! {
 
 #[test]
 fn disk_truncate_recovers_prefix() {
-    let dir = temp_dir("trunc");
+    let dir = common::temp_dir("trunc");
     {
         let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
         log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));

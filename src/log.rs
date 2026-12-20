@@ -52,13 +52,13 @@ fn io_err(err: std::io::Error) -> LogError {
     LogError::Io(err.to_string())
 }
 
-enum Backend {
-    Memory,
-    Disk { file: File, _lock: File },
+struct DiskFiles {
+    file: File,
+    _lock: File,
 }
 
 pub struct EventLog {
-    backend: Backend,
+    disk: Option<DiskFiles>,
     durability: Durability,
     first_seq: u64,
     events: Vec<EventRecord>,
@@ -81,7 +81,7 @@ impl EventLog {
 
     pub fn open_in_memory() -> Result<Self, LogError> {
         Ok(Self {
-            backend: Backend::Memory,
+            disk: None,
             durability: Durability::Full,
             first_seq: 1,
             events: Vec::new(),
@@ -90,18 +90,24 @@ impl EventLog {
 
     fn create_header(dir: &Path, log_path: &Path) -> Result<(), LogError> {
         let tmp = dir.join("log.fglog.tmp");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(io_err)?;
-        file.write_all(&encode_header(1)).map_err(io_err)?;
-        file.sync_data().map_err(io_err)?;
-        fs::rename(&tmp, log_path).map_err(io_err)?;
-        File::open(dir).and_then(|d| d.sync_all()).map_err(io_err)?;
-        Ok(())
+        let result = (|| {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(io_err)?;
+            file.write_all(&encode_header(1)).map_err(io_err)?;
+            file.sync_data().map_err(io_err)?;
+            fs::rename(&tmp, log_path).map_err(io_err)?;
+            File::open(dir).and_then(|d| d.sync_all()).map_err(io_err)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     fn open_dir(dir: &Path, create: bool) -> Result<Self, LogError> {
@@ -135,7 +141,7 @@ impl EventLog {
             bytes.truncate(valid_len);
         }
         Ok(Self {
-            backend: Backend::Disk { file, _lock: lock },
+            disk: Some(DiskFiles { file, _lock: lock }),
             durability: Durability::Full,
             first_seq,
             events,
@@ -151,9 +157,9 @@ impl EventLog {
     }
 
     pub fn sync(&mut self) -> Result<(), LogError> {
-        match &mut self.backend {
-            Backend::Memory => Ok(()),
-            Backend::Disk { file, .. } => file.sync_data().map_err(io_err),
+        match &mut self.disk {
+            Some(disk) => disk.file.sync_data().map_err(io_err),
+            None => Ok(()),
         }
     }
 
@@ -223,10 +229,16 @@ impl EventLog {
         Ok(())
     }
 
+    fn next_seq(&self) -> Option<u64> {
+        match self.events.last() {
+            Some(e) => e.id.0.checked_add(1),
+            None => Some(self.first_seq),
+        }
+    }
+
     fn assign_events(&self, inputs: &[(i64, &[u8])]) -> Result<Vec<EventRecord>, LogError> {
-        let mut next = match self.events.last() {
-            Some(e) => e.id.0.checked_add(1).ok_or(LogError::SeqGap)?,
-            None => self.first_seq,
+        let Some(mut next) = self.next_seq() else {
+            return Err(LogError::SeqGap);
         };
         let mut out = Vec::with_capacity(inputs.len());
         for (i, &(timestamp, payload)) in inputs.iter().enumerate() {
@@ -243,13 +255,13 @@ impl EventLog {
     }
 
     fn write_frame(&mut self, frame: &[u8]) -> Result<(), LogError> {
-        match &mut self.backend {
-            Backend::Memory => Ok(()),
-            Backend::Disk { file, .. } => {
-                file.seek(SeekFrom::End(0)).map_err(io_err)?;
-                file.write_all(frame).map_err(io_err)?;
+        match &mut self.disk {
+            Some(disk) => {
+                disk.file.seek(SeekFrom::End(0)).map_err(io_err)?;
+                disk.file.write_all(frame).map_err(io_err)?;
                 Ok(())
             }
+            None => Ok(()),
         }
     }
 }
@@ -259,7 +271,7 @@ fn replay_active(bytes: &[u8]) -> Result<(u64, Vec<EventRecord>, usize), LogErro
     if header.first_seq == 0 {
         return Err(LogError::CorruptHeader);
     }
-    let mut expected = header.first_seq;
+    let mut expected = Some(header.first_seq);
     let mut last_ts = None;
     let mut events = Vec::new();
     loop {
@@ -280,9 +292,7 @@ fn replay_active(bytes: &[u8]) -> Result<(u64, Vec<EventRecord>, usize), LogErro
                         payload: e.payload.clone(),
                     });
                 }
-                expected = expected
-                    .checked_add(batch.len() as u64)
-                    .ok_or(LogError::SeqGap)?;
+                expected = batch.last().and_then(|e| e.seq.checked_add(1));
                 off = next;
             }
         }

@@ -28,8 +28,8 @@ fn main() {
             *b = xorshift64(&mut seed) as u8;
         }
         let _ = decode_header(&bytes);
-        let _ = read_frame(&bytes, 0, 1, None);
-        match read_frame(&bytes, 0, 1, None) {
+        let _ = read_frame(&bytes, 0, Some(1), None);
+        match read_frame(&bytes, 0, Some(1), None) {
             FrameRead::Got { .. } | FrameRead::Eof | FrameRead::Torn | FrameRead::Bad(_) => {}
         }
         let path: PathBuf = dir.join(format!("case-{i}"));

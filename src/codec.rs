@@ -150,7 +150,7 @@ fn decode_record(bs: &[u8], off: usize) -> Result<(FrameEvent, usize), CodecErro
 
 pub fn decode_frame_body(
     body: &[u8],
-    expected_seq: u64,
+    expected_seq: Option<u64>,
     last_ts: Option<i64>,
 ) -> Result<Vec<FrameEvent>, CodecError> {
     let count = read_u32(body, 0).ok_or(CodecError::CorruptBody)?;
@@ -167,10 +167,12 @@ pub fn decode_frame_body(
     if off != body.len() {
         return Err(CodecError::CorruptBody);
     }
-    if expected_seq == 0 {
+    let Some(mut next) = expected_seq else {
+        return Err(CodecError::SeqGap);
+    };
+    if next == 0 {
         return Err(CodecError::SeqGap);
     }
-    let mut next = expected_seq;
     for (i, event) in events.iter().enumerate() {
         if event.seq != next {
             return Err(CodecError::SeqGap);
@@ -201,7 +203,12 @@ pub enum FrameRead {
     },
 }
 
-pub fn read_frame(bs: &[u8], off: usize, expected_seq: u64, last_ts: Option<i64>) -> FrameRead {
+pub fn read_frame(
+    bs: &[u8],
+    off: usize,
+    expected_seq: Option<u64>,
+    last_ts: Option<i64>,
+) -> FrameRead {
     if off == bs.len() {
         return FrameRead::Eof;
     }

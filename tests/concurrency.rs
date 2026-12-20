@@ -1,20 +1,12 @@
+#[path = "common/mod.rs"]
+mod common;
+
 use std::env;
 use std::fs;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use common::temp_dir;
 use flygraph_db::EventLog;
-
-fn temp_dir() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{e:?}"))
-        .as_nanos();
-    let dir = env::temp_dir().join(format!("flygraph-db-conc-{nanos}"));
-    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    dir
-}
 
 #[test]
 fn multiprocess_lock_serializes_appends() {
@@ -27,7 +19,7 @@ fn multiprocess_lock_serializes_appends() {
         }
         return;
     }
-    let dir = temp_dir();
+    let dir = temp_dir("conc");
     {
         let _ = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
     }

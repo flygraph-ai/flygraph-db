@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogError {
     EmptyBatch,
@@ -186,23 +184,29 @@ fn timestamps_ok(last: Option<i64>, stamps: &[i64]) -> bool {
     true
 }
 
-fn seqs_ok(expected: u64, events: &[Event]) -> bool {
-    if expected == 0 {
+fn seqs_ok(expected: Option<u64>, events: &[Event]) -> bool {
+    let Some(mut next) = expected else {
+        return events.is_empty();
+    };
+    if next == 0 {
         return false;
     }
-    let mut next = expected;
     for (i, e) in events.iter().enumerate() {
         if e.seq != next {
             return false;
         }
         if i + 1 < events.len() {
-            if next == u64::MAX {
+            let Some(succ) = next.checked_add(1) else {
                 return false;
-            }
-            next += 1;
+            };
+            next = succ;
         }
     }
     true
+}
+
+fn next_seq_after(events: &[Event]) -> Option<u64> {
+    events.last().and_then(|e| e.seq.checked_add(1))
 }
 
 fn frame_body(events: &[Event]) -> Vec<u8> {
@@ -226,7 +230,7 @@ pub fn encode_frame(events: &[Event]) -> Vec<u8> {
 }
 
 fn decode_frame_body(
-    expected_seq: u64,
+    expected_seq: Option<u64>,
     last_ts: Option<i64>,
     body: &[u8],
 ) -> Result<Vec<Event>, LogError> {
@@ -261,7 +265,7 @@ enum FrameRead<'a> {
     Got(Vec<Event>, &'a [u8]),
 }
 
-fn read_frame<'a>(expected_seq: u64, last_ts: Option<i64>, bs: &'a [u8]) -> FrameRead<'a> {
+fn read_frame<'a>(expected_seq: Option<u64>, last_ts: Option<i64>, bs: &'a [u8]) -> FrameRead<'a> {
     if bs.is_empty() {
         return FrameRead::Eof;
     }
@@ -300,7 +304,7 @@ pub fn decode_segment(mode: SegmentMode, bs: &[u8]) -> Result<LogState, LogError
     if header.first_seq == 0 {
         return Err(LogError::CorruptHeader);
     }
-    let mut expected = header.first_seq;
+    let mut expected = Some(header.first_seq);
     let mut last_ts = None;
     let mut batches = Vec::new();
     loop {
@@ -317,7 +321,7 @@ pub fn decode_segment(mode: SegmentMode, bs: &[u8]) -> Result<LogState, LogError
             }
             FrameRead::Bad(err) => return Err(err),
             FrameRead::Got(events, next) => {
-                expected = expected.checked_add(events.len() as u64).unwrap_or(0);
+                expected = next_seq_after(&events);
                 last_ts = last_ts_after(last_ts, &events);
                 batches.push(events);
                 rest = next;

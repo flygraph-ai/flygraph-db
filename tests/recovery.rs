@@ -1,18 +1,11 @@
+#[path = "common/mod.rs"]
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use common::temp_dir;
 use flygraph_db::{EventLog, LogError};
-
-fn temp_dir() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{e:?}"))
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("flygraph-db-recovery-{nanos}"));
-    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    dir
-}
 
 fn write_sample(dir: &PathBuf) -> Vec<u8> {
     let mut log = EventLog::open(dir).unwrap_or_else(|e| panic!("{e:?}"));
@@ -26,14 +19,14 @@ fn write_sample(dir: &PathBuf) -> Vec<u8> {
 
 #[test]
 fn truncation_recovers_batch_aligned_prefix() {
-    let dir = temp_dir();
+    let dir = temp_dir("recovery");
     let original = write_sample(&dir);
     let baseline = {
         let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
         log.iter_all().unwrap_or_else(|e| panic!("{e:?}"))
     };
     for k in 0..=original.len() {
-        let case = temp_dir();
+        let case = temp_dir("recovery");
         fs::write(case.join("log.fglog"), &original[..k]).unwrap_or_else(|e| panic!("{e:?}"));
         let opened = EventLog::open_existing(&case);
         if k < 32 {
@@ -59,7 +52,7 @@ fn truncation_recovers_batch_aligned_prefix() {
 
 #[test]
 fn bit_flip_does_not_invent_events() {
-    let dir = temp_dir();
+    let dir = temp_dir("recovery");
     let original = write_sample(&dir);
     let baseline = {
         let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
@@ -68,7 +61,7 @@ fn bit_flip_does_not_invent_events() {
     for i in 0..original.len() {
         let mut flipped = original.clone();
         flipped[i] ^= 0x01;
-        let case = temp_dir();
+        let case = temp_dir("recovery");
         fs::write(case.join("log.fglog"), &flipped).unwrap_or_else(|e| panic!("{e:?}"));
         match EventLog::open_existing(&case) {
             Ok(log) => {
@@ -91,7 +84,7 @@ fn bit_flip_does_not_invent_events() {
 
 #[test]
 fn bad_header_does_not_mutate() {
-    let dir = temp_dir();
+    let dir = temp_dir("recovery");
     let original = write_sample(&dir);
     let mut bad = original.clone();
     bad[0] ^= 0xFF;
