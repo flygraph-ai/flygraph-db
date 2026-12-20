@@ -58,7 +58,7 @@ fn lean_bin() -> &'static PathBuf {
         let c_file = dir.join("trace.c");
         let bin = dir.join("trace");
         let lean_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/lean");
-        for name in ["EventLog.lean", "Index.lean", "Trace.lean"] {
+        for name in ["EventLog.lean", "Index.lean", "Segments.lean", "Trace.lean"] {
             let src =
                 std::fs::read_to_string(lean_dir.join(name)).unwrap_or_else(|e| panic!("{e:?}"));
             std::fs::write(dir.join(name), src).unwrap_or_else(|e| panic!("{e:?}"));
@@ -96,6 +96,23 @@ fn lean_bin() -> &'static PathBuf {
             "{}",
             String::from_utf8_lossy(&index.stderr)
         );
+        let segments_c = dir.join("Segments.c");
+        let segments = Command::new("lean")
+            .env("LEAN_PATH", &dir)
+            .arg("--root")
+            .arg(&dir)
+            .arg("-o")
+            .arg(dir.join("Segments.olean"))
+            .arg("-c")
+            .arg(&segments_c)
+            .arg(dir.join("Segments.lean"))
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            segments.status.success(),
+            "{}",
+            String::from_utf8_lossy(&segments.stderr)
+        );
         let compiled = Command::new("lean")
             .env("LEAN_PATH", &dir)
             .arg("--root")
@@ -116,6 +133,7 @@ fn lean_bin() -> &'static PathBuf {
             .arg(&bin)
             .arg(&event_c)
             .arg(&index_c)
+            .arg(&segments_c)
             .arg(&c_file)
             .output()
             .unwrap_or_else(|e| panic!("{e:?}"));
@@ -767,4 +785,208 @@ fn memory_and_disk_max_seq_indexed_reads() {
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(after[0].id.0, u64::MAX);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn segmented_oracle_rotate_and_read() {
+    let mut log = oracle::empty_segmented_log(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    log.max_segment_bytes = 40;
+    log = oracle::append_segments(
+        &log,
+        &[Input {
+            timestamp: 1,
+            payload: b"a".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    log = oracle::append_segments(
+        &log,
+        &[Input {
+            timestamp: 2,
+            payload: b"b".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let files = oracle::segment_files(&log);
+    let decoded = oracle::decode_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(decoded.events().len(), 2);
+    let opened = oracle::open_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(oracle::find_segment(&opened, 1), 1);
+    let rows = oracle::read_after_segments(&files, 0, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rows.len(), 2);
+    let _ = oracle::segmented_read_after(&opened, 0, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    let _ = oracle::segment_file_name(1);
+    let repaired = oracle::repair_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(repaired.0.len(), 2);
+    let flat = oracle::decode_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+    let rotated = oracle::rotate(&log, &flat).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rotated.closed.len(), 2);
+}
+
+fn render_segmented(log: &oracle::SegmentedLog) -> Vec<String> {
+    match oracle::decode_segments(&oracle::segment_files(log)) {
+        Err(err) => vec![oracle_error(err).to_string()],
+        Ok(state) => {
+            let events = state.events();
+            let ts = match state.last_timestamp() {
+                Some(t) => t.to_string(),
+                None => "none".into(),
+            };
+            let mut lines = vec![format!("head {} {} {}", state.last_seq(), ts, events.len())];
+            for e in events {
+                lines.push(format!(
+                    "event {} {} {}",
+                    e.seq,
+                    e.timestamp,
+                    hex_encode(&e.payload)
+                ));
+            }
+            lines
+        }
+    }
+}
+
+fn parse_hex_payload(hex: &str) -> Vec<u8> {
+    if hex == "-" {
+        return Vec::new();
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or_else(|e| panic!("{e:?}")))
+        .collect()
+}
+
+fn apply_segmented_append(log: &mut oracle::SegmentedLog, ts: &str, hex: &str) -> String {
+    match oracle::append_segments(
+        log,
+        &[Input {
+            timestamp: ts.parse().unwrap_or_else(|e| panic!("{e:?}")),
+            payload: parse_hex_payload(hex),
+        }],
+    ) {
+        Ok(next) => {
+            *log = next;
+            let state = oracle::decode_segments(&oracle::segment_files(log))
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            format!("ok {}", state.last_seq())
+        }
+        Err(err) => oracle_error(err).to_string(),
+    }
+}
+
+fn apply_segmented_rotate(log: &mut oracle::SegmentedLog) -> String {
+    match oracle::decode_segments(&oracle::segment_files(log)) {
+        Err(err) => oracle_error(err).to_string(),
+        Ok(flat) => match oracle::rotate(log, &flat) {
+            Ok(next) => {
+                *log = next;
+                "ok rotate".into()
+            }
+            Err(err) => oracle_error(err).to_string(),
+        },
+    }
+}
+
+fn apply_segmented_read(log: &oracle::SegmentedLog, after: &str, limit: &str) -> Vec<String> {
+    match oracle::read_after_segments(
+        &oracle::segment_files(log),
+        after.parse().unwrap_or_else(|e| panic!("{e:?}")),
+        limit.parse().unwrap_or_else(|e| panic!("{e:?}")),
+    ) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|e| format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload)))
+            .collect(),
+        Err(err) => vec![oracle_error(err).to_string()],
+    }
+}
+
+fn apply_segmented_iter(log: &oracle::SegmentedLog) -> Vec<String> {
+    match oracle::decode_segments(&oracle::segment_files(log)) {
+        Ok(state) => state
+            .events()
+            .into_iter()
+            .map(|e| format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload)))
+            .collect(),
+        Err(err) => vec![oracle_error(err).to_string()],
+    }
+}
+
+fn apply_segmented_truncate(log: &mut oracle::SegmentedLog, k: &str) -> String {
+    let keep: usize = k.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    let mut trimmed = log.active.clone();
+    trimmed.bytes.truncate(keep);
+    let mut files = log.closed.clone();
+    files.push(trimmed.clone());
+    match oracle::open_segments(&files) {
+        Ok(_) => {
+            log.active = trimmed;
+            "ok truncate".into()
+        }
+        Err(err) => oracle_error(err).to_string(),
+    }
+}
+
+fn apply_segmented_repair(log: &mut oracle::SegmentedLog, k: &str) -> String {
+    let keep: usize = k.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    let mut trimmed = log.active.clone();
+    trimmed.bytes.truncate(keep);
+    let mut files = log.closed.clone();
+    files.push(trimmed);
+    match oracle::repair_segments(&files) {
+        Ok((repaired, _)) => {
+            if let Some(active) = repaired.last() {
+                log.closed = repaired[..repaired.len() - 1].to_vec();
+                log.active = active.clone();
+                "ok repair".into()
+            } else {
+                "error CorruptHeader".into()
+            }
+        }
+        Err(err) => oracle_error(err).to_string(),
+    }
+}
+
+fn apply_segmented_line(log: &mut oracle::SegmentedLog, line: &str) -> Vec<String> {
+    let parts: Vec<&str> = line.split(' ').collect();
+    match parts.as_slice() {
+        ["M", n] => {
+            log.max_segment_bytes = n.parse().unwrap_or_else(|e| panic!("{e:?}"));
+            vec!["ok max".into()]
+        }
+        ["A", ts, hex] => vec![apply_segmented_append(log, ts, hex)],
+        ["X"] => vec![apply_segmented_rotate(log)],
+        ["R", after, limit] => apply_segmented_read(log, after, limit),
+        ["I"] => apply_segmented_iter(log),
+        ["T", k] => vec![apply_segmented_truncate(log, k)],
+        ["P", k] => vec![apply_segmented_repair(log, k)],
+        _ => panic!("bad script line {line}"),
+    }
+}
+
+fn run_segmented_oracle(script: &[&str]) -> Vec<String> {
+    let mut log = oracle::empty_segmented_log(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    let mut lines = render_segmented(&log);
+    for line in script {
+        lines.extend(apply_segmented_line(&mut log, line));
+        lines.extend(render_segmented(&log));
+    }
+    lines.push("end".into());
+    lines
+}
+
+#[test]
+fn segmented_lean_oracle_rotate_setmax_and_repair() {
+    let script = [
+        "M 40", "A 1 61", "A 2 62", "X", "A 3 63", "R 0 8", "I", "T 32", "P 32", "R 1 8",
+    ];
+    let mut input = String::from("1\n");
+    input.push_str(&format!("{}\n", script.len()));
+    for line in script {
+        input.push_str(line);
+        input.push('\n');
+    }
+    let lean_lines = run_lean(&input);
+    let oracle_lines = run_segmented_oracle(&script);
+    assert_eq!(lean_lines, oracle_lines);
 }
