@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[allow(clippy::cognitive_complexity)]
 mod oracle;
 

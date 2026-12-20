@@ -2,10 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCES: [&str; 4] = [
+const SOURCES: [&str; 5] = [
     include_str!("lean/EventLog.lean"),
     include_str!("lean/Index.lean"),
     include_str!("lean/Segments.lean"),
+    include_str!("lean/Snapshot.lean"),
     include_str!("lean/Trace.lean"),
 ];
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -27,7 +28,13 @@ fn repo_root() -> PathBuf {
 }
 
 fn compile_modules(dir: &Path) {
-    for name in ["EventLog.lean", "Index.lean", "Segments.lean", "Trace.lean"] {
+    for name in [
+        "EventLog.lean",
+        "Index.lean",
+        "Segments.lean",
+        "Snapshot.lean",
+        "Trace.lean",
+    ] {
         let src = repo_root().join("tests/lean").join(name);
         let text = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{e:?}"));
         fs::write(dir.join(name), text).unwrap_or_else(|e| panic!("{e:?}"));
@@ -72,6 +79,20 @@ fn compile_modules(dir: &Path) {
         segments.status.success(),
         "{}",
         String::from_utf8_lossy(&segments.stderr)
+    );
+    let snapshot = Command::new("lean")
+        .env("LEAN_PATH", dir)
+        .arg("--root")
+        .arg(dir)
+        .arg("-o")
+        .arg(dir.join("Snapshot.olean"))
+        .arg(dir.join("Snapshot.lean"))
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        snapshot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&snapshot.stderr)
     );
 }
 
@@ -297,7 +318,7 @@ fn theorem_names() -> Vec<String> {
 }
 
 fn assert_standard_axioms(names: &[String]) {
-    let mut source = String::from("import Segments\n");
+    let mut source = String::from("import Snapshot\n");
     for name in names {
         source.push_str(&format!("#print axioms EventLogSpec.{name}\n"));
     }

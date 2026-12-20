@@ -1,4 +1,4 @@
-import Segments
+import Snapshot
 
 namespace EventLogSpec
 
@@ -25,6 +25,10 @@ def renderError : LogError → String
   | .corruptHeader => "error CorruptHeader"
   | .badVersion => "error BadVersion"
   | .corruptBody => "error CorruptBody"
+
+def renderSnapshotError : SnapshotError → String
+  | .corruptSnapshot => "error CorruptSnapshot"
+  | .log err => renderError err
 
 def renderTs : Option Int64 → String
   | none => "none"
@@ -67,6 +71,9 @@ inductive TraceOp where
   | repair (k : Nat)
   | rotate
   | setMax (n : Nat)
+  | saveSnapshot (throughSeq : UInt64) (payload : Bytes)
+  | loadSnapshot
+  | corruptSnapshot (k : Nat)
 
 def logicalState (log : SegmentedLog) : Except LogError LogState :=
   decodeSegments (segmentFiles log)
@@ -76,74 +83,99 @@ def renderLog (log : SegmentedLog) : List String :=
   | .error e => [renderError e]
   | .ok s => renderState s
 
-def applyOp (log : SegmentedLog) : TraceOp → List String × SegmentedLog
+def renderStore (store : SnapshotStore) : List String :=
+  renderLog store.log
+
+def applyOp (store : SnapshotStore) : TraceOp → List String × SnapshotStore
   | .append ts payload =>
-    match appendSegments log [{ timestamp := ts, payload }] with
-    | .error e => ([renderError e], log)
+    match appendSegments store.log [{ timestamp := ts, payload }] with
+    | .error e => ([renderError e], store)
     | .ok log' =>
       match logicalState log' with
-      | .error e => ([renderError e], log)
+      | .error e => ([renderError e], store)
       | .ok s =>
         match s.events.getLast? with
-        | some ev => ([s!"ok {ev.seq.toNat}"], log')
-        | none => (["error CorruptBody"], log)
+        | some ev => ([s!"ok {ev.seq.toNat}"], { store with log := log' })
+        | none => (["error CorruptBody"], store)
   | .batch inputs =>
-    match logicalState log with
-    | .error e => ([renderError e], log)
+    match logicalState store.log with
+    | .error e => ([renderError e], store)
     | .ok before =>
-      match appendSegments log inputs with
-      | .error e => ([renderError e], log)
+      match appendSegments store.log inputs with
+      | .error e => ([renderError e], store)
       | .ok log' =>
         match logicalState log' with
-        | .error e => ([renderError e], log)
+        | .error e => ([renderError e], store)
         | .ok after =>
           let added := after.events.drop before.events.length
-          (added.map (fun ev => s!"ok {ev.seq.toNat}"), log')
+          (added.map (fun ev => s!"ok {ev.seq.toNat}"), { store with log := log' })
   | .readAfter after limit =>
-    match readAfterSegments (segmentFiles log) after limit with
-    | .error e => ([renderError e], log)
-    | .ok rows => (rows.map renderEvent, log)
+    match readAfterSegments (segmentFiles store.log) after limit with
+    | .error e => ([renderError e], store)
+    | .ok rows => (rows.map renderEvent, store)
   | .iterAll =>
-    match logicalState log with
-    | .error e => ([renderError e], log)
-    | .ok s => (s.events.map renderEvent, log)
+    match logicalState store.log with
+    | .error e => ([renderError e], store)
+    | .ok s => (s.events.map renderEvent, store)
   | .reopen =>
-    match openSegments (segmentFiles log) with
-    | .error e => ([renderError e], log)
-    | .ok _ => (["ok reopen"], log)
+    match openSegments (segmentFiles store.log) with
+    | .error e => ([renderError e], store)
+    | .ok _ => (["ok reopen"], store)
   | .truncate k =>
-    let trimmed := { log.active with bytes := log.active.bytes.take k }
-    match openSegments (log.closed ++ [trimmed]) with
-    | .error e => ([renderError e], log)
-    | .ok _ => (["ok truncate"], { log with active := trimmed })
+    let trimmed := { store.log.active with bytes := store.log.active.bytes.take k }
+    match openSegments (store.log.closed ++ [trimmed]) with
+    | .error e => ([renderError e], store)
+    | .ok _ => (["ok truncate"], { store with log := { store.log with active := trimmed } })
   | .repair k =>
-    let trimmed := { log.active with bytes := log.active.bytes.take k }
-    match repairSegments (log.closed ++ [trimmed]) with
-    | .error e => ([renderError e], log)
+    let trimmed := { store.log.active with bytes := store.log.active.bytes.take k }
+    match repairSegments (store.log.closed ++ [trimmed]) with
+    | .error e => ([renderError e], store)
     | .ok (files, _) =>
       match files.getLast? with
-      | none => (["error CorruptHeader"], log)
+      | none => (["error CorruptHeader"], store)
       | some active =>
-        (["ok repair"], { log with closed := files.dropLast, active })
+        let log := { store.log with closed := files.dropLast, active }
+        match decodeSegments files with
+        | .error e => ([renderError e], store)
+        | .ok flat =>
+          (["ok repair"],
+            { store with
+              log
+              snapshot := repairSnapshot store.snapshot flat.lastSeq
+              tmp := none })
   | .rotate =>
-    match logicalState log with
-    | .error e => ([renderError e], log)
+    match logicalState store.log with
+    | .error e => ([renderError e], store)
     | .ok flat =>
-      match rotate log flat with
-      | .error e => ([renderError e], log)
-      | .ok log' => (["ok rotate"], log')
+      match rotate store.log flat with
+      | .error e => ([renderError e], store)
+      | .ok log' => (["ok rotate"], { store with log := log' })
   | .setMax n =>
-    (["ok max"], { log with maxSegmentBytes := n })
+    (["ok max"], { store with log := { store.log with maxSegmentBytes := n } })
+  | .saveSnapshot throughSeq payload =>
+    match saveSnapshot store throughSeq payload with
+    | .error err => ([renderSnapshotError err], store)
+    | .ok store' => ([s!"ok snapshot {throughSeq.toNat}"], store')
+  | .loadSnapshot =>
+    match replayPlan (storeFiles store) store.snapshot with
+    | .error err => ([renderSnapshotError err], store)
+    | .ok (none, tail) => ("ok none" :: tail.map renderEvent, store)
+    | .ok (some snap, tail) =>
+      (s!"snapshot {snap.throughSeq.toNat} {bytesHex snap.payload}" :: tail.map renderEvent, store)
+  | .corruptSnapshot k =>
+    match store.snapshot with
+    | none => (["error CorruptSnapshot"], store)
+    | some bs => (["ok corrupt"], { store with snapshot := some (bs.take k) })
 
-def traceFrom (log : SegmentedLog) : List TraceOp → List String
+def traceFrom (store : SnapshotStore) : List TraceOp → List String
   | [] => ["end"]
   | op :: rest =>
-    let (lines, log') := applyOp log op
-    lines ++ renderLog log' ++ traceFrom log' rest
+    let (lines, store') := applyOp store op
+    lines ++ renderStore store' ++ traceFrom store' rest
 
 def trace (ops : List TraceOp) : List String :=
-  let log := emptySegmentedLog defaultMaxSegmentBytes
-  renderLog log ++ traceFrom log ops
+  let store := emptySnapshotStore defaultMaxSegmentBytes
+  renderStore store ++ traceFrom store ops
 
 def parseNat (s : String) : Option Nat :=
   s.toNat?
@@ -190,6 +222,15 @@ def parseOp (line : String) : Option TraceOp :=
   | ["M", n] =>
     match parseNat n with
     | some v => some (.setMax v)
+    | none => none
+  | ["S", seq, hex] =>
+    match parseNat seq, parseHexBytes hex.toList with
+    | some n, some payload => some (.saveSnapshot (UInt64.ofNat n) payload)
+    | _, _ => none
+  | ["L"] => some .loadSnapshot
+  | ["C", k] =>
+    match parseNat k with
+    | some n => some (.corruptSnapshot n)
     | none => none
   | _ => none
 

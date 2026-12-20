@@ -58,7 +58,13 @@ fn lean_bin() -> &'static PathBuf {
         let c_file = dir.join("trace.c");
         let bin = dir.join("trace");
         let lean_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/lean");
-        for name in ["EventLog.lean", "Index.lean", "Segments.lean", "Trace.lean"] {
+        for name in [
+            "EventLog.lean",
+            "Index.lean",
+            "Segments.lean",
+            "Snapshot.lean",
+            "Trace.lean",
+        ] {
             let src =
                 std::fs::read_to_string(lean_dir.join(name)).unwrap_or_else(|e| panic!("{e:?}"));
             std::fs::write(dir.join(name), src).unwrap_or_else(|e| panic!("{e:?}"));
@@ -113,6 +119,23 @@ fn lean_bin() -> &'static PathBuf {
             "{}",
             String::from_utf8_lossy(&segments.stderr)
         );
+        let snapshot_c = dir.join("Snapshot.c");
+        let snapshot = Command::new("lean")
+            .env("LEAN_PATH", &dir)
+            .arg("--root")
+            .arg(&dir)
+            .arg("-o")
+            .arg(dir.join("Snapshot.olean"))
+            .arg("-c")
+            .arg(&snapshot_c)
+            .arg(dir.join("Snapshot.lean"))
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            snapshot.status.success(),
+            "{}",
+            String::from_utf8_lossy(&snapshot.stderr)
+        );
         let compiled = Command::new("lean")
             .env("LEAN_PATH", &dir)
             .arg("--root")
@@ -134,6 +157,7 @@ fn lean_bin() -> &'static PathBuf {
             .arg(&event_c)
             .arg(&index_c)
             .arg(&segments_c)
+            .arg(&snapshot_c)
             .arg(&c_file)
             .output()
             .unwrap_or_else(|e| panic!("{e:?}"));
@@ -180,6 +204,13 @@ fn oracle_error(err: oracle::LogError) -> &'static str {
         oracle::LogError::CorruptHeader => "error CorruptHeader",
         oracle::LogError::BadVersion => "error BadVersion",
         oracle::LogError::CorruptBody => "error CorruptBody",
+    }
+}
+
+fn snapshot_error(err: oracle::SnapshotError) -> String {
+    match err {
+        oracle::SnapshotError::CorruptSnapshot => "error CorruptSnapshot".into(),
+        oracle::SnapshotError::Log(inner) => oracle_error(inner).into(),
     }
 }
 
@@ -968,6 +999,120 @@ fn run_segmented_oracle(script: &[&str]) -> Vec<String> {
     lines
 }
 
+fn apply_snapshot_save(store: &mut oracle::SnapshotStore, seq: &str, hex: &str) -> String {
+    match oracle::save_snapshot(
+        store,
+        seq.parse().unwrap_or_else(|e| panic!("{e:?}")),
+        &parse_hex_payload(hex),
+    ) {
+        Ok(next) => {
+            *store = next;
+            format!("ok snapshot {seq}")
+        }
+        Err(err) => snapshot_error(err),
+    }
+}
+
+fn apply_snapshot_load(store: &oracle::SnapshotStore) -> Vec<String> {
+    match oracle::replay_plan(
+        &oracle::segment_files(&store.log),
+        store.snapshot.as_deref(),
+    ) {
+        Ok((None, tail)) => {
+            let mut lines = vec!["ok none".into()];
+            lines
+                .extend(tail.into_iter().map(|e| {
+                    format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload))
+                }));
+            lines
+        }
+        Ok((Some(snap), tail)) => {
+            let mut lines = vec![format!(
+                "snapshot {} {}",
+                snap.through_seq,
+                hex_encode(&snap.payload)
+            )];
+            lines
+                .extend(tail.into_iter().map(|e| {
+                    format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload))
+                }));
+            lines
+        }
+        Err(err) => vec![snapshot_error(err)],
+    }
+}
+
+fn apply_snapshot_corrupt(store: &mut oracle::SnapshotStore, k: &str) -> String {
+    let keep: usize = k.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    match store.snapshot.as_mut() {
+        None => "error CorruptSnapshot".into(),
+        Some(bytes) => {
+            bytes.truncate(keep);
+            "ok corrupt".into()
+        }
+    }
+}
+
+fn apply_snapshot_repair(store: &mut oracle::SnapshotStore, k: &str) -> String {
+    let keep: usize = k.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    let mut trimmed = store.log.active.clone();
+    trimmed.bytes.truncate(keep);
+    let mut files = store.log.closed.clone();
+    files.push(trimmed);
+    match oracle::repair_segments(&files) {
+        Ok((repaired, _)) => {
+            if let Some(active) = repaired.last() {
+                store.log.closed = repaired[..repaired.len() - 1].to_vec();
+                store.log.active = active.clone();
+                match oracle::decode_segments(&repaired) {
+                    Ok(flat) => {
+                        store.snapshot =
+                            oracle::repair_snapshot(store.snapshot.as_deref(), flat.last_seq());
+                        store.tmp = None;
+                        "ok repair".into()
+                    }
+                    Err(err) => oracle_error(err).to_string(),
+                }
+            } else {
+                "error CorruptHeader".into()
+            }
+        }
+        Err(err) => oracle_error(err).to_string(),
+    }
+}
+
+fn apply_snapshot_line(store: &mut oracle::SnapshotStore, line: &str) -> Vec<String> {
+    let parts: Vec<&str> = line.split(' ').collect();
+    match parts.as_slice() {
+        ["S", seq, hex] => vec![apply_snapshot_save(store, seq, hex)],
+        ["L"] => apply_snapshot_load(store),
+        ["C", k] => vec![apply_snapshot_corrupt(store, k)],
+        ["P", k] => vec![apply_snapshot_repair(store, k)],
+        _ => apply_segmented_line(&mut store.log, line),
+    }
+}
+
+fn run_snapshot_oracle(script: &[&str]) -> Vec<String> {
+    let mut store = oracle::empty_snapshot_store(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    let mut lines = render_segmented(&store.log);
+    for line in script {
+        lines.extend(apply_snapshot_line(&mut store, line));
+        lines.extend(render_segmented(&store.log));
+    }
+    lines.push("end".into());
+    lines
+}
+
+fn lean_script(script: &[&str]) -> String {
+    let mut input = String::from("1\n");
+    input.push_str(&format!("{}\n", script.len()));
+    for line in script {
+        input.push_str(line);
+        input.push('\n');
+    }
+    input
+}
+
 #[test]
 fn segmented_lean_oracle_rotate_setmax_and_repair() {
     let script = [
@@ -1096,5 +1241,196 @@ proptest! {
         let (memory_lines, disk_lines, oracle_lines) = drive_small_max(seed);
         prop_assert_eq!(&memory_lines, &oracle_lines);
         prop_assert_eq!(&disk_lines, &oracle_lines);
+    }
+}
+
+fn sample_snapshot(through_seq: u64, payload: &[u8]) -> oracle::Snapshot {
+    oracle::Snapshot {
+        through_seq,
+        payload: payload.to_vec(),
+    }
+}
+
+#[test]
+fn snapshot_oracle_roundtrip_and_zero() {
+    let empty = sample_snapshot(0, b"");
+    let bytes = oracle::encode_snapshot(&empty);
+    assert_eq!(bytes.len(), 36);
+    let decoded = oracle::decode_snapshot(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(decoded, empty);
+    let snap = sample_snapshot(2, b"ab");
+    let encoded = oracle::encode_snapshot(&snap);
+    let round = oracle::decode_snapshot(&encoded).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(round, snap);
+    assert_eq!(oracle::MAX_SNAPSHOT_LEN, 256 * 1024 * 1024);
+}
+
+fn assert_decode_err(bytes: &[u8]) {
+    assert!(oracle::decode_snapshot(bytes).is_err());
+}
+
+#[test]
+fn snapshot_oracle_rejects_corruption_and_ahead() {
+    let snap = sample_snapshot(1, b"xy");
+    let bytes = oracle::encode_snapshot(&snap);
+    assert_decode_err(&bytes[..bytes.len() - 1]);
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_decode_err(&trailing);
+    let mut magic = bytes.clone();
+    magic[0] ^= 1;
+    assert_decode_err(&magic);
+    let mut version = bytes.clone();
+    version[8] = 2;
+    assert_decode_err(&version);
+    let mut flags = bytes.clone();
+    flags[12] = 1;
+    assert_decode_err(&flags);
+    let mut header_crc = bytes.clone();
+    header_crc[28] ^= 1;
+    assert_decode_err(&header_crc);
+    let mut payload_crc = bytes.clone();
+    let last = payload_crc.len() - 1;
+    payload_crc[last] ^= 1;
+    assert_decode_err(&payload_crc);
+    let ahead = sample_snapshot(3, b"z");
+    let ahead_bytes = oracle::encode_snapshot(&ahead);
+    assert!(matches!(
+        oracle::load_snapshot(Some(&ahead_bytes), 2),
+        Err(oracle::SnapshotError::CorruptSnapshot)
+    ));
+    assert!(matches!(
+        oracle::write_snapshot(2, &ahead),
+        Err(oracle::SnapshotError::CorruptSnapshot)
+    ));
+    assert_eq!(
+        oracle::load_snapshot(None, 0).unwrap_or_else(|e| panic!("{e:?}")),
+        None
+    );
+    let store = oracle::empty_snapshot_store(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    let repaired = oracle::repair_snapshot_store(&store).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(repaired.snapshot.is_none());
+    assert!(repaired.tmp.is_none());
+}
+
+fn fold_payloads(events: &[oracle::Event]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for event in events {
+        out.extend_from_slice(&event.payload);
+    }
+    out
+}
+
+#[test]
+fn snapshot_oracle_tail_fold_equivalence() {
+    let mut log = oracle::empty_segmented_log(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    for (ts, payload) in [(1, b"a".as_slice()), (2, b"b"), (3, b"c")] {
+        log = oracle::append_segments(
+            &log,
+            &[Input {
+                timestamp: ts,
+                payload: payload.to_vec(),
+            }],
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let files = oracle::segment_files(&log);
+    let flat = oracle::decode_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+    let prefix: Vec<_> = flat.events().into_iter().filter(|e| e.seq <= 1).collect();
+    let folded = fold_payloads(&prefix);
+    let store = oracle::save_snapshot(
+        &oracle::SnapshotStore {
+            log: log.clone(),
+            snapshot: None,
+            tmp: None,
+        },
+        1,
+        &folded,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let (loaded, tail) =
+        oracle::replay_plan(&files, store.snapshot.as_deref()).unwrap_or_else(|e| panic!("{e:?}"));
+    let snap = loaded.unwrap_or_else(|| panic!("snapshot"));
+    let mut replayed = snap.payload.clone();
+    replayed.extend_from_slice(&fold_payloads(&tail));
+    assert_eq!(replayed, fold_payloads(&flat.events()));
+}
+
+#[test]
+fn snapshot_lean_oracle_save_load_corrupt() {
+    let script = [
+        "A 1 61",
+        "A 2 62",
+        "S 0 -",
+        "L",
+        "S 1 61",
+        "L",
+        "S 3 00",
+        "C 10",
+        "L",
+        "P 32",
+        "L",
+        "A 3 63",
+        "S 3 616263",
+        "L",
+    ];
+    let lean_lines = run_lean(&lean_script(&script));
+    let oracle_lines = run_snapshot_oracle(&script);
+    assert_eq!(lean_lines, oracle_lines);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+    #[test]
+    fn snapshot_proptest_roundtrip(through in 0u64..32, payload in proptest::collection::vec(any::<u8>(), 0..24)) {
+        let snap = sample_snapshot(through, &payload);
+        let bytes = oracle::encode_snapshot(&snap);
+        let decoded = oracle::decode_snapshot(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
+        prop_assert_eq!(decoded, snap);
+        let mut torn = bytes.clone();
+        torn.truncate(bytes.len().saturating_sub(1));
+        prop_assert!(oracle::decode_snapshot(&torn).is_err());
+        let mut extra = bytes;
+        extra.push(7);
+        prop_assert!(oracle::decode_snapshot(&extra).is_err());
+    }
+
+    #[test]
+    fn snapshot_proptest_fold(seed in 1u64..2_000) {
+        let mut rng = XorShift64::new(seed);
+        let mut log = oracle::empty_segmented_log(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+        let n = 1 + (rng.next() % 4) as usize;
+        for i in 0..n {
+            log = oracle::append_segments(
+                &log,
+                &[Input {
+                    timestamp: (i as i64) + 1,
+                    payload: vec![rng.next() as u8],
+                }],
+            )
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        }
+        let files = oracle::segment_files(&log);
+        let flat = oracle::decode_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+        let through = rng.next() % (flat.last_seq() + 1);
+        let prefix: Vec<_> = flat.events().into_iter().filter(|e| e.seq <= through).collect();
+        let folded = fold_payloads(&prefix);
+        let store = oracle::save_snapshot(
+            &oracle::SnapshotStore {
+                log,
+                snapshot: None,
+                tmp: None,
+            },
+            through,
+            &folded,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let (loaded, tail) =
+            oracle::replay_plan(&files, store.snapshot.as_deref()).unwrap_or_else(|e| panic!("{e:?}"));
+        let snap = loaded.unwrap_or_else(|| panic!("snapshot"));
+        let mut replayed = snap.payload;
+        replayed.extend_from_slice(&fold_payloads(&tail));
+        prop_assert_eq!(replayed, fold_payloads(&flat.events()));
+        prop_assert_eq!(snap.through_seq, through);
     }
 }
