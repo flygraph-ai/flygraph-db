@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use flygraph_db::{EventLog, FrameRead, decode_header, read_frame};
+use flygraph_db::EventLog;
 
 fn xorshift64(state: &mut u64) -> u64 {
     let mut x = *state;
@@ -27,16 +27,30 @@ fn main() {
         for b in &mut bytes {
             *b = xorshift64(&mut seed) as u8;
         }
-        let _ = decode_header(&bytes);
-        let _ = read_frame(&bytes, 0, Some(1), None);
-        match read_frame(&bytes, 0, Some(1), None) {
-            FrameRead::Got { .. } | FrameRead::Eof | FrameRead::Torn | FrameRead::Bad(_) => {}
-        }
         let path: PathBuf = dir.join(format!("case-{i}"));
         let _ = fs::create_dir_all(&path);
         let _ = fs::write(path.join("log.fglog"), &bytes);
-        let _ = EventLog::open_existing(&path);
+        if let Ok(log) = EventLog::open_existing(&path) {
+            let _ = log.iter_all();
+            let _ = log.read_after(0, 8);
+        } else {
+            let _ = EventLog::repair(&path);
+            if let Ok(mut log) = EventLog::open_existing(&path) {
+                let ts = log.last_timestamp().unwrap_or(0);
+                let _ = log.append(ts, b"fuzz");
+                let _ = log.read_after(0, 8);
+            }
+        }
         let _ = fs::remove_dir_all(&path);
+    }
+    let live = dir.join("live");
+    let _ = fs::create_dir_all(&live);
+    if let Ok(mut log) = EventLog::open(&live) {
+        for i in 0..iters.min(32) {
+            let _ = log.append(i as i64, &[i as u8]);
+            let _ = log.read_after(i / 2, 4);
+        }
+        let _ = log.iter_all();
     }
     let _ = fs::remove_dir_all(&dir);
 }
