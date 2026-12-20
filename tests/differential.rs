@@ -411,7 +411,6 @@ fn gen_ops(rng: &mut XorShift64, n: usize) -> Vec<Op> {
 
 #[test]
 fn crc32c_test_vector() {
-    assert_eq!(flygraph_db::crc32c(b"123456789"), 0xE306_9283);
     assert_eq!(oracle::crc32c(b"123456789"), 0xE306_9283);
 }
 
@@ -668,4 +667,104 @@ fn indexed_read_seeks_and_stops_at_limit() {
     );
     let visited = oracle::indexed_read_after(&skip_last, &idx, 0, 8);
     assert!(matches!(visited, Err(oracle::LogError::CorruptBody)));
+}
+
+fn frame_starts(bytes: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut off = 32usize;
+    while off + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap_or([0; 4])) as usize;
+        starts.push(off);
+        off += 8 + len;
+    }
+    starts
+}
+
+fn write_three(dir: &std::path::Path) {
+    let mut log = EventLog::open(dir).unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(2, b"b").unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(3, b"c").unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+fn max_header() -> [u8; 32] {
+    let mut hdr = [0u8; 32];
+    hdr[..8].copy_from_slice(b"FLYG_LOG");
+    hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+    hdr[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+    let crc = oracle::crc32c(&hdr[..28]);
+    hdr[28..32].copy_from_slice(&crc.to_le_bytes());
+    hdr
+}
+
+#[test]
+fn disk_read_after_seeks_and_stops_at_limit() {
+    let dir = tempdir::temp_dir("seek");
+    write_three(&dir);
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let skipped = log.read_after(1, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(skipped.len(), 2);
+    assert_eq!(skipped[0].payload, b"b");
+    let limited = log.read_after(0, 1).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].payload, b"a");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disk_post_open_corruption_skips_unvisited_frames() {
+    let dir = tempdir::temp_dir("corrupt");
+    write_three(&dir);
+    let path = dir.join("log.fglog");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    let starts = frame_starts(&bytes);
+    assert_eq!(starts.len(), 3);
+    let mut skip_first = bytes.clone();
+    skip_first[starts[0]] ^= 1;
+    std::fs::write(&path, &skip_first).unwrap_or_else(|e| panic!("{e:?}"));
+    let opened = EventLog::open_existing(&dir);
+    assert!(matches!(opened, Err(LogError::CorruptBody)));
+    std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    std::fs::write(&path, &skip_first).unwrap_or_else(|e| panic!("{e:?}"));
+    let skipped = log.read_after(1, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(skipped[0].payload, b"b");
+    let visited = log.read_after(0, 8);
+    assert!(matches!(visited, Err(LogError::CorruptBody)));
+    drop(log);
+    std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut skip_last = bytes.clone();
+    skip_last[starts[2]] ^= 1;
+    std::fs::write(&path, &skip_last).unwrap_or_else(|e| panic!("{e:?}"));
+    let limited = log.read_after(0, 1).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(limited[0].payload, b"a");
+    let visited = log.iter_all();
+    assert!(matches!(visited, Err(LogError::CorruptBody)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_and_disk_max_seq_indexed_reads() {
+    let mut memory = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+    let _ = memory.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    let rows = memory.read_after(0, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rows.len(), 1);
+    let dir = tempdir::temp_dir("max");
+    std::fs::write(dir.join("log.fglog"), max_header()).unwrap_or_else(|e| panic!("{e:?}"));
+    {
+        let mut log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let rec = log.append(1, b"max").unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(rec.id.0, u64::MAX);
+        let err = log.append(2, b"overflow");
+        assert!(matches!(err, Err(LogError::SeqGap)));
+    }
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let all = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(all[0].id.0, u64::MAX);
+    let after = log
+        .read_after(u64::MAX - 1, 4)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(after[0].id.0, u64::MAX);
+    let _ = std::fs::remove_dir_all(&dir);
 }

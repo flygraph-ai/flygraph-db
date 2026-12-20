@@ -244,3 +244,145 @@ pub fn read_frame(
         Err(err) => FrameRead::Bad(err),
     }
 }
+
+pub enum StreamFrame {
+    Eof,
+    Torn,
+    Bad(CodecError),
+    Got {
+        events: Vec<FrameEvent>,
+        byte_len: usize,
+    },
+}
+
+pub fn fill<R: std::io::Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(n)
+}
+
+pub fn read_frame_from<R: std::io::Read>(
+    r: &mut R,
+    scratch: &mut Vec<u8>,
+    expected_seq: Option<u64>,
+    last_ts: Option<i64>,
+) -> std::io::Result<StreamFrame> {
+    let mut prefix = [0u8; 8];
+    let n = fill(r, &mut prefix)?;
+    if n == 0 {
+        return Ok(StreamFrame::Eof);
+    }
+    if n < 8 {
+        return Ok(StreamFrame::Torn);
+    }
+    let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+    if !(4..=MAX_FRAME_LEN).contains(&len) {
+        return Ok(StreamFrame::Torn);
+    }
+    scratch.clear();
+    scratch.extend_from_slice(&prefix);
+    scratch.resize(8 + len, 0);
+    let got = fill(r, &mut scratch[8..])?;
+    if got < len {
+        return Ok(StreamFrame::Torn);
+    }
+    Ok(match read_frame(scratch, 0, expected_seq, last_ts) {
+        FrameRead::Eof => StreamFrame::Eof,
+        FrameRead::Torn => StreamFrame::Torn,
+        FrameRead::Bad(err) => StreamFrame::Bad(err),
+        FrameRead::Got { events, next } => StreamFrame::Got {
+            events,
+            byte_len: next,
+        },
+    })
+}
+
+pub fn decode_exact_frame(
+    scratch: &[u8],
+    expected_seq: Option<u64>,
+    last_ts: Option<i64>,
+) -> Result<Vec<FrameEvent>, CodecError> {
+    match read_frame(scratch, 0, expected_seq, last_ts) {
+        FrameRead::Got { events, next } if next == scratch.len() => Ok(events),
+        FrameRead::Bad(err) => Err(err),
+        _ => Err(CodecError::CorruptBody),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodecError, FrameEvent, decode_frame_body, encode_frame};
+
+    fn record(seq: u64, timestamp: i64, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&timestamp.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn decode_prefers_corrupt_body_over_clock_or_seq() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&record(1, 5, b"a"));
+        body.extend_from_slice(&record(2, 4, b"b")[..10]);
+        let err = decode_frame_body(&body, Some(1), Some(5));
+        assert_eq!(err, Err(CodecError::CorruptBody));
+
+        let mut gap = Vec::new();
+        gap.extend_from_slice(&2u32.to_le_bytes());
+        gap.extend_from_slice(&record(1, 5, b"a"));
+        gap.extend_from_slice(&record(3, 6, b"b"));
+        let err = decode_frame_body(&gap, Some(1), Some(5));
+        assert_eq!(err, Err(CodecError::SeqGap));
+    }
+
+    #[test]
+    fn duplicate_max_frame_is_rejected() {
+        let events = [
+            FrameEvent {
+                seq: u64::MAX,
+                timestamp: 1,
+                payload: b"a".to_vec(),
+            },
+            FrameEvent {
+                seq: u64::MAX,
+                timestamp: 2,
+                payload: b"b".to_vec(),
+            },
+        ];
+        let frame = encode_frame(&events).unwrap_or_else(|e| panic!("{e:?}"));
+        let body = &frame[8..];
+        let err = decode_frame_body(body, Some(u64::MAX), None);
+        assert!(matches!(err, Err(CodecError::SeqGap)));
+    }
+
+    #[test]
+    fn wrap_max_then_zero_frame_is_rejected() {
+        let events = [
+            FrameEvent {
+                seq: u64::MAX,
+                timestamp: 1,
+                payload: b"a".to_vec(),
+            },
+            FrameEvent {
+                seq: 0,
+                timestamp: 2,
+                payload: b"b".to_vec(),
+            },
+        ];
+        let frame = encode_frame(&events).unwrap_or_else(|e| panic!("{e:?}"));
+        let body = &frame[8..];
+        let err = decode_frame_body(body, Some(u64::MAX), None);
+        assert!(matches!(err, Err(CodecError::SeqGap)));
+    }
+}

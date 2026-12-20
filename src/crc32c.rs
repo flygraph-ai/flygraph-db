@@ -34,3 +34,13 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     }
     crc ^ 0xFFFF_FFFF
 }
+
+#[cfg(test)]
+mod tests {
+    use super::crc32c;
+
+    #[test]
+    fn crc32c_test_vector() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    }
+}
