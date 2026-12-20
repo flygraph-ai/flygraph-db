@@ -942,22 +942,12 @@ fn append_active_bytes(active: &SegmentFile, events: &[Event]) -> SegmentFile {
 pub fn append_segments(log: &SegmentedLog, inputs: &[Input]) -> Result<SegmentedLog, LogError> {
     let files = segment_files(log);
     let flat = decode_segments(&files)?;
-    let _ = step_append_batch(&flat, inputs)?;
-    let Some(next) = flat.next_seq() else {
-        return Err(LogError::SeqGap);
-    };
-    let mut seq = next;
-    let mut events = Vec::new();
-    for (i, input) in inputs.iter().enumerate() {
-        events.push(Event {
-            seq,
-            timestamp: input.timestamp,
-            payload: input.payload.clone(),
-        });
-        if i + 1 < inputs.len() {
-            seq = seq.checked_add(1).ok_or(LogError::SeqGap)?;
-        }
-    }
+    let appended = step_append_batch(&flat, inputs)?;
+    let events = appended
+        .events()
+        .into_iter()
+        .skip(flat.events().len())
+        .collect::<Vec<_>>();
     let frame_len = encode_frame(&events).len();
     if needs_rotate(log, flat.next_seq(), frame_len) {
         let rotated = rotate(log, &flat)?;

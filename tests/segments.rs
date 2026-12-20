@@ -2,10 +2,9 @@
 mod oracle;
 
 use oracle::{
-    Input, LogError, LogState, SegmentFile, append_index, append_segments, build_index,
-    decode_segment, decode_segments, empty_segment_file, empty_segmented_log, encode_segment,
-    find_segment, indexed_events, open_segments, read_after, read_after_segments, repair_segments,
-    rotate, segment_file_name, segment_files, stream_read_after,
+    Input, LogError, SegmentFile, append_segments, decode_segments, empty_segment_file,
+    empty_segmented_log, find_segment, open_segments, read_after_segments, repair_segments, rotate,
+    segment_file_name, segment_files,
 };
 
 fn append_one(log: &oracle::SegmentedLog, ts: i64, payload: &[u8]) -> oracle::SegmentedLog {
@@ -37,6 +36,22 @@ fn empty_log_opens_and_reads_nothing() {
         read_after_segments(&files, 0, 0).unwrap_or_else(|e| panic!("{e:?}")),
         Vec::new()
     );
+    let bytes = oracle::encode_segment(&decoded);
+    let roundtrip = oracle::decode_segment(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(roundtrip, decoded);
+    assert!(oracle::read_after(&decoded, 0, 1).is_empty());
+    let idx = oracle::build_index(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        oracle::indexed_events(&bytes, &idx, 0)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .is_empty()
+    );
+    assert!(
+        oracle::stream_read_after(&bytes, 0, 1)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .is_empty()
+    );
+    let _ = oracle::append_index(&idx, &[]);
 }
 
 fn rotated_two() -> oracle::SegmentedLog {
@@ -186,7 +201,7 @@ fn short_header_fails_open_and_repair() {
 }
 
 #[test]
-fn max_seq_does_not_rotate() {
+fn rotate_rejects_exhausted_seq() {
     let state = oracle::LogState {
         first_seq: u64::MAX,
         batches: vec![vec![oracle::Event {
@@ -210,25 +225,4 @@ fn max_seq_does_not_rotate() {
 #[test]
 fn filename_roundtrip() {
     assert_eq!(segment_file_name(1), "00000000000000000001.fglog");
-}
-
-#[test]
-fn prior_oracle_entry_points_remain_linked() {
-    let state = LogState::empty();
-    let bytes = encode_segment(&state);
-    let decoded = decode_segment(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(decoded, state);
-    assert!(read_after(&state, 0, 1).is_empty());
-    let idx = build_index(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        indexed_events(&bytes, &idx, 0)
-            .unwrap_or_else(|e| panic!("{e:?}"))
-            .is_empty()
-    );
-    assert!(
-        stream_read_after(&bytes, 0, 1)
-            .unwrap_or_else(|e| panic!("{e:?}"))
-            .is_empty()
-    );
-    let _ = append_index(&idx, &[]);
 }

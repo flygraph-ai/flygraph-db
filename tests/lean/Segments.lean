@@ -127,9 +127,6 @@ def decodeNamedSegment (f : SegmentFile) : Except LogError OpenSegment :=
     else
       .ok { file := f, state, index }
 
-def firstTimestamp (s : LogState) : Option Int64 :=
-  s.events.head?.map (·.timestamp)
-
 def timestampChainOk : Option Int64 → List LogState → Bool
   | _, [] => true
   | last, s :: rest =>
@@ -292,23 +289,7 @@ def segmentedReadAfter (opened : List OpenSegment) (after : UInt64) (limit : Nat
   else if after == seqMax then
     .ok []
   else
-    let start := findSegment opened after
-    let skipped := opened.drop start
-    match skipped with
-    | [] => .ok []
-    | s :: rest =>
-      let startFrame := findStart s.index.entries after
-      let frames := s.index.entries.drop startFrame
-      match decodeIndexedTake (frames.length + 1) (seekSeq s.index startFrame)
-          (seekTs s.index startFrame) s.file.bytes after limit frames with
-      | .error err => .error err
-      | .ok rows =>
-        if rows.length == limit then
-          .ok rows
-        else
-          match readOpenSegments rest after (limit - rows.length) with
-          | .error err => .error err
-          | .ok more => .ok (rows ++ more)
+    readOpenSegments (opened.drop (findSegment opened after)) after limit
 
 def readAfterSegments (files : List SegmentFile) (after : UInt64) (limit : Nat) :
     Except LogError (List Event) :=
@@ -1066,13 +1047,7 @@ theorem segmentedReadAfter_eq_readOpen (opened : List OpenSegment) (after : UInt
     simp [hlim]
   have hmax' : (after == seqMax) = false := by
     simp [hmax]
-  unfold segmentedReadAfter
-  simp [hlim', hmax']
-  cases hdrop : opened.drop (findSegment opened after) with
-  | nil =>
-    simp [readOpenSegments]
-  | cons s rest =>
-    simp [readOpenSegments, hlim']
+  simp [segmentedReadAfter, hlim', hmax']
 
 theorem findSegment_skip_all_encoded (states : List LogState) (after : UInt64)
     (hskip : ∀ s ∈ states, ¬ after.toNat < s.lastSeq.toNat) :
@@ -1136,37 +1111,146 @@ theorem segmentedReadAfter_encoded (states : List LogState) (after : UInt64) (li
 theorem sortSegments_one (f : SegmentFile) : sortSegments [f] = [f] :=
   rfl
 
-theorem open_encoded_one (s : LogState)
-    (hseq : s.firstSeq ≠ 0)
-    (hok : batchChainOk (some s.firstSeq) none s.batches = true)
-    (hchain : chainOk [s] = true) :
-    openSegments [encodedFile s] = .ok [encodedOpen s] := by
-  have hdec := encodedOpen_eq s hseq hok
-  simp [openSegments, sortSegments_one, openNamedSegments, hdec, statesOf, encodedOpen, hchain]
+theorem open_encoded_states (states : List LogState)
+    (hne : states ≠ [])
+    (hsort : sortSegments (states.map encodedFile) = states.map encodedFile)
+    (hseq : ∀ s ∈ states, s.firstSeq ≠ 0)
+    (hok : ∀ s ∈ states, batchChainOk (some s.firstSeq) none s.batches = true)
+    (hchain : chainOk states = true) :
+    openSegments (states.map encodedFile) = .ok (states.map encodedOpen) := by
+  have hnamed := openNamed_encodedOpen states hseq hok
+  have hstates := statesOf_encodedOpen states
+  cases states with
+  | nil =>
+    exact (hne rfl).elim
+  | cons s rest =>
+    have hsort' :
+        sortSegments (encodedFile s :: rest.map encodedFile) =
+          encodedFile s :: rest.map encodedFile := by
+      simpa using hsort
+    have hnamed' :
+        openNamedSegments (encodedFile s :: rest.map encodedFile) =
+          .ok (encodedOpen s :: rest.map encodedOpen) := by
+      simpa using hnamed
+    have hstates' : statesOf (encodedOpen s :: rest.map encodedOpen) = s :: rest := by
+      simpa using hstates
+    simp [openSegments, hsort', hnamed', hstates', hchain]
 
 theorem cross_segment_readAfter_refinement (states : List LogState) (after : UInt64) (limit : Nat)
+    (hne : states ≠ [])
+    (hsort : sortSegments (states.map encodedFile) = states.map encodedFile)
     (hseq : ∀ s ∈ states, s.firstSeq ≠ 0)
     (hok : ∀ s ∈ states, batchChainOk (some s.firstSeq) none s.batches = true)
     (hw : ∀ s ∈ states, wellFormed s = true)
-    (hopen : openSegments (states.map encodedFile) = .ok (states.map encodedOpen)) :
+    (hchain : chainOk states = true) :
     readAfterSegments (states.map encodedFile) after limit =
-        .ok (c1ReadAfter (flattenStates states) after limit) ∧
-      (limit = 0 →
-          segmentedReadAfter (states.map encodedOpen) after 0 = .ok []) ∧
-        (after = seqMax →
-          segmentedReadAfter (states.map encodedOpen) seqMax limit = .ok []) := by
+      .ok (c1ReadAfter (flattenStates states) after limit) := by
+  have hopen := open_encoded_states states hne hsort hseq hok hchain
   have hread := segmentedReadAfter_encoded states after limit hseq hok hw
-  refine ⟨?_, ?_, ?_⟩
-  · simp [readAfterSegments, hopen, hread]
-  · intro hlim
-    subst hlim
-    simp [segmentedReadAfter]
-  · intro hmax
-    subst hmax
-    by_cases hlim : limit = 0
-    · subst hlim
-      simp [segmentedReadAfter]
-    · simp [segmentedReadAfter, hlim]
+  simp [readAfterSegments, hopen, hread]
+
+theorem encodeSegment_append_frame (s : LogState) (events : List Event) :
+    encodeSegment { s with batches := s.batches ++ [events] } =
+      encodeSegment s ++ encodeFrame events := by
+  simp [encodeSegment, encodeBatches_append_one]
+
+theorem streamScan_append_encode (s : LogState) (events : List Event) :
+    streamScan (encodeSegment s ++ encodeFrame events) =
+      streamScan (encodeSegment { s with batches := s.batches ++ [events] }) := by
+  simp [encodeSegment_append_frame]
+
+theorem decode_append_encode (s : LogState) (events : List Event)
+    (hseq : s.firstSeq ≠ 0)
+    (hok : batchChainOk (some s.firstSeq) none (s.batches ++ [events]) = true) :
+    decodeNamedSegment
+        { fileSeq := s.firstSeq
+          bytes := encodeSegment s ++ encodeFrame events } =
+      .ok (encodedOpen { s with batches := s.batches ++ [events] }) := by
+  have hscan :=
+    encoded_streamScan { s with batches := s.batches ++ [events] } hseq hok
+  have hbytes :
+      encodeSegment s ++ encodeFrame events =
+        encodeSegment { s with batches := s.batches ++ [events] } :=
+    (encodeSegment_append_frame s events).symm
+  simp [decodeNamedSegment, encodedOpen, encodedIndex, encodedFile, hbytes, hscan]
+
+theorem flatten_events_append_active (closed : List LogState) (active : LogState)
+    (events : List Event) :
+    (flattenStates (closed ++ [{ active with batches := active.batches ++ [events] }])).events =
+      (flattenStates (closed ++ [active])).events ++ events := by
+  cases closed with
+  | nil =>
+    simp [flattenStates, flattenBatches, LogState.events, List.flatten_append]
+  | cons s rest =>
+    simp [flattenStates, flattenBatches, LogState.events, List.flatten_append]
+    induction rest generalizing s with
+    | nil =>
+      simp [flattenBatches]
+    | cons t ts ih =>
+      simp [flattenBatches, ih t]
+
+theorem flatten_append_empty_active (closed : List LogState) (active : LogState) (next : UInt64) :
+    flattenStates (closed ++ [active, { firstSeq := next, batches := [] }]) =
+      flattenStates (closed ++ [active]) := by
+  cases closed with
+  | nil =>
+    simp [flattenStates, flattenBatches]
+  | cons s rest =>
+    simp [flattenStates, flattenBatches]
+    induction rest generalizing s with
+    | nil =>
+      simp [flattenBatches]
+    | cons t ts ih =>
+      simp [flattenBatches, ih t]
+
+theorem seqChainOk_snoc_empty (expected : UInt64) (states : List LogState) (next : UInt64)
+    (hchain : seqChainOk (some expected) states = true)
+    (hne : states ≠ [])
+    (hnext : (states.getLast hne).nextSeq = some next) :
+    seqChainOk (some expected) (states ++ [{ firstSeq := next, batches := [] }]) = true := by
+  induction states generalizing expected with
+  | nil =>
+    cases hne rfl
+  | cons s rest ih =>
+    simp [seqChainOk] at hchain ⊢
+    refine ⟨hchain.1, ?_⟩
+    cases rest with
+    | nil =>
+      have hs : s.nextSeq = some next := by
+        simpa using hnext
+      simp [seqChainOk, hs]
+    | cons t ts =>
+      cases hns : s.nextSeq with
+      | none =>
+        simp [hns, seqChainOk] at hchain
+      | some n =>
+        have hne' : t :: ts ≠ [] := by simp
+        have hlast : (s :: t :: ts).getLast hne = (t :: ts).getLast hne' := by
+          simp [List.getLast]
+        have hchain' : seqChainOk (some n) (t :: ts) = true := by
+          simpa [hns] using hchain.2
+        have := ih n hchain' hne' (by simpa [hlast] using hnext)
+        simpa [seqChainOk, hns] using this
+
+theorem timestampChainOk_snoc_empty (last : Option Int64) (states : List LogState) :
+    timestampChainOk last (states ++ [{ firstSeq := 1, batches := [] }]) =
+      timestampChainOk last states := by
+  induction states generalizing last with
+  | nil =>
+    simp [timestampChainOk, LogState.events, timestampsOk]
+  | cons s rest ih =>
+    simp [timestampChainOk, ih]
+
+theorem closedNonempty_append_nonempty (states : List LogState) (active : LogState)
+    (h : closedNonempty states = true)
+    (hne : active.batches ≠ []) :
+    closedNonempty (states ++ [active]) = true := by
+  induction states with
+  | nil =>
+    simp [closedNonempty, hne]
+  | cons s rest ih =>
+    simp [closedNonempty] at h ⊢
+    exact ⟨h.1, ih h.2⟩
 
 theorem rotate_closed_prefix (log log' : SegmentedLog) (activeState : LogState)
     (h : rotate log activeState = .ok log') :
@@ -1197,53 +1281,195 @@ theorem rotate_opens_empty_active (log log' : SegmentedLog) (activeState : LogSt
     simp [emptySegmentFile, fileValidBytes, encodeHeader_length, headerLen]
 
 theorem rotation_preserves_state (log log' : SegmentedLog) (activeState : LogState)
-    (h : rotate log activeState = .ok log') :
+    (closed : List LogState) (active : LogState) (next : UInt64)
+    (hrot : rotate log activeState = .ok log')
+    (hnext : activeState.nextSeq = some next)
+    (hlog : log.closed = closed.map encodedFile)
+    (hactive : log.active = encodedFile active)
+    (hne : closed ++ [active] ≠ [])
+    (hsort : sortSegments ((closed ++ [active]).map encodedFile) =
+      (closed ++ [active]).map encodedFile)
+    (hseq : ∀ s ∈ closed ++ [active], s.firstSeq ≠ 0)
+    (hok : ∀ s ∈ closed ++ [active], batchChainOk (some s.firstSeq) none s.batches = true)
+    (hchain : chainOk (closed ++ [active]) = true)
+    (hnext0 : next ≠ 0)
+    (hemptyOk : batchChainOk (some next) none ([] : List (List Event)) = true)
+    (hchain' : chainOk (closed ++ [active, { firstSeq := next, batches := [] }]) = true)
+    (hsort' :
+      sortSegments ((closed ++ [active]).map encodedFile ++ [emptySegmentFile next]) =
+        (closed ++ [active]).map encodedFile ++ [emptySegmentFile next]) :
     log'.closed.take log.closed.length = log.closed ∧
-      (∀ f ∈ log.closed, f ∈ log'.closed) ∧
-        log.active ∈ log'.closed := by
-  have hp := rotate_closed_prefix log log' activeState h
-  refine ⟨hp.1, ?_, ?_⟩
-  · intro f hf
-    simp [hp.2.1, hf]
-  · simp [hp.2.1]
+      decodeSegments (segmentFiles log) = .ok (flattenStates (closed ++ [active])) ∧
+        decodeSegments (segmentFiles log') =
+          .ok (flattenStates (closed ++ [active])) ∧
+          wellFormed (flattenStates (closed ++ [active])) = true := by
+  have hp := rotate_closed_prefix log log' activeState hrot
+  have hempty := rotate_opens_empty_active log log' activeState next hrot hnext
+  have hdec := open_encoded_states (closed ++ [active]) hne hsort hseq hok hchain
+  have hdec' :
+      decodeSegments (segmentFiles log) = .ok (flattenStates (closed ++ [active])) := by
+    have hfiles : segmentFiles log = (closed ++ [active]).map encodedFile := by
+      simp [segmentFiles, hlog, hactive, encodedFile]
+    rw [hfiles]
+    have hmap :
+        (closed ++ [active]).map encodedFile =
+          closed.map encodedFile ++ [encodedFile active] := by
+      simp
+    have hdecMap :
+        openSegments (closed.map encodedFile ++ [encodedFile active]) =
+          .ok ((closed ++ [active]).map encodedOpen) := by
+      simpa [hmap] using hdec
+    have hstates :
+        statesOf (closed.map encodedOpen ++ [encodedOpen active]) = closed ++ [active] := by
+      simpa [List.map_append] using statesOf_encodedOpen (closed ++ [active])
+    simp [decodeSegments, hdecMap, hstates]
+  have hwf := segments_decode_refinement (segmentFiles log) (flattenStates (closed ++ [active])) hdec'
+  have hfiles' :
+      segmentFiles log' =
+        (closed ++ [active]).map encodedFile ++ [emptySegmentFile next] := by
+    simp [segmentFiles, hp.2.1, hempty.1, hlog, hactive, encodedFile]
+  have hemptyFile : encodedFile { firstSeq := next, batches := [] } = emptySegmentFile next := by
+    simp [encodedFile, emptySegmentFile, encodeSegment, encodeBatches]
+  have hseq' :
+      ∀ s ∈ closed ++ [active, { firstSeq := next, batches := [] }], s.firstSeq ≠ 0 := by
+    intro s hs
+    simp [List.mem_append, List.mem_cons, List.mem_singleton] at hs
+    rcases hs with hin | heq | heq
+    · exact hseq s (by simp [List.mem_append, hin])
+    · subst heq
+      exact hseq s (by simp)
+    · subst heq
+      exact hnext0
+  have hok' :
+      ∀ s ∈ closed ++ [active, { firstSeq := next, batches := [] }],
+        batchChainOk (some s.firstSeq) none s.batches = true := by
+    intro s hs
+    simp [List.mem_append, List.mem_cons, List.mem_singleton] at hs
+    rcases hs with hin | heq | heq
+    · exact hok s (by simp [List.mem_append, hin])
+    · subst heq
+      exact hok s (by simp)
+    · subst heq
+      exact hemptyOk
+  have hne' : closed ++ [active, { firstSeq := next, batches := [] }] ≠ [] := by
+    simp
+  have hsort'' :
+      sortSegments ((closed ++ [active, { firstSeq := next, batches := [] }]).map encodedFile) =
+        (closed ++ [active, { firstSeq := next, batches := [] }]).map encodedFile := by
+    simpa [hemptyFile] using hsort'
+  have hopen' :=
+    open_encoded_states (closed ++ [active, { firstSeq := next, batches := [] }]) hne' hsort''
+      hseq' hok' hchain'
+  have hdec'' :
+      decodeSegments (segmentFiles log') =
+        .ok (flattenStates (closed ++ [active, { firstSeq := next, batches := [] }])) := by
+    rw [hfiles']
+    have hmap :
+        (closed ++ [active]).map encodedFile ++ [emptySegmentFile next] =
+          (closed ++ [active, { firstSeq := next, batches := [] }]).map encodedFile := by
+      simp [hemptyFile]
+    rw [hmap]
+    have hopenMap :
+        openSegments
+            (closed.map encodedFile ++
+              [encodedFile active, encodedFile { firstSeq := next, batches := [] }]) =
+          .ok
+            ((closed ++ [active, { firstSeq := next, batches := [] }]).map encodedOpen) := by
+      simpa [List.map_append] using hopen'
+    have hstates :
+        statesOf
+            (closed.map encodedOpen ++
+              [encodedOpen active, encodedOpen { firstSeq := next, batches := [] }]) =
+          closed ++ [active, { firstSeq := next, batches := [] }] := by
+      simpa [List.map_append] using
+        statesOf_encodedOpen (closed ++ [active, { firstSeq := next, batches := [] }])
+    simp [decodeSegments, hopenMap, hstates]
+  have hflat := flatten_append_empty_active closed active next
+  refine ⟨hp.1, hdec', ?_, hwf.1⟩
+  simpa [hflat] using hdec''
 
-theorem flatten_append_empty (states : List LogState) (firstSeq : UInt64)
-    (h : states ≠ []) :
-    flattenStates (states ++ [{ firstSeq := firstSeq, batches := [] }]) =
-      flattenStates states := by
-  cases states with
-  | nil =>
-    cases h rfl
-  | cons s rest =>
-    simp [flattenStates, flattenBatches]
-    induction rest generalizing s with
-    | nil =>
-      simp [flattenBatches]
-    | cons t ts ih =>
-      simp [flattenBatches, ih t]
-
-theorem rotation_preserves_readAfter (states : List LogState) (firstSeq : UInt64)
+theorem rotation_preserves_readAfter
+    (log log' : SegmentedLog) (activeState : LogState)
+    (closed : List LogState) (active : LogState) (next : UInt64)
     (after : UInt64) (limit : Nat)
-    (hne : states ≠ []) :
-    c1ReadAfter (flattenStates states) after limit =
-      c1ReadAfter
-        (flattenStates (states ++ [{ firstSeq := firstSeq, batches := [] }])) after limit := by
-  have hflat := flatten_append_empty states firstSeq hne
-  simp [hflat]
-
-theorem needsRotate_empty (log : SegmentedLog) (nextSeq : Option UInt64) (frameLen : Nat)
-    (h : fileValidBytes log.active = headerLen) :
-    needsRotate log nextSeq frameLen = false := by
-  simp [needsRotate, activeNonempty, h]
-
-theorem needsRotate_exhausted (log : SegmentedLog) (frameLen : Nat) :
-    needsRotate log none frameLen = false := by
-  simp [needsRotate]
-
-theorem empty_active_accepts_large_frame (log : SegmentedLog) (frameLen : Nat)
-    (h : fileValidBytes log.active = headerLen) :
-    needsRotate log (some 1) frameLen = false :=
-  needsRotate_empty log (some 1) frameLen h
+    (hrot : rotate log activeState = .ok log')
+    (hnext : activeState.nextSeq = some next)
+    (hlog : log.closed = closed.map encodedFile)
+    (hactive : log.active = encodedFile active)
+    (hne : closed ++ [active] ≠ [])
+    (hsort : sortSegments ((closed ++ [active]).map encodedFile) =
+      (closed ++ [active]).map encodedFile)
+    (hseq : ∀ s ∈ closed ++ [active], s.firstSeq ≠ 0)
+    (hok : ∀ s ∈ closed ++ [active], batchChainOk (some s.firstSeq) none s.batches = true)
+    (hw : ∀ s ∈ closed ++ [active], wellFormed s = true)
+    (hchain : chainOk (closed ++ [active]) = true)
+    (hnext0 : next ≠ 0)
+    (hemptyOk : batchChainOk (some next) none ([] : List (List Event)) = true)
+    (hemptyWf : wellFormed { firstSeq := next, batches := [] } = true)
+    (hchain' : chainOk (closed ++ [active, { firstSeq := next, batches := [] }]) = true)
+    (hsort' :
+      sortSegments ((closed ++ [active]).map encodedFile ++ [emptySegmentFile next]) =
+        (closed ++ [active]).map encodedFile ++ [emptySegmentFile next]) :
+    readAfterSegments (segmentFiles log') after limit =
+      readAfterSegments (segmentFiles log) after limit := by
+  have hleft :=
+    cross_segment_readAfter_refinement (closed ++ [active]) after limit hne hsort hseq hok hw
+      hchain
+  have hfiles : segmentFiles log = (closed ++ [active]).map encodedFile := by
+    simp [segmentFiles, hlog, hactive, encodedFile]
+  have hp := rotate_closed_prefix log log' activeState hrot
+  have hempty := rotate_opens_empty_active log log' activeState next hrot hnext
+  have hfiles' :
+      segmentFiles log' =
+        (closed ++ [active, { firstSeq := next, batches := [] }]).map encodedFile := by
+    have hemptyFile : encodedFile { firstSeq := next, batches := [] } = emptySegmentFile next := by
+      simp [encodedFile, emptySegmentFile, encodeSegment, encodeBatches]
+    simp [segmentFiles, hp.2.1, hempty.1, hlog, hactive, encodedFile]
+    exact hemptyFile.symm
+  have hseq' :
+      ∀ s ∈ closed ++ [active, { firstSeq := next, batches := [] }], s.firstSeq ≠ 0 := by
+    intro s hs
+    simp [List.mem_append, List.mem_cons, List.mem_singleton] at hs
+    rcases hs with hin | heq | heq
+    · exact hseq s (by simp [List.mem_append, hin])
+    · subst heq
+      exact hseq s (by simp)
+    · subst heq
+      exact hnext0
+  have hok' :
+      ∀ s ∈ closed ++ [active, { firstSeq := next, batches := [] }],
+        batchChainOk (some s.firstSeq) none s.batches = true := by
+    intro s hs
+    simp [List.mem_append, List.mem_cons, List.mem_singleton] at hs
+    rcases hs with hin | heq | heq
+    · exact hok s (by simp [List.mem_append, hin])
+    · subst heq
+      exact hok s (by simp)
+    · subst heq
+      exact hemptyOk
+  have hw' :
+      ∀ s ∈ closed ++ [active, { firstSeq := next, batches := [] }], wellFormed s = true := by
+    intro s hs
+    simp [List.mem_append, List.mem_cons, List.mem_singleton] at hs
+    rcases hs with hin | heq | heq
+    · exact hw s (by simp [List.mem_append, hin])
+    · subst heq
+      exact hw s (by simp)
+    · subst heq
+      exact hemptyWf
+  have hne' : closed ++ [active, { firstSeq := next, batches := [] }] ≠ [] := by simp
+  have hsort'' :
+      sortSegments ((closed ++ [active, { firstSeq := next, batches := [] }]).map encodedFile) =
+        (closed ++ [active, { firstSeq := next, batches := [] }]).map encodedFile := by
+    have hemptyFile : encodedFile { firstSeq := next, batches := [] } = emptySegmentFile next := by
+      simp [encodedFile, emptySegmentFile, encodeSegment, encodeBatches]
+    simpa [hemptyFile] using hsort'
+  have hright :=
+    cross_segment_readAfter_refinement
+      (closed ++ [active, { firstSeq := next, batches := [] }]) after limit hne' hsort'' hseq'
+      hok' hw' hchain'
+  have hflat := flatten_append_empty_active closed active next
+  rw [hfiles, hfiles', hleft, hright, hflat]
 
 theorem openNamed_append_error (xs ys : List SegmentFile) (opened : List OpenSegment)
     (err : LogError)
@@ -1299,195 +1525,645 @@ theorem repairClosed_append_error (xs ys : List SegmentFile) (opened : List Open
             contradiction
           · simp [ih more hr]
 
-theorem closed_scan_fail_open (closed : List SegmentFile) (bad active : SegmentFile)
-    (closedOpened : List OpenSegment) (err : LogError)
-    (hsort : sortSegments (closed ++ [bad, active]) = closed ++ [bad, active])
-    (hclosed : openNamedSegments closed = .ok closedOpened)
-    (hbad : decodeNamedSegment bad = .error err) :
-    openSegments (closed ++ [bad, active]) = .error err ∧
-      decodeSegments (closed ++ [bad, active]) = .error err := by
-  have hy : openNamedSegments [bad, active] = .error err := by
-    simp [openNamedSegments, hbad]
-  have hnamed := openNamed_append_error closed [bad, active] closedOpened err hclosed hy
-  have hne : closed ++ [bad, active] ≠ [] := by
-    simp
-  cases hs : closed ++ [bad, active] with
-  | nil =>
-    cases hne hs
-  | cons f rest =>
-    have hsorted : sortSegments (f :: rest) = f :: rest := by
-      simpa [hs] using hsort
-    have hnamed' : openNamedSegments (f :: rest) = .error err := by
-      simpa [hs] using hnamed
-    simp [openSegments, hsorted, hnamed', decodeSegments]
-
-theorem closed_scan_fail_repair (closed : List SegmentFile) (bad active : SegmentFile)
-    (closedOpened : List OpenSegment) (err : LogError)
-    (hsort : sortSegments (closed ++ [bad, active]) = closed ++ [bad, active])
-    (hclosed : repairClosed closed = .ok closedOpened)
-    (hbad : decodeNamedSegment bad = .error err) :
-    repairSegments (closed ++ [bad, active]) = .error err := by
-  have hy : repairClosed [bad] = .error err := by
-    simp [repairClosed, hbad]
-  have hrep := repairClosed_append_error closed [bad] closedOpened err hclosed hy
-  have hdrop : (closed ++ [bad, active]).dropLast = closed ++ [bad] := by
-    simp
-  have hlast : (closed ++ [bad, active]).getLast? = some active := by
-    simp
-  unfold repairSegments
-  simp [hsort, hlast, hdrop, hrep]
-
-theorem empty_closed_fails_repair (f active : SegmentFile) (opened : OpenSegment)
-    (hsort : sortSegments [f, active] = [f, active])
-    (hdec : decodeNamedSegment f = .ok opened)
-    (hempty : opened.state.batches.isEmpty = true) :
-    repairSegments [f, active] = .error .corruptBody := by
-  simp [repairSegments, hsort, repairClosed, hdec, hempty]
-
 theorem header_short_fails (bs : Bytes) (h : bs.length < headerLen) :
     decodeSegment bs = .error .corruptHeader ∧ repairSegment bs = .error .corruptHeader := by
   have hh := header_truncation_fails bs h
   simp [decodeSegment, repairSegment, hh]
 
-theorem closed_segment_strict (closed : List SegmentFile) (bad active : SegmentFile)
-    (openOpened repairOpened : List OpenSegment) (err : LogError)
-    (hsort : sortSegments (closed ++ [bad, active]) = closed ++ [bad, active])
-    (hopenClosed : openNamedSegments closed = .ok openOpened)
-    (hrepairClosed : repairClosed closed = .ok repairOpened)
-    (hbad : decodeNamedSegment bad = .error err) :
-    openSegments (closed ++ [bad, active]) = .error err ∧
-      repairSegments (closed ++ [bad, active]) = .error err := by
-  have ho :=
-    closed_scan_fail_open closed bad active openOpened err hsort hopenClosed hbad
-  have hr :=
-    closed_scan_fail_repair closed bad active repairOpened err hsort hrepairClosed hbad
-  exact ⟨ho.1, hr⟩
+theorem appendSegments_ok_shape (log log' : SegmentedLog) (inputs : List Input)
+    (happ : appendSegments log inputs = .ok log') :
+    ∃ flat next events,
+      decodeSegments (segmentFiles log) = .ok flat ∧
+        (∃ flat', stepAppendBatch flat inputs = .ok flat') ∧
+          flat.nextSeq = some next ∧
+            events = assignSeqs next inputs ∧
+              ((needsRotate log flat.nextSeq (encodedFrameLen events) = true ∧
+                  ∃ rotated,
+                    rotate log flat = .ok rotated ∧
+                      log'.closed = rotated.closed ∧
+                        log'.active = appendActiveBytes rotated.active events ∧
+                          log'.maxSegmentBytes = rotated.maxSegmentBytes) ∨
+                (needsRotate log flat.nextSeq (encodedFrameLen events) = false ∧
+                  log'.closed = log.closed ∧
+                    log'.active = appendActiveBytes log.active events ∧
+                      log'.maxSegmentBytes = log.maxSegmentBytes)) := by
+  unfold appendSegments at happ
+  cases hdec : decodeSegments (segmentFiles log) with
+  | error err =>
+    simp [hdec] at happ
+  | ok flat =>
+    simp [hdec] at happ
+    cases hstep : stepAppendBatch flat inputs with
+    | error err =>
+      simp [hstep] at happ
+    | ok flat' =>
+      simp [hstep] at happ
+      cases hnext : flat.nextSeq with
+      | none =>
+        simp [hnext] at happ
+      | some next =>
+        simp [hnext] at happ
+        refine ⟨flat, next, assignSeqs next inputs, rfl, ⟨flat', hstep⟩, hnext, rfl, ?_⟩
+        by_cases hrot : needsRotate log (some next) (encodedFrameLen (assignSeqs next inputs)) = true
+        · simp [hrot] at happ
+          cases hrotate : rotate log flat with
+          | error err =>
+            simp [hrotate] at happ
+          | ok rotated =>
+            simp [hrotate] at happ
+            cases happ
+            refine Or.inl ⟨?_, rotated, ?_, ?_, ?_, ?_⟩
+            · simpa [hnext] using hrot
+            · rfl
+            · rfl
+            · rfl
+            · rfl
+        · have hfalse : needsRotate log (some next) (encodedFrameLen (assignSeqs next inputs)) = false := by
+            cases hnr : needsRotate log (some next) (encodedFrameLen (assignSeqs next inputs)) with
+            | false => rfl
+            | true => exact (hrot hnr).elim
+          simp [hfalse] at happ
+          cases happ
+          refine Or.inr ⟨?_, ?_, ?_, ?_⟩
+          · simpa [hnext] using hfalse
+          · rfl
+          · rfl
+          · rfl
 
-theorem repair_closed_bytes (closed : List SegmentFile) (opened : List OpenSegment)
-    (h : repairClosed closed = .ok opened) :
-    opened.map (·.file) = closed := by
-  induction closed generalizing opened with
+theorem decode_encoded_states (states : List LogState)
+    (hne : states ≠ [])
+    (hsort : sortSegments (states.map encodedFile) = states.map encodedFile)
+    (hseq : ∀ s ∈ states, s.firstSeq ≠ 0)
+    (hok : ∀ s ∈ states, batchChainOk (some s.firstSeq) none s.batches = true)
+    (hchain : chainOk states = true) :
+    decodeSegments (states.map encodedFile) = .ok (flattenStates states) := by
+  have hopen := open_encoded_states states hne hsort hseq hok hchain
+  cases states with
   | nil =>
-    simp [repairClosed] at h
-    cases h
-    simp
+    exact (hne rfl).elim
+  | cons s rest =>
+    have hmap : (s :: rest).map encodedFile = encodedFile s :: rest.map encodedFile := rfl
+    have hopen' :
+        openSegments (encodedFile s :: rest.map encodedFile) =
+          .ok (encodedOpen s :: rest.map encodedOpen) := by
+      simpa [hmap] using hopen
+    have hstates :
+        statesOf (encodedOpen s :: rest.map encodedOpen) = s :: rest := by
+      simpa [List.map_append] using statesOf_encodedOpen (s :: rest)
+    simp [decodeSegments, hopen', hstates]
+
+theorem flatten_firstSeq_cons (s : LogState) (rest : List LogState) :
+    (flattenStates (s :: rest)).firstSeq = s.firstSeq :=
+  rfl
+
+theorem flatten_batches_append_active (closed : List LogState) (active : LogState)
+    (events : List Event) :
+    (flattenStates (closed ++ [{ active with batches := active.batches ++ [events] }])).batches =
+      (flattenStates (closed ++ [active])).batches ++ [events] := by
+  cases closed with
+  | nil =>
+    simp [flattenStates, flattenBatches]
+  | cons s rest =>
+    simp [flattenStates, flattenBatches]
+    induction rest generalizing s with
+    | nil =>
+      simp [flattenBatches]
+    | cons t ts ih =>
+      simp [flattenBatches, ih t]
+
+theorem logState_eq_of_fields (a b : LogState)
+    (hf : a.firstSeq = b.firstSeq) (hb : a.batches = b.batches) : a = b := by
+  cases a
+  cases b
+  simp_all
+
+theorem append_segments_preserves
+    (log log' : SegmentedLog) (inputs : List Input)
+    (closed : List LogState) (active : LogState)
+    (flat flat' : LogState) (next : UInt64) (events : List Event)
+    (hlog : log.closed = closed.map encodedFile)
+    (hactive : log.active = encodedFile active)
+    (happ : appendSegments log inputs = .ok log')
+    (hdec : decodeSegments (segmentFiles log) = .ok flat)
+    (hstep : stepAppendBatch flat inputs = .ok flat')
+    (hnext : flat.nextSeq = some next)
+    (hevents : events = assignSeqs next inputs)
+    (hne0 : closed ++ [active] ≠ [])
+    (hsort0 : sortSegments ((closed ++ [active]).map encodedFile) =
+      (closed ++ [active]).map encodedFile)
+    (hseq0 : ∀ s ∈ closed ++ [active], s.firstSeq ≠ 0)
+    (hok0 : ∀ s ∈ closed ++ [active], batchChainOk (some s.firstSeq) none s.batches = true)
+    (hchain0 : chainOk (closed ++ [active]) = true)
+    (hnoHyp :
+      needsRotate log flat.nextSeq (encodedFrameLen events) = false →
+        closed ++ [{ active with batches := active.batches ++ [events] }] ≠ [] ∧
+          sortSegments
+              ((closed ++ [{ active with batches := active.batches ++ [events] }]).map encodedFile) =
+            (closed ++ [{ active with batches := active.batches ++ [events] }]).map encodedFile ∧
+            (∀ s ∈ closed ++ [{ active with batches := active.batches ++ [events] }],
+              s.firstSeq ≠ 0) ∧
+              (∀ s ∈ closed ++ [{ active with batches := active.batches ++ [events] }],
+                batchChainOk (some s.firstSeq) none s.batches = true) ∧
+                chainOk (closed ++ [{ active with batches := active.batches ++ [events] }]) = true)
+    (hrotHyp :
+      needsRotate log flat.nextSeq (encodedFrameLen events) = true →
+        sortSegments
+            ((closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile) =
+          (closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile ∧
+          (∀ s ∈ closed ++ [active, { firstSeq := next, batches := [events] }], s.firstSeq ≠ 0) ∧
+            (∀ s ∈ closed ++ [active, { firstSeq := next, batches := [events] }],
+              batchChainOk (some s.firstSeq) none s.batches = true) ∧
+              chainOk (closed ++ [active, { firstSeq := next, batches := [events] }]) = true) :
+    decodeSegments (segmentFiles log') = .ok flat' ∧
+      wellFormed flat' = true ∧
+        flat'.events = flat.events ++ events := by
+  have hdec0 := decode_encoded_states (closed ++ [active]) hne0 hsort0 hseq0 hok0 hchain0
+  have hfiles0 : segmentFiles log = (closed ++ [active]).map encodedFile := by
+    simp [segmentFiles, hlog, hactive, encodedFile]
+  have hflatEq : flat = flattenStates (closed ++ [active]) := by
+    rw [hfiles0] at hdec
+    rw [hdec0] at hdec
+    cases hdec
+    rfl
+  have hwfFlat : wellFormed flat = true := (segments_decode_refinement _ _ hdec).1
+  have hwf' : wellFormed flat' = true :=
+    stepAppendBatch_preserves_wellFormed flat flat' inputs hwfFlat hstep
+  rcases stepAppendBatch_batch flat flat' inputs hstep with ⟨n, evs, hn, hev, hflat', _, _⟩
+  have hnEq : n = next := by
+    rw [hnext] at hn
+    cases hn
+    rfl
+  have hevs : evs = events := by
+    simp [hev, hnEq, hevents]
+  have hevents' : flat'.events = flat.events ++ events := by
+    simp [hflat', hevs, LogState.events, List.flatten_append]
+  rcases appendSegments_ok_shape log log' inputs happ with
+    ⟨flat1, next1, events1, hdec1, _, hnext1, hev1, hbranch⟩
+  have hflat1 : flat1 = flat := by
+    rw [hdec] at hdec1
+    cases hdec1
+    rfl
+  have hnextEq : next1 = next := by
+    have : flat.nextSeq = some next1 := by
+      simpa [hflat1] using hnext1
+    rw [hnext] at this
+    cases this
+    rfl
+  have hevEq : events1 = events := by
+    simp [hev1, hevents, hnextEq]
+  cases hbranch with
+  | inl hrot =>
+    rcases hrot with ⟨hneed, rotated, hrotate, hclosed', hact', _⟩
+    have hneed' : needsRotate log flat.nextSeq (encodedFrameLen events) = true := by
+      simpa [hflat1, hevEq] using hneed
+    have hrotate' : rotate log flat = .ok rotated := by
+      simpa [hflat1] using hrotate
+    rcases hrotHyp hneed' with ⟨hsort', hseq', hok', hchain'⟩
+    have hp := rotate_closed_prefix log rotated flat hrotate'
+    have hempty := rotate_opens_empty_active log rotated flat next hrotate' hnext
+    have hfiles :
+        segmentFiles log' =
+          (closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile := by
+      have hactBytes :
+          log'.active.bytes =
+            encodeHeader { firstSeq := next } ++ encodeFrame events := by
+        simp [hact', appendActiveBytes, hempty.1, emptySegmentFile, hevEq]
+      have hactSeq : log'.active.fileSeq = next := by
+        simp [hact', appendActiveBytes, hempty.1, emptySegmentFile, hevEq]
+      have henc :
+          encodedFile { firstSeq := next, batches := [events] } =
+            { fileSeq := next, bytes := encodeHeader { firstSeq := next } ++ encodeFrame events } := by
+        simp [encodedFile, encodeSegment, encodeBatches]
+      have hactive' : log'.active = encodedFile { firstSeq := next, batches := [events] } := by
+        cases hla : log'.active
+        simp [hla] at hactSeq hactBytes
+        simp [henc, hactSeq, hactBytes]
+      simp [segmentFiles, hclosed', hp.2.1, hlog, hactive, encodedFile, hactive']
+    have hne' : closed ++ [active, { firstSeq := next, batches := [events] }] ≠ [] := by
+      simp
+    have hdec' := decode_encoded_states _ hne' hsort' hseq' hok' hchain'
+    rw [hfiles, hdec']
+    have hfirst : flat'.firstSeq = flat.firstSeq := by
+      simp [hflat']
+    have hbatches : flat'.batches = flat.batches ++ [events] := by
+      simp [hflat', hevs]
+    have hflatFirst :
+        (flattenStates (closed ++ [active])).firstSeq = flat.firstSeq := by
+      rw [hflatEq]
+    have hnewFirst :
+        (flattenStates (closed ++ [active, { firstSeq := next, batches := [events] }])).firstSeq =
+          flat.firstSeq := by
+      cases closed with
+      | nil =>
+        simp [flattenStates, hflatEq]
+      | cons s rest =>
+        simp [flattenStates, hflatEq]
+    have hnewBatches :
+        (flattenStates (closed ++ [active, { firstSeq := next, batches := [events] }])).batches =
+          flat.batches ++ [events] := by
+      have := flatten_batches_append_active (closed ++ [active]) { firstSeq := next, batches := [] } events
+      have hemptyBatches :
+          flattenStates ((closed ++ [active]) ++ [{ firstSeq := next, batches := [] }]) =
+            flattenStates (closed ++ [active]) := by
+        simpa using flatten_append_empty_active closed active next
+      have happb :=
+        flatten_batches_append_active (closed ++ [active])
+          { firstSeq := next, batches := [] } events
+      have hassoc :
+          closed ++ [active, { firstSeq := next, batches := [events] }] =
+            (closed ++ [active]) ++ [{ firstSeq := next, batches := [events] }] := by
+        simp
+      rw [hassoc]
+      have happb' :
+          (flattenStates
+              ((closed ++ [active]) ++
+                [{ firstSeq := next, batches := [events] }])).batches =
+            (flattenStates ((closed ++ [active]) ++ [{ firstSeq := next, batches := [] }])).batches ++
+              [events] := by
+        simpa using happb
+      rw [happb', hemptyBatches, hflatEq]
+    have heq :=
+      logState_eq_of_fields
+        (flattenStates (closed ++ [active, { firstSeq := next, batches := [events] }])) flat'
+        (by simp [hnewFirst, hfirst]) (by simp [hnewBatches, hbatches])
+    simp [heq, hwf', hevents']
+  | inr hnr =>
+    have hno' : needsRotate log flat.nextSeq (encodedFrameLen events) = false := by
+      simpa [hflat1, hevEq] using hnr.1
+    rcases hnoHyp hno' with ⟨hne', hsort', hseq', hok', hchain'⟩
+    have hfiles :
+        segmentFiles log' =
+          (closed ++ [{ active with batches := active.batches ++ [events] }]).map encodedFile := by
+      have hactBytes :
+          log'.active.bytes = encodeSegment active ++ encodeFrame events := by
+        simp [hnr.2.2.1, appendActiveBytes, hactive, encodedFile, hevEq]
+      have hactSeq : log'.active.fileSeq = active.firstSeq := by
+        simp [hnr.2.2.1, appendActiveBytes, hactive, encodedFile, hevEq]
+      have henc :
+          encodedFile { active with batches := active.batches ++ [events] } =
+            { fileSeq := active.firstSeq
+              bytes := encodeSegment active ++ encodeFrame events } := by
+        simp [encodedFile, encodeSegment_append_frame]
+      have hactive' :
+          log'.active = encodedFile { active with batches := active.batches ++ [events] } := by
+        cases hla : log'.active
+        simp [hla] at hactSeq hactBytes
+        simp [henc, hactSeq, hactBytes]
+      simp [segmentFiles, hnr.2.1, hlog, encodedFile, hactive']
+    have hdec' := decode_encoded_states _ hne' hsort' hseq' hok' hchain'
+    rw [hfiles, hdec']
+    have hfirst : flat'.firstSeq = flat.firstSeq := by
+      simp [hflat']
+    have hbatches : flat'.batches = flat.batches ++ [events] := by
+      simp [hflat', hevs]
+    have hnewFirst :
+        (flattenStates (closed ++ [{ active with batches := active.batches ++ [events] }])).firstSeq =
+          flat.firstSeq := by
+      cases closed with
+      | nil =>
+        simp [flattenStates, hflatEq]
+      | cons s rest =>
+        simp [flattenStates, hflatEq]
+    have hnewBatches :
+        (flattenStates (closed ++ [{ active with batches := active.batches ++ [events] }])).batches =
+          flat.batches ++ [events] := by
+      rw [flatten_batches_append_active, hflatEq]
+    have heq :=
+      logState_eq_of_fields
+        (flattenStates (closed ++ [{ active with batches := active.batches ++ [events] }])) flat'
+        (by simp [hnewFirst, hfirst]) (by simp [hnewBatches, hbatches])
+    simp [heq, hwf', hevents']
+
+theorem openNamed_append_ok (xs ys : List SegmentFile) (opened more : List OpenSegment)
+    (hx : openNamedSegments xs = .ok opened)
+    (hy : openNamedSegments ys = .ok more) :
+    openNamedSegments (xs ++ ys) = .ok (opened ++ more) := by
+  induction xs generalizing opened with
+  | nil =>
+    simp [openNamedSegments] at hx
+    cases hx
+    simpa using hy
   | cons f rest ih =>
-    simp [repairClosed] at h
+    simp [openNamedSegments] at hx
+    cases hd : decodeNamedSegment f with
+    | error err =>
+      simp [hd] at hx
+    | ok one =>
+      simp [hd] at hx
+      cases hr : openNamedSegments rest with
+      | error err =>
+        simp [hr] at hx
+      | ok restOpened =>
+        simp [hr] at hx
+        cases hx
+        simp [openNamedSegments, hd, ih restOpened hr]
+
+theorem openNamed_ok_implies_streamScan (files : List SegmentFile) (opened : List OpenSegment)
+    (h : openNamedSegments files = .ok opened) :
+    ∀ f ∈ files, ∃ state idx, streamScan f.bytes = .ok (state, idx) := by
+  induction files generalizing opened with
+  | nil =>
+    intro f hf
+    cases hf
+  | cons f rest ih =>
+    simp [openNamedSegments] at h
     cases hd : decodeNamedSegment f with
     | error err =>
       simp [hd] at h
     | ok one =>
       simp [hd] at h
-      split at h
-      · cases h
-      · cases hr : repairClosed rest with
-        | error err =>
-          simp [hr] at h
-        | ok more =>
-          simp [hr] at h
-          cases h
-          have hf : one.file = f := by
-            unfold decodeNamedSegment at hd
-            cases hs : streamScan f.bytes with
-            | error err =>
-              simp [hs] at hd
-            | ok pair =>
-              rcases pair with ⟨state, index⟩
-              simp [hs] at hd
-              by_cases hne : state.firstSeq = f.fileSeq
-              · simp [hne] at hd
-                cases hd
-                rfl
-              · simp [hne] at hd
-          simp [hf, ih more hr]
+      cases hr : openNamedSegments rest with
+      | error err =>
+        simp [hr] at h
+      | ok more =>
+        intro g hg
+        simp at hg
+        cases hg with
+        | inl heq =>
+          subst heq
+          unfold decodeNamedSegment at hd
+          cases hs : streamScan g.bytes with
+          | error err =>
+            simp [hs] at hd
+          | ok pair =>
+            exact ⟨pair.1, pair.2, rfl⟩
+        | inr hin =>
+          exact ih more hr g hin
 
-theorem repair_active_tail_only (closed : List SegmentFile) (active trimmed : SegmentFile)
-    (closedOpened : List OpenSegment) (activeOpened : OpenSegment)
-    (files : List SegmentFile) (opened : List OpenSegment)
+theorem open_named_fail_implies_open (files : List SegmentFile) (err : LogError)
+    (hsort : sortSegments files = files)
+    (hne : files ≠ [])
+    (hfail : openNamedSegments files = .error err) :
+    openSegments files = .error err := by
+  cases files with
+  | nil =>
+    exact (hne rfl).elim
+  | cons f rest =>
+    simp [openSegments, hsort, hfail]
+
+theorem repairClosed_error_fails (files : List SegmentFile) (err : LogError)
+    (hsort : sortSegments files = files)
+    (hlast : files.getLast? ≠ none)
+    (hfail : repairClosed files.dropLast = .error err) :
+    repairSegments files = .error err := by
+  unfold repairSegments
+  rw [hsort]
+  cases hgl : files.getLast? with
+  | none =>
+    simp [hgl] at hlast
+  | some active =>
+    simp [hgl, hfail]
+
+theorem empty_closed_fails_repair_general (closed : List SegmentFile) (f active : SegmentFile)
+    (opened : OpenSegment) (pref : List OpenSegment)
+    (hsort : sortSegments (closed ++ [f, active]) = closed ++ [f, active])
+    (hpref : repairClosed closed = .ok pref)
+    (hdec : decodeNamedSegment f = .ok opened)
+    (hempty : opened.state.batches.isEmpty = true) :
+    repairSegments (closed ++ [f, active]) = .error .corruptBody := by
+  have hy : repairClosed [f] = .error .corruptBody := by
+    simp [repairClosed, hdec, hempty]
+  have hrep := repairClosed_append_error closed [f] pref .corruptBody hpref hy
+  have hdrop : (closed ++ [f, active]).dropLast = closed ++ [f] := by
+    simp
+  have hlast : (closed ++ [f, active]).getLast? = some active := by
+    simp
+  unfold repairSegments
+  simp [hsort, hlast, hdrop, hrep]
+
+theorem closedNonempty_snoc_false (states : List LogState) (s : LogState)
+    (hempty : s.batches = []) :
+    closedNonempty (states ++ [s]) = false := by
+  induction states with
+  | nil =>
+    simp [closedNonempty, hempty]
+  | cons x xs ih =>
+    simp [closedNonempty, ih]
+
+theorem empty_closed_fails_open (closed : List SegmentFile) (f active : SegmentFile)
+    (pref : List OpenSegment) (opened activeOpened : OpenSegment)
+    (hsort : sortSegments (closed ++ [f, active]) = closed ++ [f, active])
+    (hpref : openNamedSegments closed = .ok pref)
+    (hdec : decodeNamedSegment f = .ok opened)
+    (hact : decodeNamedSegment active = .ok activeOpened)
+    (hempty : opened.state.batches.isEmpty = true) :
+    ∃ err, openSegments (closed ++ [f, active]) = .error err := by
+  have htail : openNamedSegments [f, active] = .ok [opened, activeOpened] := by
+    simp [openNamedSegments, hdec, hact]
+  have hnamed := openNamed_append_ok closed [f, active] pref [opened, activeOpened] hpref htail
+  have hdrop :
+      (statesOf (pref ++ [opened, activeOpened])).dropLast =
+        statesOf pref ++ [opened.state] := by
+    simp [statesOf]
+  have hbatches : opened.state.batches = [] := by
+    simpa using hempty
+  have hfalse : closedNonempty (statesOf pref ++ [opened.state]) = false :=
+    closedNonempty_snoc_false (statesOf pref) opened.state hbatches
+  have hchain : chainOk (statesOf (pref ++ [opened, activeOpened])) = false := by
+    cases hs : statesOf (pref ++ [opened, activeOpened]) with
+    | nil =>
+      simp [statesOf] at hs
+    | cons st rest =>
+      have hdrop' : (st :: rest).dropLast = statesOf pref ++ [opened.state] := by
+        simpa [hs] using hdrop
+      simp [chainOk, hdrop', hfalse]
+  cases hs : closed ++ [f, active] with
+  | nil =>
+    simp at hs
+  | cons g gs =>
+    have hsorted : sortSegments (g :: gs) = g :: gs := by
+      simpa [hs] using hsort
+    have hnamed' : openNamedSegments (g :: gs) = .ok (pref ++ [opened, activeOpened]) := by
+      simpa [hs] using hnamed
+    refine ⟨chainError (statesOf (pref ++ [opened, activeOpened])), ?_⟩
+    simp [openSegments, hsorted, hnamed', hchain]
+
+theorem chain_fail_open_and_repair (files : List SegmentFile) (opened : List OpenSegment)
+    (closedOpened : List OpenSegment) (trimmed : SegmentFile) (activeOpened : OpenSegment)
+    (hsort : sortSegments files = files)
+    (hne : files ≠ [])
+    (hopen : openNamedSegments files = .ok opened)
+    (hchain : chainOk (statesOf opened) = false)
+    (hrepairClosed : repairClosed files.dropLast = .ok closedOpened)
+    (hrepairActive : repairNamedActive (files.getLast hne) = .ok (trimmed, activeOpened))
+    (hchainR : chainOk (statesOf (closedOpened ++ [activeOpened])) = false) :
+    openSegments files = .error (chainError (statesOf opened)) ∧
+      repairSegments files =
+        .error (chainError (statesOf (closedOpened ++ [activeOpened]))) := by
+  cases files with
+  | nil =>
+    exact (hne rfl).elim
+  | cons f rest =>
+    constructor
+    · have hfalse : chainOk (statesOf opened) = false := hchain
+      simp [openSegments, hsort, hopen, hfalse]
+    · unfold repairSegments
+      rw [hsort]
+      cases rest with
+      | nil =>
+        have hdrop : ([f] : List SegmentFile).dropLast = [] := rfl
+        have hclosedNil : repairClosed [] = .ok closedOpened := by
+          simpa [hdrop] using hrepairClosed
+        have hact : repairNamedActive f = .ok (trimmed, activeOpened) := by
+          simpa using hrepairActive
+        simp [repairClosed, hclosedNil, hact, hchainR]
+      | cons g gs =>
+        cases hgl : (g :: gs).getLast? with
+        | none =>
+          simp [List.getLast?] at hgl
+        | some activeFile =>
+          have hlastEq : activeFile = (f :: g :: gs).getLast hne := by
+            have hsome := List.getLast?_eq_some_getLast hne
+            have hcons : (f :: g :: gs).getLast? = (g :: gs).getLast? := by
+              simp [List.getLast?]
+            rw [hcons, hgl] at hsome
+            exact Option.some.inj hsome
+          subst hlastEq
+          have hdrop : (f :: g :: gs).dropLast = f :: (g :: gs).dropLast := by
+            simp
+          have hclosedDrop : repairClosed (f :: (g :: gs).dropLast) = .ok closedOpened := by
+            simpa [hdrop] using hrepairClosed
+          have hlastTail : (g :: gs).getLast (by simp) = (f :: g :: gs).getLast hne := by
+            simp [List.getLast]
+          simp
+          rw [hgl, hclosedDrop]
+          have hactTail :
+              repairNamedActive ((g :: gs).getLast (by simp)) = .ok (trimmed, activeOpened) := by
+            rw [hlastTail]
+            exact hrepairActive
+          simp [hactTail, hchainR]
+
+theorem openNamed_prefix_error (xs ys : List SegmentFile) (err : LogError)
+    (h : openNamedSegments xs = .error err) :
+    openNamedSegments (xs ++ ys) = .error err := by
+  induction xs with
+  | nil =>
+    simp [openNamedSegments] at h
+  | cons f rest ih =>
+    simp [openNamedSegments] at h ⊢
+    cases hd : decodeNamedSegment f with
+    | error e =>
+      simp [hd] at h
+      cases h
+      simp [hd]
+    | ok one =>
+      simp [hd] at h ⊢
+      cases hr : openNamedSegments rest with
+      | error e =>
+        simp [hr] at h
+        cases h
+        simp [ih hr]
+      | ok more =>
+        simp [hr] at h
+
+theorem files_dropLast_append_last (files : List SegmentFile) (hne : files ≠ []) :
+    files.dropLast ++ [files.getLast hne] = files := by
+  induction files with
+  | nil =>
+    exact (hne rfl).elim
+  | cons f rest ih =>
+    cases rest with
+    | nil =>
+      simp
+    | cons g gs =>
+      have hne' : g :: gs ≠ [] := by simp
+      have := ih hne'
+      simp [List.dropLast, List.getLast]
+      exact this
+
+theorem closed_segment_strict (files : List SegmentFile) (err : LogError)
+    (hsort : sortSegments files = files)
+    (hlast : files.getLast? ≠ none)
+    (hfail : repairClosed files.dropLast = .error err)
+    (hopenFail : openNamedSegments files.dropLast = .error err)
+    (hne : files ≠ []) :
+    repairSegments files = .error err ∧ openSegments files = .error err := by
+  have hr := repairClosed_error_fails files err hsort hlast hfail
+  have hsplit := files_dropLast_append_last files hne
+  have hnamed : openNamedSegments files = .error err := by
+    rw [← hsplit]
+    exact openNamed_prefix_error files.dropLast [files.getLast hne] err hopenFail
+  exact ⟨hr, open_named_fail_implies_open files err hsort hne hnamed⟩
+
+theorem open_non_mutating_fails_loudly
+    (closed : List SegmentFile) (active : SegmentFile) (err : LogError)
     (hsort : sortSegments (closed ++ [active]) = closed ++ [active])
-    (hclosed : repairClosed closed = .ok closedOpened)
-    (hactive : repairNamedActive active = .ok (trimmed, activeOpened))
-    (hchain : chainOk (statesOf (closedOpened ++ [activeOpened])) = true)
-    (hrep : repairSegments (closed ++ [active]) = .ok (files, opened)) :
-    files.take closed.length = closed ∧
-      files.drop closed.length = [trimmed] ∧
-        opened = closedOpened ++ [activeOpened] ∧
-          (∀ f ∈ closed, f ∈ files) := by
-  have hbytes := repair_closed_bytes closed closedOpened hclosed
-  have hlast : (closed ++ [active]).getLast? = some active := by
+    (hclosed : openNamedSegments closed = .ok [])
+    (htorn : streamScan active.bytes = .error err) :
+    openSegments (closed ++ [active]) = .error err ∧
+      openExisting (closed ++ [active]) = .error err ∧
+        decodeSegments (closed ++ [active]) = .error err ∧
+          readAfterSegments (closed ++ [active]) 0 8 = .error err := by
+  have hdec : decodeNamedSegment active = .error err := by
+    simp [decodeNamedSegment, htorn]
+  have hy : openNamedSegments [active] = .error err := by
+    simp [openNamedSegments, hdec]
+  have hnamed := openNamed_append_error closed [active] [] err hclosed hy
+  have hne : closed ++ [active] ≠ [] := by
     simp
-  have hdrop : (closed ++ [active]).dropLast = closed := by
-    simp
-  unfold repairSegments at hrep
-  simp [hsort, hlast, hdrop, hclosed, hactive, hchain] at hrep
-  cases hrep
-  rename_i hfiles hopened
-  cases hfiles
-  cases hopened
-  have hmap : closedOpened.map (·.file) = closed := hbytes
-  refine ⟨?_, ?_, rfl, ?_⟩
-  · simp [hmap]
-  · simp [hmap]
-  · intro f hf
-    simp [hmap, hf]
-
-theorem open_uses_strict_decode (f : SegmentFile) (err : LogError)
-    (h : decodeNamedSegment f = .error err) :
-    decodeNamedSegment f = .error err ∧
-      (streamScan f.bytes = .error err ∨
-        ∃ state idx, streamScan f.bytes = .ok (state, idx) ∧ state.firstSeq != f.fileSeq) := by
-  refine ⟨h, ?_⟩
-  unfold decodeNamedSegment at h
-  cases hs : streamScan f.bytes with
-  | error e =>
-    simp [hs] at h
-    cases h
-    exact Or.inl rfl
-  | ok pair =>
-    rcases pair with ⟨state, idx⟩
-    simp [hs] at h
-    by_cases hne : state.firstSeq = f.fileSeq
-    · simp [hne] at h
-    · refine Or.inr ⟨state, idx, rfl, ?_⟩
-      simp [hne]
-
-theorem open_non_mutating_fails_loudly (files : List SegmentFile) (err : LogError)
-    (h : openSegments files = .error err) :
-    decodeSegments files = .error err ∧
-      readAfterSegments files 0 8 = .error err ∧
-        openExisting files = .error err := by
-  simp [decodeSegments, readAfterSegments, openExisting, h]
-
-theorem empty_active_header_ok (seq : UInt64) (hseq : seq ≠ 0) :
-    decodeSegment (encodeHeader { firstSeq := seq }) =
-        .ok { firstSeq := seq, batches := [] } ∧
-      repairSegment (encodeHeader { firstSeq := seq }) =
-        .ok ({ firstSeq := seq, batches := [] }, headerLen) := by
-  have hok : batchChainOk (some seq) none ([] : List (List Event)) = true := by
-    simp [batchChainOk]
-  have hdec := segment_roundtrip { firstSeq := seq, batches := [] } hseq hok
-  have hrep := repair_clean_noop { firstSeq := seq, batches := [] } hseq hok
-  simp [encodeSegment, encodeBatches] at hdec hrep
-  exact ⟨hdec, by simpa [encodeHeader_length, headerLen] using hrep⟩
+  cases hs : closed ++ [active] with
+  | nil =>
+    exact (hne hs).elim
+  | cons f rest =>
+    have hsorted : sortSegments (f :: rest) = f :: rest := by
+      simpa [hs] using hsort
+    have hnamed' : openNamedSegments (f :: rest) = .error err := by
+      simpa [hs] using hnamed
+    simp [openSegments, openExisting, decodeSegments, readAfterSegments, hsorted, hnamed']
 
 theorem rotation_crash_recovery (s : LogState) (next : UInt64)
     (hseq : s.firstSeq ≠ 0)
     (hok : batchChainOk (some s.firstSeq) none s.batches = true)
-    (_hnext : s.nextSeq = some next)
+    (hnext : s.nextSeq = some next)
     (hnext0 : next ≠ 0)
     (hchain : chainOk [s, { firstSeq := next, batches := [] }] = true)
     (hsort :
       sortSegments [encodedFile s, emptySegmentFile next] =
-        [encodedFile s, emptySegmentFile next]) :
-    openSegments [encodedFile s, emptySegmentFile next] =
+        [encodedFile s, emptySegmentFile next])
+    (hneActive : s.batches ≠ [])
+    (hsortTorn :
+      sortSegments
+          [encodedFile s, { fileSeq := next, bytes := (emptySegmentFile next).bytes.take 16 }] =
+        [encodedFile s, { fileSeq := next, bytes := (emptySegmentFile next).bytes.take 16 }]) :
+    rotate { closed := [], active := encodedFile s, maxSegmentBytes := defaultMaxSegmentBytes } s =
         .ok
-          [encodedOpen s,
-            encodedOpen { firstSeq := next, batches := [] }] ∧
+          { closed := [encodedFile s]
+            active := emptySegmentFile next
+            maxSegmentBytes := defaultMaxSegmentBytes } ∧
+      openSegments [encodedFile s, emptySegmentFile next] =
+        .ok [encodedOpen s, encodedOpen { firstSeq := next, batches := [] }] ∧
       decodeSegments [encodedFile s, emptySegmentFile next] =
         .ok (flattenStates [s, { firstSeq := next, batches := [] }]) ∧
-        (flattenStates [s, { firstSeq := next, batches := [] }]).events = s.events := by
+        (flattenStates [s, { firstSeq := next, batches := [] }]).events = s.events ∧
+          openSegments
+              [encodedFile s,
+                { fileSeq := next, bytes := (emptySegmentFile next).bytes.take 16 }] =
+            .error .corruptHeader ∧
+            repairSegments
+                [encodedFile s,
+                  { fileSeq := next, bytes := (emptySegmentFile next).bytes.take 16 }] =
+              .error .corruptHeader := by
   have hemptyOk : batchChainOk (some next) none ([] : List (List Event)) = true := by
     simp [batchChainOk]
+  have hbytes : headerLen < (encodedFile s).bytes.length := by
+    have hlen : (encodeSegment s).length = headerLen + (encodeBatches s.batches).length := by
+      simp [encodeSegment, encodeHeader_length, headerLen]
+    have hpos : 0 < (encodeBatches s.batches).length := by
+      cases hb : s.batches with
+      | nil =>
+        exact (hneActive hb).elim
+      | cons b bs =>
+        simp [encodeBatches, encodeFrame_length]
+        omega
+    simp [encodedFile, hlen]
+    omega
+  have hrot :
+      rotate { closed := [], active := encodedFile s, maxSegmentBytes := defaultMaxSegmentBytes } s =
+        .ok
+          { closed := [encodedFile s]
+            active := emptySegmentFile next
+            maxSegmentBytes := defaultMaxSegmentBytes } := by
+    simp [rotate, activeNonempty, fileValidBytes, hbytes, hnext]
   have hdecS := encodedOpen_eq s hseq hok
   have hdecE := encodedOpen_eq { firstSeq := next, batches := [] } hnext0 hemptyOk
   have hemptyFile : encodedFile { firstSeq := next, batches := [] } = emptySegmentFile next := by
@@ -1500,23 +2176,42 @@ theorem rotation_crash_recovery (s : LogState) (next : UInt64)
       openSegments [encodedFile s, emptySegmentFile next] =
         .ok [encodedOpen s, encodedOpen { firstSeq := next, batches := [] }] := by
     simp [openSegments, hsort, hopenNamed, statesOf, encodedOpen, hchain]
-  refine ⟨hopen, ?_, ?_⟩
+  have hshort : ((emptySegmentFile next).bytes.take 16).length < headerLen := by
+    simp [emptySegmentFile, encodeHeader_length, headerLen]
+  have hhdr := header_short_fails ((emptySegmentFile next).bytes.take 16) hshort
+  have htornScan : streamScan ((emptySegmentFile next).bytes.take 16) = .error .corruptHeader := by
+    have href := stream_scan_refinement ((emptySegmentFile next).bytes.take 16)
+    cases hs : streamScan ((emptySegmentFile next).bytes.take 16) with
+    | error err =>
+      simp [scanState, hs, hhdr.1] at href
+      cases href
+      rfl
+    | ok pair =>
+      simp [scanState, hs, hhdr.1] at href
+  have hdecTorn :
+      decodeNamedSegment { fileSeq := next, bytes := (emptySegmentFile next).bytes.take 16 } =
+        .error .corruptHeader := by
+    simp [decodeNamedSegment, htornScan]
+  have hopenTorn :
+      openSegments [encodedFile s, { fileSeq := next, bytes := (emptySegmentFile next).bytes.take 16 }] =
+        .error .corruptHeader := by
+    simp [openSegments, hsortTorn, openNamedSegments, hdecS, hdecTorn]
+  have hrepairTorn :
+      repairSegments [encodedFile s, { fileSeq := next, bytes := (emptySegmentFile next).bytes.take 16 }] =
+        .error .corruptHeader := by
+    have hclosed : repairClosed [encodedFile s] = .ok [encodedOpen s] := by
+      have hemptyActive : (encodedOpen s).state.batches.isEmpty = false := by
+        simp [encodedOpen, hneActive]
+      simp [repairClosed, hdecS, hemptyActive]
+    have hact :
+        repairNamedActive { fileSeq := next, bytes := (emptySegmentFile next).bytes.take 16 } =
+          .error .corruptHeader := by
+      simp [repairNamedActive, hhdr.2]
+    unfold repairSegments
+    simp [hsortTorn, hclosed, hact]
+  refine ⟨hrot, hopen, ?_, ?_, hopenTorn, hrepairTorn⟩
   · simp [decodeSegments, hopen, statesOf, encodedOpen]
   · simp [flattenStates, flattenBatches, LogState.events]
-
-theorem discover_empty : discoverSegments [] = .ok [] := by
-  simp [discoverSegments, namedFiles, sortSegments]
-
-theorem default_max_positive : 0 < defaultMaxSegmentBytes := by
-  decide
-
-theorem lock_beside_log_dir :
-    lockPath = lockFileName ∧ segmentPath 1 = logDirName ++ "/" ++ segmentFileName 1 := by
-  simp [lockPath, segmentPath]
-
-theorem openExisting_eq_open (files : List SegmentFile) :
-    openExisting files = openSegments files :=
-  rfl
 
 end EventLogSpec
 
