@@ -62,6 +62,7 @@ inductive TraceOp where
   | iterAll
   | reopen
   | truncate (k : Nat)
+  | repair (k : Nat)
 
 def applyOp (s : LogState) : TraceOp → List String × LogState
   | .append ts payload =>
@@ -83,14 +84,19 @@ def applyOp (s : LogState) : TraceOp → List String × LogState
   | .iterAll =>
     (s.events.map renderEvent, s)
   | .reopen =>
-    match decodeSegment .active (encodeSegment s) with
+    match decodeSegment (encodeSegment s) with
     | .error e => ([renderError e], s)
     | .ok s' => (["ok reopen"], s')
   | .truncate k =>
     let encoded := encodeSegment s
-    match decodeSegment .active (encoded.take k) with
+    match decodeSegment (encoded.take k) with
     | .error e => ([renderError e], s)
     | .ok s' => (["ok truncate"], s')
+  | .repair k =>
+    let encoded := encodeSegment s
+    match repairSegment (encoded.take k) with
+    | .error e => ([renderError e], s)
+    | .ok (s', _) => (["ok repair"], s')
 
 def traceFrom (s : LogState) : List TraceOp → List String
   | [] => ["end"]
@@ -137,6 +143,10 @@ def parseOp (line : String) : Option TraceOp :=
   | ["T", k] =>
     match parseNat k with
     | some n => some (.truncate n)
+    | none => none
+  | ["P", k] =>
+    match parseNat k with
+    | some n => some (.repair n)
     | none => none
   | _ => none
 

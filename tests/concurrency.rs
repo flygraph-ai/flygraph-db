@@ -1,12 +1,12 @@
-#[path = "common/mod.rs"]
-mod common;
+#[path = "tempdir/mod.rs"]
+mod tempdir;
 
 use std::env;
 use std::fs;
 use std::process::{Command, Stdio};
 
-use common::temp_dir;
 use flygraph_db::EventLog;
+use tempdir::temp_dir;
 
 #[test]
 fn multiprocess_lock_serializes_appends() {

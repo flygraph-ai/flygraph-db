@@ -184,11 +184,6 @@ inductive LogError where
   | corruptBody
   deriving DecidableEq, Repr
 
-inductive SegmentMode where
-  | active
-  | closed
-  deriving DecidableEq, Repr
-
 structure Header where
   firstSeq : UInt64
   deriving DecidableEq, Repr
@@ -425,41 +420,63 @@ def nextSeqAfter (expected : Option UInt64) (events : List Event) : Option UInt6
   | some e => succSeq e.seq
   | none => expected
 
-def decodeFramesFuel (fuel : Nat) (mode : SegmentMode) (expectedSeq : Option UInt64)
+def decodeFramesFuel (fuel : Nat) (expectedSeq : Option UInt64)
     (lastTs : Option Int64) (bs : Bytes) : Except LogError (List (List Event)) :=
   match fuel with
-  | 0 =>
-    match mode with
-    | .active => .ok []
-    | .closed => if bs.isEmpty then .ok [] else .error .corruptBody
+  | 0 => if bs.isEmpty then .ok [] else .error .corruptBody
   | fuel + 1 =>
     match readFrame expectedSeq lastTs bs with
     | .eof => .ok []
-    | .torn =>
-      match mode with
-      | .active => .ok []
-      | .closed => .error .corruptBody
+    | .torn => .error .corruptBody
     | .bad err => .error err
     | .got events rest =>
-      match decodeFramesFuel fuel mode (nextSeqAfter expectedSeq events)
+      match decodeFramesFuel fuel (nextSeqAfter expectedSeq events)
           (lastTsAfter lastTs events) rest with
       | .error err => .error err
       | .ok batches => .ok (events :: batches)
 
-def decodeFrames (mode : SegmentMode) (expectedSeq : Option UInt64) (lastTs : Option Int64)
+def decodeFrames (expectedSeq : Option UInt64) (lastTs : Option Int64)
     (bs : Bytes) : Except LogError (List (List Event)) :=
-  decodeFramesFuel (bs.length + 1) mode expectedSeq lastTs bs
+  decodeFramesFuel (bs.length + 1) expectedSeq lastTs bs
 
-def decodeSegment (mode : SegmentMode) (bs : Bytes) : Except LogError LogState :=
+def decodeSegment (bs : Bytes) : Except LogError LogState :=
   match decodeHeader bs with
   | .error err => .error err
   | .ok (h, rest) =>
     if h.firstSeq == 0 then
       .error .corruptHeader
     else
-      match decodeFrames mode (some h.firstSeq) none rest with
+      match decodeFrames (some h.firstSeq) none rest with
       | .error err => .error err
       | .ok batches => .ok { firstSeq := h.firstSeq, batches }
+
+def repairFramesFuel (fuel : Nat) (expectedSeq : Option UInt64)
+    (lastTs : Option Int64) (bs : Bytes) : Except LogError (List (List Event) × Nat) :=
+  match fuel with
+  | 0 => .ok ([], 0)
+  | fuel + 1 =>
+    match readFrame expectedSeq lastTs bs with
+    | .eof => .ok ([], 0)
+    | .torn => .ok ([], 0)
+    | .bad err => .error err
+    | .got events rest =>
+      match repairFramesFuel fuel (nextSeqAfter expectedSeq events)
+          (lastTsAfter lastTs events) rest with
+      | .error err => .error err
+      | .ok (batches, consumed) =>
+        .ok (events :: batches, bs.length - rest.length + consumed)
+
+def repairSegment (bs : Bytes) : Except LogError (LogState × Nat) :=
+  match decodeHeader bs with
+  | .error err => .error err
+  | .ok (h, rest) =>
+    if h.firstSeq == 0 then
+      .error .corruptHeader
+    else
+      match repairFramesFuel (rest.length + 1) (some h.firstSeq) none rest with
+      | .error err => .error err
+      | .ok (batches, consumed) =>
+        .ok ({ firstSeq := h.firstSeq, batches }, headerLen + consumed)
 
 def encodeBatches : List (List Event) → Bytes
   | [] => []
@@ -772,16 +789,16 @@ theorem encodeBatches_length_ge (batches : List (List Event)) :
     simp [encodeBatches, encodeFrame, encodeU32_length]
     omega
 
-theorem decodeFramesFuel_encode (mode : SegmentMode) (seq : Option UInt64) (ts : Option Int64)
+theorem decodeFramesFuel_encode (seq : Option UInt64) (ts : Option Int64)
     (batches : List (List Event)) (fuel : Nat)
     (hok : batchChainOk seq ts batches = true)
     (hfuel : batches.length < fuel) :
-    decodeFramesFuel fuel mode seq ts (encodeBatches batches) = .ok batches := by
+    decodeFramesFuel fuel seq ts (encodeBatches batches) = .ok batches := by
   induction batches generalizing seq ts fuel with
   | nil =>
     cases fuel with
     | zero =>
-      cases mode <;> simp [decodeFramesFuel, encodeBatches, readFrame]
+      simp [decodeFramesFuel, encodeBatches]
     | succ fuel =>
       simp [decodeFramesFuel, encodeBatches, readFrame]
   | cons b bs ih =>
@@ -814,10 +831,10 @@ theorem decodeFramesFuel_encode (mode : SegmentMode) (seq : Option UInt64) (ts :
       simp [decodeFramesFuel, encodeBatches, hread]
       rw [ih (nextSeqAfter seq b) (lastTsAfter ts b) fuel hrest hfuel']
 
-theorem decodeFrames_encode (mode : SegmentMode) (seq : Option UInt64) (ts : Option Int64)
+theorem decodeFrames_encode (seq : Option UInt64) (ts : Option Int64)
     (batches : List (List Event))
     (hok : batchChainOk seq ts batches = true) :
-    decodeFrames mode seq ts (encodeBatches batches) = .ok batches := by
+    decodeFrames seq ts (encodeBatches batches) = .ok batches := by
   unfold decodeFrames
   apply decodeFramesFuel_encode
   · exact hok
@@ -827,14 +844,10 @@ theorem decodeFrames_encode (mode : SegmentMode) (seq : Option UInt64) (ts : Opt
 theorem segment_roundtrip (s : LogState)
     (hseq : s.firstSeq ≠ 0)
     (hok : batchChainOk (some s.firstSeq) none s.batches = true) :
-    decodeSegment .active (encodeSegment s) = .ok s ∧
-      decodeSegment .closed (encodeSegment s) = .ok s := by
+    decodeSegment (encodeSegment s) = .ok s := by
   have hh := header_roundtrip { firstSeq := s.firstSeq } hseq (encodeBatches s.batches)
-  constructor
-  · simp [decodeSegment, encodeSegment, hh, hseq,
-      decodeFrames_encode .active (some s.firstSeq) none s.batches hok]
-  · simp [decodeSegment, encodeSegment, hh, hseq,
-      decodeFrames_encode .closed (some s.firstSeq) none s.batches hok]
+  simp [decodeSegment, encodeSegment, hh, hseq,
+    decodeFrames_encode (some s.firstSeq) none s.batches hok]
 
 theorem flatten_append_singleton (batches : List (List Event)) (b : List Event) :
     (batches ++ [b]).flatten = batches.flatten ++ b := by
@@ -1156,8 +1169,8 @@ theorem stepAppendBatch_preserves_wellFormed (s s' : LogState) (inputs : List In
 theorem open_idempotent (s : LogState)
     (hseq : s.firstSeq ≠ 0)
     (hok : batchChainOk (some s.firstSeq) none s.batches = true) :
-    decodeSegment .active (encodeSegment s) = .ok s :=
-  (segment_roundtrip s hseq hok).1
+    decodeSegment (encodeSegment s) = .ok s :=
+  segment_roundtrip s hseq hok
 
 def encodeFrameLen (events : List Event) : Nat :=
   (encodeFrame events).length
@@ -1307,22 +1320,22 @@ theorem batchPrefix_cons (b : List Event) (bs cs : List (List Event))
     (h : batchPrefix bs cs) : batchPrefix (b :: bs) (b :: cs) :=
   ⟨rfl, h⟩
 
-theorem decodeFramesFuel_active_take
+theorem repairFramesFuel_take
     (seq : Option UInt64) (ts : Option Int64) (batches : List (List Event)) (fuel k : Nat)
     (hok : batchChainOk seq ts batches = true)
     (hk : k ≤ (encodeBatches batches).length)
     (hfuel : k < fuel) :
-    ∃ pref,
-      decodeFramesFuel fuel .active seq ts ((encodeBatches batches).take k) = .ok pref ∧
+    ∃ pref consumed,
+      repairFramesFuel fuel seq ts ((encodeBatches batches).take k) = .ok (pref, consumed) ∧
         batchPrefix pref batches := by
   induction batches generalizing seq ts fuel k with
   | nil =>
-    refine ⟨[], ?_, trivial⟩
+    refine ⟨[], 0, ?_, trivial⟩
     cases fuel with
     | zero =>
-      simp at hfuel
+      simp [repairFramesFuel, encodeBatches]
     | succ fuel =>
-      simp [encodeBatches, decodeFramesFuel, readFrame]
+      simp [encodeBatches, repairFramesFuel, readFrame]
   | cons b bs ih =>
     simp [batchChainOk] at hok
     have hbatch : batchOk seq ts b = true := hok.1
@@ -1352,11 +1365,11 @@ theorem decodeFramesFuel_active_take
         have hread := readFrame_truncated_encode seq ts b k hmax hlt
         cases hread with
         | inl heof =>
-          refine ⟨[], ?_, batchPrefix_nil _⟩
-          simp [decodeFramesFuel, htake, heof]
+          refine ⟨[], 0, ?_, batchPrefix_nil _⟩
+          simp [repairFramesFuel, htake, heof]
         | inr htorn =>
-          refine ⟨[], ?_, batchPrefix_nil _⟩
-          simp [decodeFramesFuel, htake, htorn]
+          refine ⟨[], 0, ?_, batchPrefix_nil _⟩
+          simp [repairFramesFuel, htake, htorn]
       · have hge : (encodeFrame b).length ≤ k := Nat.le_of_not_gt hlt
         have htake :
             (encodeBatches (b :: bs)).take k =
@@ -1375,19 +1388,21 @@ theorem decodeFramesFuel_active_take
             omega
           omega
         rcases ih (nextSeqAfter seq b) (lastTsAfter ts b) fuel
-            (k - (encodeFrame b).length) hrest hkbs hfuel' with ⟨pref, hdec, hpref⟩
-        refine ⟨b :: pref, ?_, batchPrefix_cons b pref bs hpref⟩
-        simp [decodeFramesFuel, htake, hread, hdec]
+            (k - (encodeFrame b).length) hrest hkbs hfuel' with ⟨pref, consumed, hdec, hpref⟩
+        refine ⟨b :: pref, ((encodeBatches (b :: bs)).take k).length -
+            ((encodeBatches bs).take (k - (encodeFrame b).length)).length + consumed, ?_,
+          batchPrefix_cons b pref bs hpref⟩
+        simp [repairFramesFuel, htake, hread, hdec]
 
-theorem torn_tail_prefix_recovery (s : LogState)
+theorem repair_prefix_recovery (s : LogState)
     (hseq : s.firstSeq ≠ 0)
     (hok : batchChainOk (some s.firstSeq) none s.batches = true)
     (k : Nat)
     (hk1 : headerLen ≤ k)
     (hk2 : k ≤ (encodeSegment s).length) :
-    ∃ pref,
-      decodeSegment .active ((encodeSegment s).take k) =
-        .ok { firstSeq := s.firstSeq, batches := pref } ∧
+    ∃ pref validLen,
+      repairSegment ((encodeSegment s).take k) =
+        .ok ({ firstSeq := s.firstSeq, batches := pref }, validLen) ∧
       batchPrefix pref s.batches := by
   have htake :
       (encodeSegment s).take k =
@@ -1405,14 +1420,14 @@ theorem torn_tail_prefix_recovery (s : LogState)
   have hfuel : k - 32 < ((encodeBatches s.batches).take (k - 32)).length + 1 := by
     simp [List.length_take]
     omega
-  rcases decodeFramesFuel_active_take (some s.firstSeq) none s.batches
+  rcases repairFramesFuel_take (some s.firstSeq) none s.batches
       (((encodeBatches s.batches).take (k - 32)).length + 1) (k - 32) hok hkbs hfuel with
-    ⟨pref, hdec, hpref⟩
-  refine ⟨pref, ?_, hpref⟩
+    ⟨pref, consumed, hdec, hpref⟩
+  refine ⟨pref, headerLen + consumed, ?_, hpref⟩
   have hlenTake : ((encodeBatches s.batches).take (k - 32)).length = k - 32 := by
     simp [List.length_take, hkbs]
   rw [hlenTake] at hdec
-  simp [decodeSegment, htake, hh, hseq, decodeFrames, hlenTake, hdec]
+  simp [repairSegment, htake, hh, hseq, hlenTake, hdec]
 
 theorem decodeRecords_succ_ne_nil (n : Nat) (bs : Bytes) (evs : List Event) (rest : Bytes)
     (h : decodeRecords (n + 1) bs = some (evs, rest)) :
@@ -1605,25 +1620,19 @@ theorem readFrame_got_props (seq : Option UInt64) (ts : Option Int64) (bs : Byte
                 exact decodeFrameBody_ok_props seq ts body evs hbody
             · simp [hbad] at h
 
-theorem decodeFramesFuel_ok_props (fuel : Nat) (mode : SegmentMode) (seq : Option UInt64)
+theorem decodeFramesFuel_ok_props (fuel : Nat) (seq : Option UInt64)
     (ts : Option Int64) (bs : Bytes) (batches : List (List Event))
-    (h : decodeFramesFuel fuel mode seq ts bs = .ok batches) :
+    (h : decodeFramesFuel fuel seq ts bs = .ok batches) :
     batchesNonempty batches = true ∧
       batchSeqsOk seq batches = true ∧
       batchTsOk ts batches = true := by
   induction fuel generalizing seq ts bs batches with
   | zero =>
-    cases mode with
-    | active =>
-      simp [decodeFramesFuel] at h
-      cases h
+    simp [decodeFramesFuel] at h
+    split at h
+    · cases h
       simp [batchesNonempty, batchSeqsOk, batchTsOk]
-    | closed =>
-      simp [decodeFramesFuel] at h
-      split at h
-      · cases h
-        simp [batchesNonempty, batchSeqsOk, batchTsOk]
-      · cases h
+    · cases h
   | succ fuel ih =>
     simp [decodeFramesFuel] at h
     cases hread : readFrame seq ts bs with
@@ -1632,18 +1641,12 @@ theorem decodeFramesFuel_ok_props (fuel : Nat) (mode : SegmentMode) (seq : Optio
       cases h
       simp [batchesNonempty, batchSeqsOk, batchTsOk]
     | torn =>
-      cases mode with
-      | active =>
-        simp [hread] at h
-        cases h
-        simp [batchesNonempty, batchSeqsOk, batchTsOk]
-      | closed =>
-        simp [hread] at h
+      simp [hread] at h
     | bad err =>
       simp [hread] at h
     | got events rest =>
       simp [hread] at h
-      cases hrest : decodeFramesFuel fuel mode (nextSeqAfter seq events) (lastTsAfter ts events) rest with
+      cases hrest : decodeFramesFuel fuel (nextSeqAfter seq events) (lastTsAfter ts events) rest with
       | error err =>
         simp [hrest] at h
       | ok more =>
@@ -1651,6 +1654,52 @@ theorem decodeFramesFuel_ok_props (fuel : Nat) (mode : SegmentMode) (seq : Optio
         cases h
         have hprops := readFrame_got_props seq ts bs events rest hread
         have hmore := ih (nextSeqAfter seq events) (lastTsAfter ts events) rest more hrest
+        rcases hprops.2.1 with ⟨n, hseq, _, hfrom⟩
+        subst hseq
+        refine ⟨?_, ?_, ?_⟩
+        · simp [batchesNonempty]
+          exact ⟨by simpa using hprops.1, hmore.1⟩
+        · simp [batchSeqsOk, hfrom, hmore.2.1]
+        · simp [batchTsOk, hprops.2.2, hmore.2.2]
+
+theorem repairFramesFuel_ok_props (fuel : Nat) (seq : Option UInt64)
+    (ts : Option Int64) (bs : Bytes) (batches : List (List Event)) (consumed : Nat)
+    (h : repairFramesFuel fuel seq ts bs = .ok (batches, consumed)) :
+    batchesNonempty batches = true ∧
+      batchSeqsOk seq batches = true ∧
+      batchTsOk ts batches = true := by
+  induction fuel generalizing seq ts bs batches consumed with
+  | zero =>
+    unfold repairFramesFuel at h
+    cases h
+    simp [batchesNonempty, batchSeqsOk, batchTsOk]
+  | succ fuel ih =>
+    simp [repairFramesFuel] at h
+    cases hread : readFrame seq ts bs with
+    | eof =>
+      rw [hread] at h
+      cases h
+      simp [batchesNonempty, batchSeqsOk, batchTsOk]
+    | torn =>
+      rw [hread] at h
+      cases h
+      simp [batchesNonempty, batchSeqsOk, batchTsOk]
+    | bad err =>
+      rw [hread] at h
+      cases h
+    | got events rest =>
+      rw [hread] at h
+      dsimp at h
+      cases hrest : repairFramesFuel fuel (nextSeqAfter seq events) (lastTsAfter ts events) rest with
+      | error err =>
+        rw [hrest] at h
+        cases h
+      | ok pair =>
+        rcases pair with ⟨more, consumed'⟩
+        rw [hrest] at h
+        cases h
+        have hprops := readFrame_got_props seq ts bs events rest hread
+        have hmore := ih (nextSeqAfter seq events) (lastTsAfter ts events) rest more consumed' hrest
         rcases hprops.2.1 with ⟨n, hseq, _, hfrom⟩
         subst hseq
         refine ⟨?_, ?_, ?_⟩
@@ -1684,7 +1733,7 @@ theorem stepAppendBatch_overflow_fails (s : LogState) (inputs : List Input)
   simp [stepAppendBatch, hempty, hfit, hts, hov]
 
 theorem recovered_segment_wellFormed (bs : Bytes) (s : LogState)
-    (h : decodeSegment .active bs = .ok s) :
+    (h : decodeSegment bs = .ok s) :
     wellFormed s = true := by
   unfold decodeSegment at h
   cases hdec : decodeHeader bs with
@@ -1696,15 +1745,44 @@ theorem recovered_segment_wellFormed (bs : Bytes) (s : LogState)
     split at h
     · cases h
     · rename_i hnz
-      cases hframes : decodeFrames .active (some hdr.firstSeq) none rest with
+      cases hframes : decodeFrames (some hdr.firstSeq) none rest with
       | error err =>
         simp [hframes] at h
       | ok batches =>
         simp [hframes] at h
         cases h
         have hprops :=
-          decodeFramesFuel_ok_props (rest.length + 1) .active (some hdr.firstSeq) none rest batches
+          decodeFramesFuel_ok_props (rest.length + 1) (some hdr.firstSeq) none rest batches
             (by simpa [decodeFrames] using hframes)
+        have hseq := seqsFrom_of_batchSeqsOk hdr.firstSeq batches hprops.2.1
+        have hts := timestamps_of_batchTsOk none batches hprops.2.2
+        simp [wellFormed, LogState.events]
+        exact ⟨⟨⟨by simpa using hnz, hprops.1⟩, hseq⟩, hts⟩
+
+theorem repaired_segment_wellFormed (bs : Bytes) (s : LogState) (validLen : Nat)
+    (h : repairSegment bs = .ok (s, validLen)) :
+    wellFormed s = true := by
+  unfold repairSegment at h
+  cases hdec : decodeHeader bs with
+  | error err =>
+    simp [hdec] at h
+  | ok p =>
+    rcases p with ⟨hdr, rest⟩
+    simp [hdec] at h
+    split at h
+    · cases h
+    · rename_i hnz
+      cases hframes : repairFramesFuel (rest.length + 1) (some hdr.firstSeq) none rest with
+      | error err =>
+        simp [hframes] at h
+      | ok pair =>
+        rcases pair with ⟨batches, consumed⟩
+        simp [hframes] at h
+        cases h
+        subst s
+        have hprops :=
+          repairFramesFuel_ok_props (rest.length + 1) (some hdr.firstSeq) none rest batches consumed
+            hframes
         have hseq := seqsFrom_of_batchSeqsOk hdr.firstSeq batches hprops.2.1
         have hts := timestamps_of_batchTsOk none batches hprops.2.2
         simp [wellFormed, LogState.events]
@@ -1717,13 +1795,13 @@ def batchBoundary : List (List Event) → Nat → Prop
     k + 1 = (encodeFrame b).length ∨
       ((encodeFrame b).length ≤ k + 1 ∧ batchBoundary bs (k + 1 - (encodeFrame b).length))
 
-theorem decodeFramesFuel_closed_trunc
+theorem decodeFramesFuel_strict_trunc
     (seq : Option UInt64) (ts : Option Int64) (batches : List (List Event)) (fuel k : Nat)
     (hok : batchChainOk seq ts batches = true)
     (hk : k ≤ (encodeBatches batches).length)
     (hfuel : k < fuel)
     (hnot : ¬ batchBoundary batches k) :
-    decodeFramesFuel fuel .closed seq ts ((encodeBatches batches).take k) = .error .corruptBody := by
+    decodeFramesFuel fuel seq ts ((encodeBatches batches).take k) = .error .corruptBody := by
   induction batches generalizing seq ts fuel k with
   | nil =>
     cases k with
@@ -1837,14 +1915,14 @@ theorem decodeFramesFuel_closed_trunc
           (k - (encodeFrame b).length) hrest hkbs hfuel' hnot'
         simp [decodeFramesFuel, htake, hread, this]
 
-theorem closed_segment_truncation_fails (s : LogState)
+theorem open_truncation_fails (s : LogState)
     (hseq : s.firstSeq ≠ 0)
     (hok : batchChainOk (some s.firstSeq) none s.batches = true)
     (k : Nat)
     (hk1 : headerLen ≤ k)
     (hk2 : k < (encodeSegment s).length)
     (hnot : ¬ batchBoundary s.batches (k - 32)) :
-    decodeSegment .closed ((encodeSegment s).take k) = .error .corruptBody := by
+    decodeSegment ((encodeSegment s).take k) = .error .corruptBody := by
   have htake :
       (encodeSegment s).take k =
         encodeHeader { firstSeq := s.firstSeq } ++ (encodeBatches s.batches).take (k - 32) := by
@@ -1863,7 +1941,7 @@ theorem closed_segment_truncation_fails (s : LogState)
   have hfuel : k - 32 < ((encodeBatches s.batches).take (k - 32)).length + 1 := by
     simp [hlenTake]
   have hdec :=
-    decodeFramesFuel_closed_trunc (some s.firstSeq) none s.batches
+    decodeFramesFuel_strict_trunc (some s.firstSeq) none s.batches
       (((encodeBatches s.batches).take (k - 32)).length + 1) (k - 32) hok hkbs hfuel hnot
   rw [hlenTake] at hdec
   simp [decodeSegment, htake, hh, hseq, decodeFrames, hlenTake, hdec]
@@ -1883,8 +1961,66 @@ theorem decodeFrameBody_max_wrap_fails :
       .error .seqGap := by
   rfl
 
+theorem repairFramesFuel_encode (seq : Option UInt64) (ts : Option Int64)
+    (batches : List (List Event)) (fuel : Nat)
+    (hok : batchChainOk seq ts batches = true)
+    (hfuel : batches.length < fuel) :
+    repairFramesFuel fuel seq ts (encodeBatches batches) =
+      .ok (batches, (encodeBatches batches).length) := by
+  induction batches generalizing seq ts fuel with
+  | nil =>
+    cases fuel with
+    | zero =>
+      simp [repairFramesFuel, encodeBatches]
+    | succ fuel =>
+      simp [repairFramesFuel, encodeBatches, readFrame]
+  | cons b bs ih =>
+    cases fuel with
+    | zero =>
+      simp at hfuel
+    | succ fuel =>
+      simp [batchChainOk] at hok
+      have hbatch : batchOk seq ts b = true := hok.1
+      have hrest : batchChainOk (nextSeqAfter seq b) (lastTsAfter ts b) bs = true := hok.2
+      simp [batchOk] at hbatch
+      have hseqn : seq ≠ none := by
+        have := hbatch.1.1.1.1.1.1
+        simpa using this
+      have hseq0 : seq ≠ some 0 := by
+        have := hbatch.1.1.1.1.1.2
+        simpa using this
+      have hp : payloadsFitEvents b = true := hbatch.1.1.1.1.2
+      have hbne : b ≠ [] := by
+        have := hbatch.1.1.1.2
+        simpa using this
+      have hseqb : seqsOk seq b = true := hbatch.1.1.2
+      have htsb : timestampsOk ts (b.map (·.timestamp)) = true := hbatch.1.2
+      have hmax : (frameBody b).length ≤ maxFrameLen := hbatch.2
+      have hread :=
+        frame_roundtrip seq ts b hp hbne hseqb hseqn hseq0 htsb hmax (encodeBatches bs)
+      have hfuel' : bs.length < fuel := by
+        simp [List.length] at hfuel
+        omega
+      have ih' := ih (nextSeqAfter seq b) (lastTsAfter ts b) fuel hrest hfuel'
+      simp [repairFramesFuel, encodeBatches, hread, ih']
+      try omega
+
+theorem repair_clean_noop (s : LogState)
+    (hseq : s.firstSeq ≠ 0)
+    (hok : batchChainOk (some s.firstSeq) none s.batches = true) :
+    repairSegment (encodeSegment s) = .ok (s, (encodeSegment s).length) := by
+  have hh := header_roundtrip { firstSeq := s.firstSeq } hseq (encodeBatches s.batches)
+  have hfuel : s.batches.length < (encodeBatches s.batches).length + 1 := by
+    have := encodeBatches_length_ge s.batches
+    omega
+  have hrepair :=
+    repairFramesFuel_encode (some s.firstSeq) none s.batches
+      ((encodeBatches s.batches).length + 1) hok hfuel
+  simp [repairSegment, encodeSegment, hh, hseq, hrepair, encodeHeader_length, headerLen]
+  try omega
+
 theorem decode_segment_ends_at_max :
-    decodeSegment .active
+    decodeSegment
         (encodeSegment
           { firstSeq := 18446744073709551615
             batches := [[{ seq := 18446744073709551615, timestamp := 0, payload := [] }]] }) =

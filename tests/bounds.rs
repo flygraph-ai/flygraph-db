@@ -1,12 +1,12 @@
-#[path = "common/mod.rs"]
-mod common;
+#[path = "tempdir/mod.rs"]
+mod tempdir;
 
 use std::fs;
 
-use common::temp_dir;
 use flygraph_db::{
     CodecError, EventLog, FrameEvent, LogError, decode_frame_body, encode_frame, encode_header,
 };
+use tempdir::temp_dir;
 
 fn record(seq: u64, timestamp: i64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();

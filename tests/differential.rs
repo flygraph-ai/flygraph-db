@@ -1,7 +1,7 @@
-#[path = "common/mod.rs"]
-mod common;
 #[allow(clippy::cognitive_complexity)]
 mod oracle;
+#[path = "tempdir/mod.rs"]
+mod tempdir;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use flygraph_db::{EventLog, LogError};
-use oracle::{Event, Input, LogState, SegmentMode, step_append_batch};
+use oracle::{Event, Input, LogState, step_append_batch};
 use proptest::prelude::*;
 
 struct XorShift64 {
@@ -386,8 +386,7 @@ fn oracle_decode_roundtrip_and_max_bounds() {
     )
     .unwrap_or_else(|e| panic!("{e:?}"));
     let bytes = oracle::encode_segment(&state);
-    let decoded =
-        oracle::decode_segment(SegmentMode::Active, &bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    let decoded = oracle::decode_segment(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(decoded, state);
 
     let max_state = LogState {
@@ -399,9 +398,12 @@ fn oracle_decode_roundtrip_and_max_bounds() {
         }]],
     };
     let max_bytes = oracle::encode_segment(&max_state);
-    let reopened =
-        oracle::decode_segment(SegmentMode::Active, &max_bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    let reopened = oracle::decode_segment(&max_bytes).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(reopened, max_state);
+    let (repaired, valid_len) =
+        oracle::repair_segment(&max_bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(repaired, max_state);
+    assert_eq!(valid_len, max_bytes.len());
 
     let mut wrap = oracle::encode_header(u64::MAX);
     wrap.extend_from_slice(&oracle::encode_frame(&[
@@ -416,7 +418,7 @@ fn oracle_decode_roundtrip_and_max_bounds() {
             payload: b"b".to_vec(),
         },
     ]));
-    let err = oracle::decode_segment(SegmentMode::Closed, &wrap);
+    let err = oracle::decode_segment(&wrap);
     assert!(matches!(err, Err(oracle::LogError::SeqGap)));
 }
 
@@ -434,7 +436,7 @@ fn three_way_deterministic_parity() {
 }
 
 fn apply_disk(ops: &[Op]) -> Vec<String> {
-    let dir = common::temp_dir("disk");
+    let dir = tempdir::temp_dir("disk");
     {
         let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
         for op in ops {
@@ -472,8 +474,8 @@ proptest! {
 }
 
 #[test]
-fn disk_truncate_recovers_prefix() {
-    let dir = common::temp_dir("trunc");
+fn disk_truncate_requires_explicit_repair() {
+    let dir = tempdir::temp_dir("trunc");
     {
         let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
         log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
@@ -481,7 +483,14 @@ fn disk_truncate_recovers_prefix() {
     }
     let path = dir.join("log.fglog");
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
-    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap_or_else(|e| panic!("{e:?}"));
+    let torn = &bytes[..bytes.len() - 1];
+    std::fs::write(&path, torn).unwrap_or_else(|e| panic!("{e:?}"));
+    let err = EventLog::open_existing(&dir);
+    assert!(matches!(err, Err(LogError::CorruptBody)));
+    let unchanged = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(unchanged, torn);
+    let report = EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(report.discarded_bytes > 0);
     let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
     let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(events.len(), 1);

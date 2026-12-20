@@ -2,9 +2,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::codec::{
-    CodecError, FrameEvent, FrameRead, decode_header, encode_frame, encode_header, read_frame,
-};
+use crate::codec::{FrameEvent, FrameRead, decode_header, encode_frame, encode_header, read_frame};
+use crate::error::{LogError, RepairReport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventId(pub u64);
@@ -20,32 +19,6 @@ pub struct EventRecord {
 pub enum Durability {
     Full,
     Buffered,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LogError {
-    EmptyBatch,
-    ClockRewind,
-    FrameTooLarge,
-    SeqGap,
-    CorruptHeader,
-    BadVersion,
-    CorruptBody,
-    NotFound,
-    Io(String),
-}
-
-impl From<CodecError> for LogError {
-    fn from(value: CodecError) -> Self {
-        match value {
-            CodecError::CorruptHeader => Self::CorruptHeader,
-            CodecError::BadVersion => Self::BadVersion,
-            CodecError::CorruptBody => Self::CorruptBody,
-            CodecError::SeqGap => Self::SeqGap,
-            CodecError::ClockRewind => Self::ClockRewind,
-            CodecError::FrameTooLarge => Self::FrameTooLarge,
-        }
-    }
 }
 
 fn io_err(err: std::io::Error) -> LogError {
@@ -134,17 +107,50 @@ impl EventLog {
             .map_err(io_err)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(io_err)?;
-        let (first_seq, events, valid_len) = replay_active(&bytes)?;
-        if valid_len < bytes.len() {
-            file.set_len(valid_len as u64).map_err(io_err)?;
-            file.sync_data().map_err(io_err)?;
-            bytes.truncate(valid_len);
-        }
+        let (first_seq, events, _) = scan_log(&bytes, false)?;
         Ok(Self {
             disk: Some(DiskFiles { file, _lock: lock }),
             durability: Durability::Full,
             first_seq,
             events,
+        })
+    }
+
+    pub fn repair(dir: &Path) -> Result<RepairReport, LogError> {
+        if !dir.exists() {
+            return Err(LogError::NotFound);
+        }
+        let log_path = dir.join("log.fglog");
+        if !log_path.exists() {
+            return Err(LogError::NotFound);
+        }
+        let lock_path = dir.join("LOCK");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(io_err)?;
+        lock.lock().map_err(io_err)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&log_path)
+            .map_err(io_err)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io_err)?;
+        let (_, events, valid_len) = scan_log(&bytes, true)?;
+        let discarded = bytes.len().saturating_sub(valid_len);
+        if discarded > 0 {
+            file.set_len(valid_len as u64).map_err(io_err)?;
+            file.sync_data().map_err(io_err)?;
+        }
+        drop(lock);
+        Ok(RepairReport {
+            valid_bytes: valid_len as u64,
+            discarded_bytes: discarded as u64,
+            events_kept: events.len(),
         })
     }
 
@@ -266,7 +272,7 @@ impl EventLog {
     }
 }
 
-fn replay_active(bytes: &[u8]) -> Result<(u64, Vec<EventRecord>, usize), LogError> {
+fn scan_log(bytes: &[u8], repair: bool) -> Result<(u64, Vec<EventRecord>, usize), LogError> {
     let (header, mut off) = decode_header(bytes)?;
     if header.first_seq == 0 {
         return Err(LogError::CorruptHeader);
@@ -276,8 +282,12 @@ fn replay_active(bytes: &[u8]) -> Result<(u64, Vec<EventRecord>, usize), LogErro
     let mut events = Vec::new();
     loop {
         match read_frame(bytes, off, expected, last_ts) {
-            FrameRead::Eof | FrameRead::Torn => {
-                return Ok((header.first_seq, events, off));
+            FrameRead::Eof => return Ok((header.first_seq, events, off)),
+            FrameRead::Torn => {
+                if repair {
+                    return Ok((header.first_seq, events, off));
+                }
+                return Err(LogError::CorruptBody);
             }
             FrameRead::Bad(err) => return Err(err.into()),
             FrameRead::Got {

@@ -9,12 +9,6 @@ pub enum LogError {
     CorruptBody,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SegmentMode {
-    Active,
-    Closed,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
     pub first_seq: u64,
@@ -299,7 +293,7 @@ fn last_ts_after(last: Option<i64>, events: &[Event]) -> Option<i64> {
     events.last().map(|e| e.timestamp).or(last)
 }
 
-pub fn decode_segment(mode: SegmentMode, bs: &[u8]) -> Result<LogState, LogError> {
+pub fn decode_segment(bs: &[u8]) -> Result<LogState, LogError> {
     let (header, mut rest) = decode_header(bs)?;
     if header.first_seq == 0 {
         return Err(LogError::CorruptHeader);
@@ -310,15 +304,7 @@ pub fn decode_segment(mode: SegmentMode, bs: &[u8]) -> Result<LogState, LogError
     loop {
         match read_frame(expected, last_ts, rest) {
             FrameRead::Eof => break,
-            FrameRead::Torn => {
-                return match mode {
-                    SegmentMode::Active => Ok(LogState {
-                        first_seq: header.first_seq,
-                        batches,
-                    }),
-                    SegmentMode::Closed => Err(LogError::CorruptBody),
-                };
-            }
+            FrameRead::Torn => return Err(LogError::CorruptBody),
             FrameRead::Bad(err) => return Err(err),
             FrameRead::Got(events, next) => {
                 expected = next_seq_after(&events);
@@ -332,6 +318,37 @@ pub fn decode_segment(mode: SegmentMode, bs: &[u8]) -> Result<LogState, LogError
         first_seq: header.first_seq,
         batches,
     })
+}
+
+pub fn repair_segment(bs: &[u8]) -> Result<(LogState, usize), LogError> {
+    let (header, mut rest) = decode_header(bs)?;
+    if header.first_seq == 0 {
+        return Err(LogError::CorruptHeader);
+    }
+    let mut expected = Some(header.first_seq);
+    let mut last_ts = None;
+    let mut batches = Vec::new();
+    let mut valid_len = HEADER_LEN;
+    loop {
+        match read_frame(expected, last_ts, rest) {
+            FrameRead::Eof | FrameRead::Torn => break,
+            FrameRead::Bad(err) => return Err(err),
+            FrameRead::Got(events, next) => {
+                valid_len += rest.len() - next.len();
+                expected = next_seq_after(&events);
+                last_ts = last_ts_after(last_ts, &events);
+                batches.push(events);
+                rest = next;
+            }
+        }
+    }
+    Ok((
+        LogState {
+            first_seq: header.first_seq,
+            batches,
+        },
+        valid_len,
+    ))
 }
 
 pub fn encode_segment(state: &LogState) -> Vec<u8> {
