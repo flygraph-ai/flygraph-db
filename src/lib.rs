@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod codec;
 mod crc32c;
 mod log;

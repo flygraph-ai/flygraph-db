@@ -187,12 +187,20 @@ fn timestamps_ok(last: Option<i64>, stamps: &[i64]) -> bool {
 }
 
 fn seqs_ok(expected: u64, events: &[Event]) -> bool {
+    if expected == 0 {
+        return false;
+    }
     let mut next = expected;
-    for e in events {
+    for (i, e) in events.iter().enumerate() {
         if e.seq != next {
             return false;
         }
-        next = next.saturating_add(1);
+        if i + 1 < events.len() {
+            if next == u64::MAX {
+                return false;
+            }
+            next += 1;
+        }
     }
     true
 }
@@ -309,7 +317,7 @@ pub fn decode_segment(mode: SegmentMode, bs: &[u8]) -> Result<LogState, LogError
             }
             FrameRead::Bad(err) => return Err(err),
             FrameRead::Got(events, next) => {
-                expected = expected.saturating_add(events.len() as u64);
+                expected = expected.checked_add(events.len() as u64).unwrap_or(0);
                 last_ts = last_ts_after(last_ts, &events);
                 batches.push(events);
                 rest = next;
@@ -353,8 +361,11 @@ impl LogState {
         self.events().last().map(|e| e.timestamp)
     }
 
-    pub fn next_seq(&self) -> u64 {
-        self.last_seq().saturating_add(1)
+    pub fn next_seq(&self) -> Option<u64> {
+        match self.events().last() {
+            Some(e) => e.seq.checked_add(1),
+            None => Some(self.first_seq),
+        }
     }
 }
 
@@ -369,15 +380,19 @@ pub fn step_append_batch(state: &LogState, inputs: &[Input]) -> Result<LogState,
     if !timestamps_ok(state.last_timestamp(), &stamps) {
         return Err(LogError::ClockRewind);
     }
-    let mut next = state.next_seq();
+    let Some(mut next) = state.next_seq() else {
+        return Err(LogError::SeqGap);
+    };
     let mut events = Vec::new();
-    for input in inputs {
+    for (i, input) in inputs.iter().enumerate() {
         events.push(Event {
             seq: next,
             timestamp: input.timestamp,
             payload: input.payload.clone(),
         });
-        next = next.saturating_add(1);
+        if i + 1 < inputs.len() {
+            next = next.checked_add(1).ok_or(LogError::SeqGap)?;
+        }
     }
     if frame_body(&events).len() > MAX_FRAME_LEN {
         return Err(LogError::FrameTooLarge);

@@ -154,9 +154,32 @@ fn scan_lean(path: &Path, text: &str, hits: &mut Vec<String>) {
 
 fn scan_hash(path: &Path, text: &str, hits: &mut Vec<String>, kind: &str) {
     for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
-            hits.push(format!("{}:{}: {kind} comment", path.display(), idx + 1));
+        let mut quote = None;
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if let Some(q) = quote {
+                if c == '\\' && q == '"' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '"' || c == '\'' {
+                quote = Some(c);
+                i += 1;
+                continue;
+            }
+            if c == '#' {
+                hits.push(format!("{}:{}: {kind} comment", path.display(), idx + 1));
+                break;
+            }
+            i += 1;
         }
     }
 }

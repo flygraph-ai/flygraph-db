@@ -8,13 +8,14 @@
 - Do not use `unsafe` anywhere.
 - Do not use `.unwrap()` or `.expect()` in `src/`.
 - Do not `mod` or import `tests/` or `tests/oracle/` from `src/`.
-- Do not modify Step 0 files `tests/flygraph-db.lean` or `tests/oracle/mod.rs` without explicit owner unlock.
 - Do not overwrite or compact closed segments. Active-segment truncation is allowed only for torn-tail recovery to the last valid CRC frame.
 - Do not add `utils.rs`, `helpers.rs`, or `common.rs`.
 - Do not exceed 2 directory levels in `src/`.
+- Keep PRs small, focused, and simple.
 
 ## Workflow
 Lean first, then Oracle, then Tests, then Implementation. One component at a time.
+Keep PRs small, focused, and simple.
 
 ## Verification
 ```

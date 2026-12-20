@@ -102,13 +102,22 @@ pub fn encode_frame(events: &[FrameEvent]) -> Result<Vec<u8>, CodecError> {
     if events.is_empty() {
         return Err(CodecError::CorruptBody);
     }
-    let mut body = Vec::new();
+    let mut projected = 4usize;
+    for e in events {
+        if e.payload.len() > u32::MAX as usize {
+            return Err(CodecError::FrameTooLarge);
+        }
+        projected = projected
+            .checked_add(20 + e.payload.len())
+            .ok_or(CodecError::FrameTooLarge)?;
+        if projected > MAX_FRAME_LEN {
+            return Err(CodecError::FrameTooLarge);
+        }
+    }
+    let mut body = Vec::with_capacity(projected);
     body.extend_from_slice(&(events.len() as u32).to_le_bytes());
     for e in events {
         body.extend_from_slice(&encode_record(e.seq, e.timestamp, &e.payload)?);
-    }
-    if body.len() < 4 || body.len() > MAX_FRAME_LEN {
-        return Err(CodecError::FrameTooLarge);
     }
     let len = body.len() as u32;
     let mut crc_src = Vec::with_capacity(4 + body.len());
@@ -150,25 +159,34 @@ pub fn decode_frame_body(
     }
     let mut off = 4usize;
     let mut events = Vec::new();
-    let mut next = expected_seq;
-    let mut prev_ts = last_ts;
     for _ in 0..count {
         let (event, next_off) = decode_record(body, off)?;
+        events.push(event);
+        off = next_off;
+    }
+    if off != body.len() {
+        return Err(CodecError::CorruptBody);
+    }
+    if expected_seq == 0 {
+        return Err(CodecError::SeqGap);
+    }
+    let mut next = expected_seq;
+    for (i, event) in events.iter().enumerate() {
         if event.seq != next {
             return Err(CodecError::SeqGap);
         }
+        if i + 1 < events.len() {
+            next = next.checked_add(1).ok_or(CodecError::SeqGap)?;
+        }
+    }
+    let mut prev_ts = last_ts;
+    for event in &events {
         if let Some(prev) = prev_ts
             && event.timestamp < prev
         {
             return Err(CodecError::ClockRewind);
         }
         prev_ts = Some(event.timestamp);
-        next = next.saturating_add(1);
-        events.push(event);
-        off = next_off;
-    }
-    if off != body.len() {
-        return Err(CodecError::CorruptBody);
     }
     Ok(events)
 }

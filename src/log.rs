@@ -62,7 +62,6 @@ pub struct EventLog {
     durability: Durability,
     first_seq: u64,
     events: Vec<EventRecord>,
-    bytes: Vec<u8>,
 }
 
 impl EventLog {
@@ -81,17 +80,35 @@ impl EventLog {
     }
 
     pub fn open_in_memory() -> Result<Self, LogError> {
-        let header = encode_header(1);
         Ok(Self {
             backend: Backend::Memory,
             durability: Durability::Full,
             first_seq: 1,
             events: Vec::new(),
-            bytes: header.to_vec(),
         })
     }
 
+    fn create_header(dir: &Path, log_path: &Path) -> Result<(), LogError> {
+        let tmp = dir.join("log.fglog.tmp");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(io_err)?;
+        file.write_all(&encode_header(1)).map_err(io_err)?;
+        file.sync_data().map_err(io_err)?;
+        fs::rename(&tmp, log_path).map_err(io_err)?;
+        File::open(dir).and_then(|d| d.sync_all()).map_err(io_err)?;
+        Ok(())
+    }
+
     fn open_dir(dir: &Path, create: bool) -> Result<Self, LogError> {
+        let log_path = dir.join("log.fglog");
+        if !log_path.exists() && !create {
+            return Err(LogError::NotFound);
+        }
         let lock_path = dir.join("LOCK");
         let lock = OpenOptions::new()
             .read(true)
@@ -101,19 +118,8 @@ impl EventLog {
             .open(&lock_path)
             .map_err(io_err)?;
         lock.lock().map_err(io_err)?;
-        let log_path = dir.join("log.fglog");
         if !log_path.exists() {
-            if !create {
-                return Err(LogError::NotFound);
-            }
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&log_path)
-                .map_err(io_err)?;
-            file.write_all(&encode_header(1)).map_err(io_err)?;
-            file.sync_data().map_err(io_err)?;
+            Self::create_header(dir, &log_path)?;
         }
         let mut file = OpenOptions::new()
             .read(true)
@@ -133,7 +139,6 @@ impl EventLog {
             durability: Durability::Full,
             first_seq,
             events,
-            bytes,
         })
     }
 
@@ -184,10 +189,10 @@ impl EventLog {
             .collect();
         let frame = encode_frame(&frame_events)?;
         self.write_frame(&frame)?;
-        self.events.extend(events.iter().cloned());
         if self.durability == Durability::Full {
             self.sync()?;
         }
+        self.events.extend(events.iter().cloned());
         Ok(events)
     }
 
@@ -219,29 +224,30 @@ impl EventLog {
     }
 
     fn assign_events(&self, inputs: &[(i64, &[u8])]) -> Result<Vec<EventRecord>, LogError> {
-        let mut next = self.last_seq().saturating_add(1);
+        let mut next = match self.events.last() {
+            Some(e) => e.id.0.checked_add(1).ok_or(LogError::SeqGap)?,
+            None => self.first_seq,
+        };
         let mut out = Vec::with_capacity(inputs.len());
-        for &(timestamp, payload) in inputs {
+        for (i, &(timestamp, payload)) in inputs.iter().enumerate() {
             out.push(EventRecord {
                 id: EventId(next),
                 timestamp,
                 payload: payload.to_vec(),
             });
-            next = next.checked_add(1).ok_or(LogError::SeqGap)?;
+            if i + 1 < inputs.len() {
+                next = next.checked_add(1).ok_or(LogError::SeqGap)?;
+            }
         }
         Ok(out)
     }
 
     fn write_frame(&mut self, frame: &[u8]) -> Result<(), LogError> {
         match &mut self.backend {
-            Backend::Memory => {
-                self.bytes.extend_from_slice(frame);
-                Ok(())
-            }
+            Backend::Memory => Ok(()),
             Backend::Disk { file, .. } => {
                 file.seek(SeekFrom::End(0)).map_err(io_err)?;
                 file.write_all(frame).map_err(io_err)?;
-                self.bytes.extend_from_slice(frame);
                 Ok(())
             }
         }
@@ -274,7 +280,9 @@ fn replay_active(bytes: &[u8]) -> Result<(u64, Vec<EventRecord>, usize), LogErro
                         payload: e.payload.clone(),
                     });
                 }
-                expected = expected.saturating_add(batch.len() as u64);
+                expected = expected
+                    .checked_add(batch.len() as u64)
+                    .ok_or(LogError::SeqGap)?;
                 off = next;
             }
         }

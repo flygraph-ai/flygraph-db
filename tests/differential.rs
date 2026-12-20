@@ -385,6 +385,30 @@ fn three_way_deterministic_parity() {
     }
 }
 
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("flygraph-db-diff-{tag}-{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    dir
+}
+
+fn apply_disk(ops: &[Op]) -> Vec<String> {
+    let dir = temp_dir("disk");
+    {
+        let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        for op in ops {
+            let _ = apply_log(&mut log, op);
+        }
+    }
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let lines = render_log_state(&log);
+    let _ = std::fs::remove_dir_all(&dir);
+    lines
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
     #[test]
@@ -395,4 +419,34 @@ proptest! {
         let log_lines = run_log(&ops);
         prop_assert_eq!(oracle_lines, log_lines);
     }
+
+    #[test]
+    fn disk_reopen_matches_memory(seed in 1u64..10_000) {
+        let mut rng = XorShift64::new(seed);
+        let ops = gen_ops(&mut rng, 5);
+        let mut memory = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+        for op in &ops {
+            let _ = apply_log(&mut memory, op);
+        }
+        let disk = apply_disk(&ops);
+        prop_assert_eq!(render_log_state(&memory), disk);
+    }
+}
+
+#[test]
+fn disk_truncate_recovers_prefix() {
+    let dir = temp_dir("trunc");
+    {
+        let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(2, b"b").unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let path = dir.join("log.fglog");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap_or_else(|e| panic!("{e:?}"));
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload, b"a");
+    let _ = std::fs::remove_dir_all(&dir);
 }

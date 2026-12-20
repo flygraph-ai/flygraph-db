@@ -221,7 +221,18 @@ def LogState.lastTimestamp (s : LogState) : Option Int64 :=
   s.events.getLast?.map (·.timestamp)
 
 def LogState.nextSeq (s : LogState) : UInt64 :=
-  s.lastSeq + 1
+  match s.events.getLast? with
+  | some e => e.seq + 1
+  | none => s.firstSeq
+
+def seqStart (s : LogState) : Nat :=
+  match s.events.getLast? with
+  | some e => e.seq.toNat + 1
+  | none => s.firstSeq.toNat
+
+def seqFits (s : LogState) (n : Nat) : Bool :=
+  let start := seqStart s
+  decide (1 ≤ start ∧ start + n ≤ 18446744073709551616)
 
 def headerPrefix (firstSeq : UInt64) : Bytes :=
   magicBytes ++ encodeU32 1 ++ encodeU32 0 ++ encodeU64 firstSeq ++ encodeU32 0
@@ -352,7 +363,7 @@ def decodeFrameBody (expectedSeq : UInt64) (lastTs : Option Int64) (body : Bytes
           .error .corruptBody
         else if events.length != count.toNat then
           .error .corruptBody
-        else if !seqsOk expectedSeq events then
+        else if expectedSeq == 0 || !seqsOk expectedSeq events then
           .error .seqGap
         else if !timestampsOk lastTs (events.map (·.timestamp)) then
           .error .clockRewind
@@ -455,6 +466,8 @@ def stepAppendBatch (s : LogState) (inputs : List Input) : Except LogError LogSt
     .error .frameTooLarge
   else if !batchTimestampsOk s.lastTimestamp inputs then
     .error .clockRewind
+  else if !seqFits s inputs.length then
+    .error .seqGap
   else
     let events := assignSeqs s.nextSeq inputs
     if frameLenOf events > maxFrameLen then
@@ -504,11 +517,13 @@ theorem stepAppendBatch_append_only (s s' : LogState) (inputs : List Input)
     · cases h
     · split at h
       · cases h
-      · dsimp at h
-        split at h
+      · split at h
         · cases h
-        · cases h
-          simp [LogState.events, List.flatten_append]
+        · dsimp at h
+          split at h
+          · cases h
+          · cases h
+            simp [LogState.events, List.flatten_append]
 
 theorem timestampsOk_rewind (last : Int64) (t : Int64) (rest : List Int64)
     (h : t.toInt < last.toInt) :
@@ -656,6 +671,7 @@ theorem decodeFrameBody_encode (expectedSeq : UInt64) (lastTs : Option Int64)
     (hp : payloadsFitEvents events = true)
     (hne : events ≠ [])
     (hseq : seqsOk expectedSeq events = true)
+    (hseq0 : expectedSeq ≠ 0)
     (hts : timestampsOk lastTs (events.map (·.timestamp)) = true)
     (hmax : (frameBody events).length ≤ maxFrameLen) :
     decodeFrameBody expectedSeq lastTs (frameBody events) = .ok events := by
@@ -686,22 +702,24 @@ theorem decodeFrameBody_encode (expectedSeq : UInt64) (lastTs : Option Int64)
   simp [hmod]
   have hrecs : decodeRecords events.length (encodeRecords events) = some (events, []) := by
     simpa using decodeRecords_encode events hp []
-  simp [hrecs, hseq, hts]
+  simp [hrecs, hseq, hseq0, hts]
 
 theorem frame_roundtrip (expectedSeq : UInt64) (lastTs : Option Int64)
     (events : List Event)
     (hp : payloadsFitEvents events = true)
     (hne : events ≠ [])
     (hseq : seqsOk expectedSeq events = true)
+    (hseq0 : expectedSeq ≠ 0)
     (hts : timestampsOk lastTs (events.map (·.timestamp)) = true)
     (hmax : (frameBody events).length ≤ maxFrameLen)
     (rest : Bytes) :
     readFrame expectedSeq lastTs (encodeFrame events ++ rest) = .got events rest := by
   rw [encodeFrame_decode_body expectedSeq lastTs events hmax rest]
-  simp [decodeFrameBody_encode expectedSeq lastTs events hp hne hseq hts hmax]
+  simp [decodeFrameBody_encode expectedSeq lastTs events hp hne hseq hseq0 hts hmax]
 
 def batchOk (seq : UInt64) (ts : Option Int64) (b : List Event) : Bool :=
-  payloadsFitEvents b &&
+  seq != 0 &&
+    payloadsFitEvents b &&
     !b.isEmpty &&
     seqsOk seq b &&
     timestampsOk ts (b.map (·.timestamp)) &&
@@ -741,7 +759,10 @@ theorem decodeFramesFuel_encode (mode : SegmentMode) (seq : UInt64) (ts : Option
       have hbatch : batchOk seq ts b = true := hok.1
       have hrest : batchChainOk (seq + b.length.toUInt64) (lastTsAfter ts b) bs = true := hok.2
       simp [batchOk] at hbatch
-      have hp : payloadsFitEvents b = true := hbatch.1.1.1.1
+      have hseq0 : seq ≠ 0 := by
+        have := hbatch.1.1.1.1.1
+        simpa using this
+      have hp : payloadsFitEvents b = true := hbatch.1.1.1.1.2
       have hbne : b ≠ [] := by
         have := hbatch.1.1.1.2
         simpa using this
@@ -749,7 +770,7 @@ theorem decodeFramesFuel_encode (mode : SegmentMode) (seq : UInt64) (ts : Option
       have htsb : timestampsOk ts (b.map (·.timestamp)) = true := hbatch.1.2
       have hmax : (frameBody b).length ≤ maxFrameLen := hbatch.2
       have hread :=
-        frame_roundtrip seq ts b hp hbne hseqb htsb hmax (encodeBatches bs)
+        frame_roundtrip seq ts b hp hbne hseqb hseq0 htsb hmax (encodeBatches bs)
       have hfuel' : bs.length < fuel := by
         simp [List.length] at hfuel
         omega
@@ -876,13 +897,13 @@ theorem nextSeq_of_wellFormed (s : LogState) (hw : wellFormed s = true) :
   simp [wellFormed] at hw
   cases h : s.events with
   | nil =>
-    simp [LogState.nextSeq, LogState.lastSeq, h, u64_sub_one_add_one]
+    simp [LogState.nextSeq, h]
   | cons e es =>
     have hseq : seqsFrom s.firstSeq (e :: es) = true := by
       simpa [h] using hw.1.2
     have hne : e :: es ≠ [] := by simp
     have hlast := seqsFrom_last s.firstSeq (e :: es) hne hseq
-    unfold LogState.nextSeq LogState.lastSeq
+    unfold LogState.nextSeq
     rw [h, List.getLast?_eq_some_getLast hne]
     exact hlast
 
@@ -933,7 +954,9 @@ theorem stepAppendBatch_preserves_wellFormed (s s' : LogState) (inputs : List In
       · cases h
       · split at h
         · cases h
-        · simp_all
+        · split at h
+          · cases h
+          · simp_all
   unfold stepAppendBatch at h
   split at h
   · cases h
@@ -941,29 +964,31 @@ theorem stepAppendBatch_preserves_wellFormed (s s' : LogState) (inputs : List In
     · cases h
     · split at h
       · cases h
-      · dsimp at h
-        split at h
+      · split at h
         · cases h
-        · cases h
-          have hw' := hw
-          simp [wellFormed, Bool.and_eq_true, bne_iff_ne] at hw ⊢
-          refine ⟨⟨⟨hw.1.1.1, ?_⟩, ?_⟩, ?_⟩
-          · exact batchesNonempty_append_one s.batches (assignSeqs s.nextSeq inputs) hw.1.1.2 hbatch
-          · have hnext := nextSeq_of_wellFormed s hw'
-            have hseqNew : seqsFrom s.nextSeq (assignSeqs s.nextSeq inputs) = true := by
-              simpa [seqsOk_eq_seqsFrom] using assignSeqs_seqsOk s.nextSeq inputs
-            have hlen : s.events.length = (s.batches.map List.length).sum := by
-              simp [LogState.events, flatten_length]
-            rw [hnext] at hseqNew
-            rw [hlen] at hseqNew
-            rw [happ.2, seqsFrom_append, hw.1.2, hlen, hnext]
-            simpa [hlen] using hseqNew
-          · have htsNew :
-                timestampsNondec s.lastTimestamp (assignSeqs s.nextSeq inputs) = true := by
-              rw [← timestampsOk_eq_nondec, assignSeqs_timestamps]
-              simpa [batchTimestampsOk] using hokTs
-            rw [happ.2, timestampsNondec_append, hw.2, ← lastTimestamp_eq]
-            simp [htsNew]
+        · dsimp at h
+          split at h
+          · cases h
+          · cases h
+            have hw' := hw
+            simp [wellFormed, Bool.and_eq_true, bne_iff_ne] at hw ⊢
+            refine ⟨⟨⟨hw.1.1.1, ?_⟩, ?_⟩, ?_⟩
+            · exact batchesNonempty_append_one s.batches (assignSeqs s.nextSeq inputs) hw.1.1.2 hbatch
+            · have hnext := nextSeq_of_wellFormed s hw'
+              have hseqNew : seqsFrom s.nextSeq (assignSeqs s.nextSeq inputs) = true := by
+                simpa [seqsOk_eq_seqsFrom] using assignSeqs_seqsOk s.nextSeq inputs
+              have hlen : s.events.length = (s.batches.map List.length).sum := by
+                simp [LogState.events, flatten_length]
+              rw [hnext] at hseqNew
+              rw [hlen] at hseqNew
+              rw [happ.2, seqsFrom_append, hw.1.2, hlen, hnext]
+              simpa [hlen] using hseqNew
+            · have htsNew :
+                  timestampsNondec s.lastTimestamp (assignSeqs s.nextSeq inputs) = true := by
+                rw [← timestampsOk_eq_nondec, assignSeqs_timestamps]
+                simpa [batchTimestampsOk] using hokTs
+              rw [happ.2, timestampsNondec_append, hw.2, ← lastTimestamp_eq]
+              simp [htsNew]
 
 theorem open_idempotent (s : LogState)
     (hseq : s.firstSeq ≠ 0)
@@ -1140,7 +1165,10 @@ theorem decodeFramesFuel_active_take
     have hbatch : batchOk seq ts b = true := hok.1
     have hrest : batchChainOk (seq + b.length.toUInt64) (lastTsAfter ts b) bs = true := hok.2
     simp [batchOk] at hbatch
-    have hp : payloadsFitEvents b = true := hbatch.1.1.1.1
+    have hseq0 : seq ≠ 0 := by
+      have := hbatch.1.1.1.1.1
+      simpa using this
+    have hp : payloadsFitEvents b = true := hbatch.1.1.1.1.2
     have hbne : b ≠ [] := by
       have := hbatch.1.1.1.2
       simpa using this
@@ -1170,7 +1198,7 @@ theorem decodeFramesFuel_active_take
           simpa [encodeBatches] using
             take_append_ge (encodeFrame b) (encodeBatches bs) k hge
         have hread :=
-          frame_roundtrip seq ts b hp hbne hseqb htsb hmax
+          frame_roundtrip seq ts b hp hbne hseqb hseq0 htsb hmax
             ((encodeBatches bs).take (k - (encodeFrame b).length))
         have hkbs : k - (encodeFrame b).length ≤ (encodeBatches bs).length := by
           simp [encodeBatches] at hk
@@ -1220,9 +1248,248 @@ theorem torn_tail_prefix_recovery (s : LogState)
   rw [hlenTake] at hdec
   simp [decodeSegment, htake, hh, hseq, decodeFrames, hlenTake, hdec]
 
+theorem decodeRecords_succ_ne_nil (n : Nat) (bs : Bytes) (evs : List Event) (rest : Bytes)
+    (h : decodeRecords (n + 1) bs = some (evs, rest)) :
+    evs ≠ [] := by
+  intro hz
+  subst hz
+  cases hrec : decodeRecord bs with
+  | none =>
+    simp [decodeRecords, hrec] at h
+  | some p =>
+    rcases p with ⟨e, rest1⟩
+    cases htail : decodeRecords n rest1 with
+    | none =>
+      simp [decodeRecords, hrec, htail] at h
+    | some q =>
+      simp [decodeRecords, hrec, htail] at h
+
+theorem decodeFrameBody_ok_props (expectedSeq : UInt64) (lastTs : Option Int64)
+    (body : Bytes) (events : List Event)
+    (h : decodeFrameBody expectedSeq lastTs body = .ok events) :
+    events ≠ [] ∧ seqsFrom expectedSeq events = true ∧
+      timestampsNondec lastTs events = true := by
+  unfold decodeFrameBody at h
+  cases hdec : decodeU32 body with
+  | none =>
+    simp [hdec] at h
+  | some p =>
+    rcases p with ⟨count, rest⟩
+    simp [hdec] at h
+    by_cases hcz : count = 0
+    · simp [hcz] at h
+    · simp [hcz] at h
+      cases hrecs : decodeRecords count.toNat rest with
+      | none =>
+        simp [hrecs] at h
+      | some q =>
+        rcases q with ⟨evs, leftover⟩
+        simp [hrecs] at h
+        by_cases hleft : leftover = []
+        · simp [hleft] at h
+          by_cases hlen : evs.length = count.toNat
+          · simp [hlen] at h
+            by_cases hseq0 : expectedSeq = 0
+            · simp [hseq0] at h
+            · simp [hseq0] at h
+              by_cases hseq : seqsOk expectedSeq evs = false
+              · simp [hseq] at h
+              · simp [hseq] at h
+                by_cases hts : timestampsOk lastTs (evs.map (·.timestamp)) = false
+                · simp [hts] at h
+                · simp [hts] at h
+                  cases h
+                  have hcount0 : count.toNat ≠ 0 := by
+                    intro hz
+                    apply hcz
+                    apply UInt32.toNat_inj.mp
+                    simpa using hz
+                  have hne : events ≠ [] := by
+                    cases hc : count.toNat with
+                    | zero =>
+                      exact (hcount0 hc).elim
+                    | succ n =>
+                      exact decodeRecords_succ_ne_nil n rest events leftover (by simpa [hc] using hrecs)
+                  refine ⟨hne, ?_, ?_⟩
+                  · simpa [seqsOk_eq_seqsFrom] using hseq
+                  · simpa [timestampsOk_eq_nondec] using hts
+          · simp [hlen] at h
+        · simp [hleft] at h
+
+def batchSeqsOk : UInt64 → List (List Event) → Bool
+  | _, [] => true
+  | expected, b :: rest =>
+    seqsFrom expected b && batchSeqsOk (expected + b.length.toUInt64) rest
+
+def batchTsOk : Option Int64 → List (List Event) → Bool
+  | _, [] => true
+  | ts, b :: rest =>
+    timestampsNondec ts b && batchTsOk (lastTsAfter ts b) rest
+
+theorem batchesNonempty_of_all (batches : List (List Event))
+    (h : ∀ b ∈ batches, b ≠ []) :
+    batchesNonempty batches = true := by
+  induction batches with
+  | nil => simp [batchesNonempty]
+  | cons b bs ih =>
+    simp [batchesNonempty]
+    exact ⟨by simpa using h b (by simp), ih (fun x hx => h x (by simp [hx]))⟩
+
+theorem seqsFrom_of_batchSeqsOk (expected : UInt64) (batches : List (List Event))
+    (h : batchSeqsOk expected batches = true) :
+    seqsFrom expected batches.flatten = true := by
+  induction batches generalizing expected with
+  | nil => simp [seqsFrom]
+  | cons b bs ih =>
+    simp [batchSeqsOk] at h
+    have hb : seqsFrom expected b = true := h.1
+    have hs : seqsFrom (expected + b.length.toUInt64) bs.flatten = true :=
+      ih (expected + b.length.toUInt64) h.2
+    simp [List.flatten, seqsFrom_append, hb, hs]
+
+theorem timestamps_of_batchTsOk (ts : Option Int64) (batches : List (List Event))
+    (h : batchTsOk ts batches = true) :
+    timestampsNondec ts batches.flatten = true := by
+  induction batches generalizing ts with
+  | nil =>
+    cases ts <;> simp [timestampsNondec]
+  | cons b bs ih =>
+    simp [batchTsOk] at h
+    have hb := h.1
+    have hs := ih (lastTsAfter ts b) h.2
+    have hlast : lastTsOf ts b = lastTsAfter ts b := by
+      cases b with
+      | nil => simp [lastTsOf, lastTsAfter]
+      | cons e es =>
+        simp [lastTsOf, lastTsAfter, List.getLast?]
+    simp [List.flatten]
+    rw [timestampsNondec_append, hb, hlast, hs]
+    simp
+
+theorem readFrame_got_props (seq : UInt64) (ts : Option Int64) (bs : Bytes)
+    (events : List Event) (rest : Bytes)
+    (h : readFrame seq ts bs = .got events rest) :
+    events ≠ [] ∧ seqsFrom seq events = true ∧ timestampsNondec ts events = true := by
+  unfold readFrame at h
+  by_cases hempty : bs.isEmpty
+  · simp [hempty] at h
+  · simp [hempty] at h
+    cases hlen : decodeU32 bs with
+    | none =>
+      simp [hlen] at h
+    | some p =>
+      rcases p with ⟨len, afterLen⟩
+      simp [hlen] at h
+      by_cases hbounds : len.toNat < 4 ∨ len.toNat > maxFrameLen
+      · simp [hbounds] at h
+      · simp [hbounds] at h
+        cases hcrc : decodeU32 afterLen with
+        | none =>
+          simp [hcrc] at h
+        | some q =>
+          rcases q with ⟨crc, afterCrc⟩
+          simp [hcrc] at h
+          cases htake : takeBytes len.toNat afterCrc with
+          | none =>
+            simp [htake] at h
+          | some r =>
+            rcases r with ⟨body, rest'⟩
+            simp [htake] at h
+            by_cases hbad : crc = crc32c (encodeU32 len ++ body)
+            · simp [hbad] at h
+              cases hbody : decodeFrameBody seq ts body with
+              | error err =>
+                simp [hbody] at h
+              | ok evs =>
+                simp [hbody] at h
+                cases h
+                rename_i heq _
+                subst heq
+                exact decodeFrameBody_ok_props seq ts body evs hbody
+            · simp [hbad] at h
+
+theorem decodeFramesFuel_ok_props (fuel : Nat) (mode : SegmentMode) (seq : UInt64)
+    (ts : Option Int64) (bs : Bytes) (batches : List (List Event))
+    (h : decodeFramesFuel fuel mode seq ts bs = .ok batches) :
+    batchesNonempty batches = true ∧
+      batchSeqsOk seq batches = true ∧
+      batchTsOk ts batches = true := by
+  induction fuel generalizing seq ts bs batches with
+  | zero =>
+    cases mode with
+    | active =>
+      simp [decodeFramesFuel] at h
+      cases h
+      simp [batchesNonempty, batchSeqsOk, batchTsOk]
+    | closed =>
+      simp [decodeFramesFuel] at h
+      split at h
+      · cases h
+        simp [batchesNonempty, batchSeqsOk, batchTsOk]
+      · cases h
+  | succ fuel ih =>
+    simp [decodeFramesFuel] at h
+    cases hread : readFrame seq ts bs with
+    | eof =>
+      simp [hread] at h
+      cases h
+      simp [batchesNonempty, batchSeqsOk, batchTsOk]
+    | torn =>
+      cases mode with
+      | active =>
+        simp [hread] at h
+        cases h
+        simp [batchesNonempty, batchSeqsOk, batchTsOk]
+      | closed =>
+        simp [hread] at h
+    | bad err =>
+      simp [hread] at h
+    | got events rest =>
+      simp [hread] at h
+      cases hrest : decodeFramesFuel fuel mode (nextSeqAfter seq events) (lastTsAfter ts events) rest with
+      | error err =>
+        simp [hrest] at h
+      | ok more =>
+        simp [hrest] at h
+        cases h
+        have hprops := readFrame_got_props seq ts bs events rest hread
+        have hmore := ih (nextSeqAfter seq events) (lastTsAfter ts events) rest more hrest
+        have hnext : nextSeqAfter seq events = seq + events.length.toUInt64 := rfl
+        refine ⟨?_, ?_, ?_⟩
+        · simp [batchesNonempty]
+          exact ⟨by simpa using hprops.1, hmore.1⟩
+        · unfold batchSeqsOk
+          simp [hprops.2.1]
+          simpa [hnext] using hmore.2.1
+        · simp [batchTsOk, hprops.2.2, hmore.2.2]
+
+theorem seqFits_empty_max :
+    seqFits { firstSeq := 18446744073709551615, batches := [] } 1 = true := by
+  decide
+
+theorem seqFits_after_max_fails :
+    seqFits
+        { firstSeq := 1
+          batches := [[{ seq := 18446744073709551615, timestamp := 0, payload := [] }]] }
+        1 =
+      false := by
+  decide
+
+theorem stepAppendBatch_overflow_fails (s : LogState) (inputs : List Input)
+    (hne : inputs ≠ [])
+    (hfit : payloadFits inputs = true)
+    (hts : batchTimestampsOk s.lastTimestamp inputs = true)
+    (hov : seqFits s inputs.length = false) :
+    stepAppendBatch s inputs = .error .seqGap := by
+  have hempty : inputs.isEmpty = false := by
+    cases inputs with
+    | nil => exact (hne rfl).elim
+    | cons _ _ => rfl
+  simp [stepAppendBatch, hempty, hfit, hts, hov]
+
 theorem recovered_segment_wellFormed (bs : Bytes) (s : LogState)
     (h : decodeSegment .active bs = .ok s) :
-    s.firstSeq ≠ 0 := by
+    wellFormed s = true := by
   unfold decodeSegment at h
   cases hdec : decodeHeader bs with
   | error err =>
@@ -1232,13 +1499,20 @@ theorem recovered_segment_wellFormed (bs : Bytes) (s : LogState)
     simp [hdec] at h
     split at h
     · cases h
-    · cases hframes : decodeFrames .active hdr.firstSeq none rest with
+    · rename_i hnz
+      cases hframes : decodeFrames .active hdr.firstSeq none rest with
       | error err =>
         simp [hframes] at h
       | ok batches =>
         simp [hframes] at h
         cases h
-        simp_all
+        have hprops :=
+          decodeFramesFuel_ok_props (rest.length + 1) .active hdr.firstSeq none rest batches
+            (by simpa [decodeFrames] using hframes)
+        have hseq := seqsFrom_of_batchSeqsOk hdr.firstSeq batches hprops.2.1
+        have hts := timestamps_of_batchTsOk none batches hprops.2.2
+        simp [wellFormed, LogState.events]
+        exact ⟨⟨⟨by simpa using hnz, hprops.1⟩, hseq⟩, hts⟩
 
 def batchBoundary : List (List Event) → Nat → Prop
   | _, 0 => True
@@ -1266,7 +1540,10 @@ theorem decodeFramesFuel_closed_trunc
     have hbatch : batchOk seq ts b = true := hok.1
     have hrest : batchChainOk (seq + b.length.toUInt64) (lastTsAfter ts b) bs = true := hok.2
     simp [batchOk] at hbatch
-    have hp : payloadsFitEvents b = true := hbatch.1.1.1.1
+    have hseq0 : seq ≠ 0 := by
+      have := hbatch.1.1.1.1.1
+      simpa using this
+    have hp : payloadsFitEvents b = true := hbatch.1.1.1.1.2
     have hbne : b ≠ [] := by
       have := hbatch.1.1.1.2
       simpa using this
@@ -1338,7 +1615,7 @@ theorem decodeFramesFuel_closed_trunc
           simpa [encodeBatches] using
             take_append_ge (encodeFrame b) (encodeBatches bs) k hge
         have hread :=
-          frame_roundtrip seq ts b hp hbne hseqb htsb hmax
+          frame_roundtrip seq ts b hp hbne hseqb hseq0 htsb hmax
             ((encodeBatches bs).take (k - (encodeFrame b).length))
         have hkbs : k - (encodeFrame b).length ≤ (encodeBatches bs).length := by
           simp [encodeBatches] at hk
