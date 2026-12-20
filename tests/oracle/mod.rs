@@ -439,6 +439,7 @@ pub fn read_after(state: &LogState, after: u64, limit: usize) -> Vec<Event> {
 pub struct FrameEntry {
     pub first_seq: u64,
     pub last_seq: u64,
+    pub last_ts: i64,
     pub offset: usize,
     pub byte_len: usize,
 }
@@ -462,12 +463,14 @@ fn mk_entry(events: &[Event], offset: usize, byte_len: usize) -> FrameEntry {
         (Some(first), Some(last)) => FrameEntry {
             first_seq: first.seq,
             last_seq: last.seq,
+            last_ts: last.timestamp,
             offset,
             byte_len,
         },
         _ => FrameEntry {
             first_seq: 0,
             last_seq: 0,
+            last_ts: 0,
             offset,
             byte_len,
         },
@@ -487,7 +490,7 @@ fn index_tail(first_seq: u64, batches: &[Vec<Event>], valid_bytes: usize) -> Tai
 }
 
 pub fn stream_scan(bs: &[u8]) -> Result<(LogState, FrameIndex), LogError> {
-    let (header, _) = decode_header(bs)?;
+    let (header, mut rest) = decode_header(bs)?;
     if header.first_seq == 0 {
         return Err(LogError::CorruptHeader);
     }
@@ -496,10 +499,6 @@ pub fn stream_scan(bs: &[u8]) -> Result<(LogState, FrameIndex), LogError> {
     let mut batches = Vec::new();
     let mut entries = Vec::new();
     let mut offset = HEADER_LEN;
-    let mut rest = &bs[HEADER_LEN.min(bs.len())..];
-    if bs.len() < HEADER_LEN {
-        return Err(LogError::CorruptHeader);
-    }
     loop {
         match read_frame(expected, last_ts, rest) {
             FrameRead::Eof => break,
@@ -550,18 +549,22 @@ fn read_frame_at(
     }
 }
 
-fn prev_context(
-    bs: &[u8],
-    idx: &FrameIndex,
-    start: usize,
-) -> Result<(Option<u64>, Option<i64>), LogError> {
+fn seek_seq(idx: &FrameIndex, start: usize) -> Option<u64> {
     if start == 0 {
-        return Ok((Some(idx.first_seq), None));
+        Some(idx.first_seq)
+    } else {
+        idx.entries
+            .get(start - 1)
+            .and_then(|prev| prev.last_seq.checked_add(1))
     }
-    let prev = idx.entries.get(start - 1).ok_or(LogError::CorruptBody)?;
-    let events = read_frame_at(Some(prev.first_seq), None, bs, prev)?;
-    let last = events.last().ok_or(LogError::CorruptBody)?;
-    Ok((last.seq.checked_add(1), Some(last.timestamp)))
+}
+
+fn seek_ts(idx: &FrameIndex, start: usize) -> Option<i64> {
+    if start == 0 {
+        None
+    } else {
+        idx.entries.get(start - 1).map(|prev| prev.last_ts)
+    }
 }
 
 pub fn find_start(entries: &[FrameEntry], after: u64) -> usize {
@@ -573,15 +576,10 @@ pub fn find_start(entries: &[FrameEntry], after: u64) -> usize {
 
 pub fn indexed_events(bs: &[u8], idx: &FrameIndex, after: u64) -> Result<Vec<Event>, LogError> {
     let start = find_start(&idx.entries, after);
-    let _ = start;
-    if idx.entries.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (seq, ts) = prev_context(bs, idx, 0)?;
-    let mut expected = seq;
-    let mut last_ts = ts;
+    let mut expected = seek_seq(idx, start);
+    let mut last_ts = seek_ts(idx, start);
     let mut events = Vec::new();
-    for entry in &idx.entries {
+    for entry in idx.entries.iter().skip(start) {
         let batch = read_frame_at(expected, last_ts, bs, entry)?;
         expected = next_seq_after(&batch);
         last_ts = last_ts_after(last_ts, &batch);
@@ -590,18 +588,40 @@ pub fn indexed_events(bs: &[u8], idx: &FrameIndex, after: u64) -> Result<Vec<Eve
     Ok(events)
 }
 
+fn push_after(out: &mut Vec<Event>, batch: Vec<Event>, after: u64, limit: usize) -> bool {
+    for event in batch {
+        if event.seq > after {
+            out.push(event);
+            if out.len() == limit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn indexed_read_after(
     bs: &[u8],
     idx: &FrameIndex,
     after: u64,
     limit: usize,
 ) -> Result<Vec<Event>, LogError> {
-    let events = indexed_events(bs, idx, after)?;
-    Ok(events
-        .into_iter()
-        .filter(|e| e.seq > after)
-        .take(limit)
-        .collect())
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let start = find_start(&idx.entries, after);
+    let mut expected = seek_seq(idx, start);
+    let mut last_ts = seek_ts(idx, start);
+    let mut out = Vec::new();
+    for entry in idx.entries.iter().skip(start) {
+        let batch = read_frame_at(expected, last_ts, bs, entry)?;
+        expected = next_seq_after(&batch);
+        last_ts = last_ts_after(last_ts, &batch);
+        if push_after(&mut out, batch, after, limit) {
+            return Ok(out);
+        }
+    }
+    Ok(out)
 }
 
 pub fn stream_read_after(bs: &[u8], after: u64, limit: usize) -> Result<Vec<Event>, LogError> {
@@ -617,7 +637,9 @@ pub fn append_index(idx: &FrameIndex, events: &[Event]) -> FrameIndex {
         first_seq: idx.first_seq,
         entries,
         tail: TailState {
-            next_seq: next_seq_after(events).or(idx.tail.next_seq),
+            next_seq: events
+                .last()
+                .map_or(idx.tail.next_seq, |e| e.seq.checked_add(1)),
             last_ts: last_ts_after(idx.tail.last_ts, events),
             valid_bytes: idx.tail.valid_bytes + entry.byte_len,
         },

@@ -63,11 +63,15 @@ fn lean_bin() -> &'static PathBuf {
                 std::fs::read_to_string(lean_dir.join(name)).unwrap_or_else(|e| panic!("{e:?}"));
             std::fs::write(dir.join(name), src).unwrap_or_else(|e| panic!("{e:?}"));
         }
+        let event_c = dir.join("EventLog.c");
+        let index_c = dir.join("Index.c");
         let event = Command::new("lean")
             .arg("--root")
             .arg(&dir)
             .arg("-o")
             .arg(dir.join("EventLog.olean"))
+            .arg("-c")
+            .arg(&event_c)
             .arg(dir.join("EventLog.lean"))
             .output()
             .unwrap_or_else(|e| panic!("{e:?}"));
@@ -82,6 +86,8 @@ fn lean_bin() -> &'static PathBuf {
             .arg(&dir)
             .arg("-o")
             .arg(dir.join("Index.olean"))
+            .arg("-c")
+            .arg(&index_c)
             .arg(dir.join("Index.lean"))
             .output()
             .unwrap_or_else(|e| panic!("{e:?}"));
@@ -89,35 +95,6 @@ fn lean_bin() -> &'static PathBuf {
             index.status.success(),
             "{}",
             String::from_utf8_lossy(&index.stderr)
-        );
-        let event_c = dir.join("EventLog.c");
-        let index_c = dir.join("Index.c");
-        let event_compiled = Command::new("lean")
-            .arg("--root")
-            .arg(&dir)
-            .arg("-c")
-            .arg(&event_c)
-            .arg(dir.join("EventLog.lean"))
-            .output()
-            .unwrap_or_else(|e| panic!("{e:?}"));
-        assert!(
-            event_compiled.status.success(),
-            "{}",
-            String::from_utf8_lossy(&event_compiled.stderr)
-        );
-        let index_compiled = Command::new("lean")
-            .env("LEAN_PATH", &dir)
-            .arg("--root")
-            .arg(&dir)
-            .arg("-c")
-            .arg(&index_c)
-            .arg(dir.join("Index.lean"))
-            .output()
-            .unwrap_or_else(|e| panic!("{e:?}"));
-        assert!(
-            index_compiled.status.success(),
-            "{}",
-            String::from_utf8_lossy(&index_compiled.stderr)
         );
         let compiled = Command::new("lean")
             .env("LEAN_PATH", &dir)
@@ -621,4 +598,74 @@ fn indexed_scan_matches_c1_and_fails_on_corruption() {
     assert!(matches!(err, Err(oracle::LogError::CorruptBody)));
     let read_err = oracle::indexed_read_after(&bad, &idx, 0, 8);
     assert!(matches!(read_err, Err(oracle::LogError::CorruptBody)));
+}
+
+#[test]
+fn append_index_max_matches_build_index() {
+    let empty = LogState {
+        first_seq: u64::MAX,
+        batches: Vec::new(),
+    };
+    let empty_bytes = oracle::encode_segment(&empty);
+    let idx0 = oracle::build_index(&empty_bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(idx0.tail.next_seq, Some(u64::MAX));
+    let events = vec![Event {
+        seq: u64::MAX,
+        timestamp: 1,
+        payload: b"max".to_vec(),
+    }];
+    let idx1 = oracle::append_index(&idx0, &events);
+    let state = LogState {
+        first_seq: u64::MAX,
+        batches: vec![events],
+    };
+    let bytes = oracle::encode_segment(&state);
+    let rebuilt = oracle::build_index(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(idx1, rebuilt);
+    assert_eq!(idx1.tail.next_seq, None);
+    assert_eq!(idx1.entries[0].last_seq, u64::MAX);
+}
+
+#[test]
+fn indexed_read_seeks_and_stops_at_limit() {
+    let mut state = LogState::empty();
+    for (ts, payload) in [(1, b"a".as_slice()), (2, b"b"), (3, b"c")] {
+        state = step_append_batch(
+            &state,
+            &[Input {
+                timestamp: ts,
+                payload: payload.to_vec(),
+            }],
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let bytes = oracle::encode_segment(&state);
+    let idx = oracle::build_index(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(idx.entries.len(), 3);
+    assert_eq!(
+        oracle::indexed_events(&bytes, &idx, 1).unwrap_or_else(|e| panic!("{e:?}")),
+        oracle::read_after(&state, 1, 8)
+    );
+    assert_eq!(
+        oracle::indexed_read_after(&bytes, &idx, 1, 8).unwrap_or_else(|e| panic!("{e:?}")),
+        oracle::read_after(&state, 1, 8)
+    );
+    assert_eq!(
+        oracle::indexed_read_after(&bytes, &idx, 0, 1).unwrap_or_else(|e| panic!("{e:?}")),
+        oracle::read_after(&state, 0, 1)
+    );
+    let mut skip_first = bytes.clone();
+    skip_first[idx.entries[0].offset] ^= 1;
+    assert_eq!(
+        oracle::indexed_read_after(&skip_first, &idx, 1, 8).unwrap_or_else(|e| panic!("{e:?}")),
+        oracle::read_after(&state, 1, 8)
+    );
+    let mut skip_last = bytes.clone();
+    skip_last[idx.entries[2].offset] ^= 1;
+    assert_eq!(
+        oracle::indexed_read_after(&skip_last, &idx, 0, 1).unwrap_or_else(|e| panic!("{e:?}")),
+        oracle::read_after(&state, 0, 1)
+    );
+    let visited = oracle::indexed_read_after(&skip_last, &idx, 0, 8);
+    assert!(matches!(visited, Err(oracle::LogError::CorruptBody)));
 }
