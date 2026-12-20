@@ -26,13 +26,16 @@ const fn make_table() -> [u32; 256] {
 
 const TABLE: [u32; 256] = make_table();
 
-pub fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+pub fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
         let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
         crc = TABLE[idx] ^ (crc >> 8);
     }
-    crc ^ 0xFFFF_FFFF
+    crc
+}
+
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    crc32c_update(0xFFFF_FFFF, bytes) ^ 0xFFFF_FFFF
 }
 
 #[cfg(test)]

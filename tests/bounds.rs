@@ -1,79 +1,55 @@
+#[allow(dead_code)]
+#[allow(clippy::cognitive_complexity)]
+mod oracle;
 #[path = "tempdir/mod.rs"]
 mod tempdir;
 
 use std::fs;
 
 use flygraph_db::{EventLog, LogError};
+use oracle::encode_header;
 use tempdir::temp_dir;
 
-fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0x82F6_3B78
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc ^ 0xFFFF_FFFF
+fn first_segment(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("log").join("00000000000000000001.fglog")
 }
 
-fn encode_header(first_seq: u64) -> [u8; 32] {
-    let mut hdr = [0u8; 32];
-    hdr[..8].copy_from_slice(b"FLYG_LOG");
-    hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-    hdr[16..24].copy_from_slice(&first_seq.to_le_bytes());
-    let crc = crc32c(&hdr[..28]);
-    hdr[28..32].copy_from_slice(&crc.to_le_bytes());
-    hdr
+fn write_first(dir: &std::path::Path, first_seq: u64) {
+    fs::create_dir_all(dir.join("log")).unwrap_or_else(|e| panic!("{e:?}"));
+    fs::write(first_segment(dir), encode_header(first_seq)).unwrap_or_else(|e| panic!("{e:?}"));
 }
 
 #[test]
-fn first_seq_max_allows_single_append() {
+fn first_seq_must_be_one() {
     let dir = temp_dir("bounds");
-    fs::write(dir.join("log.fglog"), encode_header(u64::MAX)).unwrap_or_else(|e| panic!("{e:?}"));
-    let mut log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    let rec = log.append(1, b"max").unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(rec.id.0, u64::MAX);
-    assert_eq!(log.last_seq(), u64::MAX);
-    let err = log.append(2, b"overflow");
-    assert!(matches!(err, Err(LogError::SeqGap)));
+    write_first(&dir, u64::MAX);
+    let err = EventLog::open_existing(&dir);
+    assert!(matches!(err, Err(LogError::CorruptHeader)));
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn batch_overflow_past_max_fails() {
-    let dir = temp_dir("bounds");
-    fs::write(dir.join("log.fglog"), encode_header(u64::MAX)).unwrap_or_else(|e| panic!("{e:?}"));
-    let mut log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    let err = log.append_batch(&[(1, b"a"), (2, b"b")]);
-    assert!(matches!(err, Err(LogError::SeqGap)));
-    assert_eq!(log.last_seq(), u64::MAX - 1);
-    let _ = fs::remove_dir_all(&dir);
+fn read_after_max_is_empty() {
+    let mut memory = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+    memory.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    let empty = memory
+        .read_after(u64::MAX, 8)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(empty.is_empty());
 }
 
 #[test]
-fn disk_reopen_log_ending_at_max() {
+fn disk_reopen_and_max_read() {
     let dir = temp_dir("bounds");
-    fs::write(dir.join("log.fglog"), encode_header(u64::MAX)).unwrap_or_else(|e| panic!("{e:?}"));
     {
-        let mut log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-        let rec = log.append(1, b"max").unwrap_or_else(|e| panic!("{e:?}"));
-        assert_eq!(rec.id.0, u64::MAX);
+        let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let rec = log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(rec.id.0, 1);
     }
     let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
     let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].id.0, u64::MAX);
-    assert_eq!(log.last_seq(), u64::MAX);
-    let after = log
-        .read_after(u64::MAX - 1, 8)
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0].id.0, u64::MAX);
+    assert_eq!(events[0].id.0, 1);
     let empty = log
         .read_after(u64::MAX, 8)
         .unwrap_or_else(|e| panic!("{e:?}"));
@@ -87,5 +63,21 @@ fn open_existing_empty_dir_leaves_no_lock() {
     let err = EventLog::open_existing(&dir);
     assert!(matches!(err, Err(LogError::NotFound)));
     assert!(!dir.join("LOCK").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reopen_with_different_max_segment_bytes() {
+    let dir = temp_dir("bounds");
+    {
+        let mut log =
+            EventLog::open_with_max_segment_bytes(&dir, 40).unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(2, b"b").unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let log = EventLog::open_existing_with_max_segment_bytes(&dir, 64 * 1024 * 1024)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(events.len(), 2);
     let _ = fs::remove_dir_all(&dir);
 }

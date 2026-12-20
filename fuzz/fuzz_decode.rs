@@ -28,8 +28,9 @@ fn main() {
             *b = xorshift64(&mut seed) as u8;
         }
         let path: PathBuf = dir.join(format!("case-{i}"));
-        let _ = fs::create_dir_all(&path);
-        let _ = fs::write(path.join("log.fglog"), &bytes);
+        let log_dir = path.join("log");
+        let _ = fs::create_dir_all(&log_dir);
+        let _ = fs::write(log_dir.join("00000000000000000001.fglog"), &bytes);
         if let Ok(log) = EventLog::open_existing(&path) {
             let _ = log.iter_all();
             let _ = log.read_after(0, 8);

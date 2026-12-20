@@ -551,7 +551,7 @@ fn disk_truncate_requires_explicit_repair() {
         log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
         log.append(2, b"b").unwrap_or_else(|e| panic!("{e:?}"));
     }
-    let path = dir.join("log.fglog");
+    let path = dir.join("log").join("00000000000000000001.fglog");
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
     let torn = &bytes[..bytes.len() - 1];
     std::fs::write(&path, torn).unwrap_or_else(|e| panic!("{e:?}"));
@@ -733,7 +733,7 @@ fn disk_read_after_seeks_and_stops_at_limit() {
 fn disk_post_open_corruption_skips_unvisited_frames() {
     let dir = tempdir::temp_dir("corrupt");
     write_three(&dir);
-    let path = dir.join("log.fglog");
+    let path = dir.join("log").join("00000000000000000001.fglog");
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
     let starts = frame_starts(&bytes);
     assert_eq!(starts.len(), 3);
@@ -769,21 +769,14 @@ fn memory_and_disk_max_seq_indexed_reads() {
     let rows = memory.read_after(0, 8).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(rows.len(), 1);
     let dir = tempdir::temp_dir("max");
-    std::fs::write(dir.join("log.fglog"), max_header()).unwrap_or_else(|e| panic!("{e:?}"));
-    {
-        let mut log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-        let rec = log.append(1, b"max").unwrap_or_else(|e| panic!("{e:?}"));
-        assert_eq!(rec.id.0, u64::MAX);
-        let err = log.append(2, b"overflow");
-        assert!(matches!(err, Err(LogError::SeqGap)));
-    }
-    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    let all = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(all[0].id.0, u64::MAX);
-    let after = log
-        .read_after(u64::MAX - 1, 4)
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(after[0].id.0, u64::MAX);
+    std::fs::create_dir_all(dir.join("log")).unwrap_or_else(|e| panic!("{e:?}"));
+    std::fs::write(
+        dir.join("log").join("00000000000000000001.fglog"),
+        max_header(),
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let err = EventLog::open_existing(&dir);
+    assert!(matches!(err, Err(LogError::CorruptHeader)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -989,4 +982,119 @@ fn segmented_lean_oracle_rotate_setmax_and_repair() {
     let lean_lines = run_lean(&input);
     let oracle_lines = run_segmented_oracle(&script);
     assert_eq!(lean_lines, oracle_lines);
+}
+
+fn render_records(events: &[flygraph_db::EventRecord]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| {
+            format!(
+                "event {} {} {}",
+                e.id.0,
+                e.timestamp,
+                hex_encode(&e.payload)
+            )
+        })
+        .collect()
+}
+
+fn oracle_payloads(log: &oracle::SegmentedLog) -> Vec<oracle::Event> {
+    oracle::decode_segments(&oracle::segment_files(log))
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .events()
+}
+
+fn assert_log_matches_oracle(log: &EventLog, oracle_log: &oracle::SegmentedLog) {
+    let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    let expected = oracle_payloads(oracle_log);
+    assert_eq!(events.len(), expected.len());
+    for (got, want) in events.iter().zip(expected.iter()) {
+        assert_eq!(got.id.0, want.seq);
+        assert_eq!(got.timestamp, want.timestamp);
+        assert_eq!(got.payload, want.payload);
+    }
+    let after = log.read_after(0, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    let oracle_after = oracle::read_after_segments(&oracle::segment_files(oracle_log), 0, 8)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(render_records(&after).len(), oracle_after.len());
+}
+
+fn drive_small_max(seed: u64) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut rng = XorShift64::new(seed);
+    let mut oracle_log = oracle::empty_segmented_log(40);
+    let mut memory =
+        EventLog::open_in_memory_with_max_segment_bytes(40).unwrap_or_else(|e| panic!("{e:?}"));
+    let dir = tempdir::temp_dir("seg");
+    let mut disk =
+        EventLog::open_with_max_segment_bytes(&dir, 40).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut clock = 0i64;
+    for _ in 0..6 {
+        clock += 1;
+        let payload = vec![rng.next() as u8];
+        oracle_log = oracle::append_segments(
+            &oracle_log,
+            &[Input {
+                timestamp: clock,
+                payload: payload.clone(),
+            }],
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        memory
+            .append(clock, &payload)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        disk.append(clock, &payload)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let after = rng.next() % 4;
+        let limit = (rng.next() % 4) as usize;
+        let mem_rows = memory
+            .read_after(after, limit)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let disk_rows = disk
+            .read_after(after, limit)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let oracle_rows =
+            oracle::read_after_segments(&oracle::segment_files(&oracle_log), after, limit)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(render_records(&mem_rows).len(), oracle_rows.len());
+        assert_eq!(render_records(&disk_rows), render_records(&mem_rows));
+    }
+    assert_log_matches_oracle(&memory, &oracle_log);
+    drop(disk);
+    let reopened = EventLog::open_existing_with_max_segment_bytes(&dir, 128)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_log_matches_oracle(&reopened, &oracle_log);
+    let memory_lines = render_log_state(&memory);
+    let disk_lines = render_log_state(&reopened);
+    let oracle_state = oracle::decode_segments(&oracle::segment_files(&oracle_log))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let oracle_lines = render_oracle_state(&oracle_state);
+    let _ = std::fs::remove_dir_all(&dir);
+    (memory_lines, disk_lines, oracle_lines)
+}
+
+#[test]
+fn segmented_three_way_small_max_rotation() {
+    let (memory_lines, disk_lines, oracle_lines) = drive_small_max(0x51E6_u64);
+    assert_eq!(memory_lines, oracle_lines);
+    assert_eq!(disk_lines, oracle_lines);
+    let script = ["M 40", "A 1 61", "A 2 62", "A 3 63", "R 0 8", "I"];
+    let mut input = String::from("1\n");
+    input.push_str(&format!("{}\n", script.len()));
+    for line in script {
+        input.push_str(line);
+        input.push('\n');
+    }
+    let lean_lines = run_lean(&input);
+    let oracle_script = run_segmented_oracle(&script);
+    assert_eq!(lean_lines, oracle_script);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+    #[test]
+    fn segmented_proptest_small_max(seed in 1u64..2_000) {
+        let (memory_lines, disk_lines, oracle_lines) = drive_small_max(seed);
+        prop_assert_eq!(&memory_lines, &oracle_lines);
+        prop_assert_eq!(&disk_lines, &oracle_lines);
+    }
 }

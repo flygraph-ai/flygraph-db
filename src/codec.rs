@@ -1,4 +1,4 @@
-use crate::crc32c::crc32c;
+use crate::crc32c::{crc32c, crc32c_update};
 
 pub const MAGIC: &[u8; 8] = b"FLYG_LOG";
 pub const HEADER_LEN: usize = 32;
@@ -98,37 +98,66 @@ pub fn encode_record(seq: u64, timestamp: i64, payload: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
-pub fn encode_frame(events: &[FrameEvent]) -> Result<Vec<u8>, CodecError> {
-    if events.is_empty() {
-        return Err(CodecError::CorruptBody);
-    }
+fn frame_crc(len: u32, body: &[u8]) -> u32 {
+    let crc = crc32c_update(0xFFFF_FFFF, &len.to_le_bytes());
+    crc32c_update(crc, body) ^ 0xFFFF_FFFF
+}
+
+fn projected_frame_len(payloads: impl IntoIterator<Item = usize>) -> Result<usize, CodecError> {
     let mut projected = 4usize;
-    for e in events {
-        if e.payload.len() > u32::MAX as usize {
+    for plen in payloads {
+        if plen > u32::MAX as usize {
             return Err(CodecError::FrameTooLarge);
         }
         projected = projected
-            .checked_add(20 + e.payload.len())
+            .checked_add(20 + plen)
             .ok_or(CodecError::FrameTooLarge)?;
         if projected > MAX_FRAME_LEN {
             return Err(CodecError::FrameTooLarge);
         }
     }
+    Ok(projected)
+}
+
+fn finish_frame(body: Vec<u8>) -> Vec<u8> {
+    let len = body.len() as u32;
+    let crc = frame_crc(len, &body);
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[cfg(test)]
+pub fn encode_frame(events: &[FrameEvent]) -> Result<Vec<u8>, CodecError> {
+    if events.is_empty() {
+        return Err(CodecError::CorruptBody);
+    }
+    let projected = projected_frame_len(events.iter().map(|e| e.payload.len()))?;
     let mut body = Vec::with_capacity(projected);
     body.extend_from_slice(&(events.len() as u32).to_le_bytes());
     for e in events {
         body.extend_from_slice(&encode_record(e.seq, e.timestamp, &e.payload)?);
     }
-    let len = body.len() as u32;
-    let mut crc_src = Vec::with_capacity(4 + body.len());
-    crc_src.extend_from_slice(&len.to_le_bytes());
-    crc_src.extend_from_slice(&body);
-    let crc = crc32c(&crc_src);
-    let mut out = Vec::with_capacity(8 + body.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&body);
-    Ok(out)
+    Ok(finish_frame(body))
+}
+
+pub fn encode_inputs(start_seq: u64, inputs: &[(i64, &[u8])]) -> Result<Vec<u8>, CodecError> {
+    if inputs.is_empty() {
+        return Err(CodecError::CorruptBody);
+    }
+    let projected = projected_frame_len(inputs.iter().map(|(_, payload)| payload.len()))?;
+    let mut body = Vec::with_capacity(projected);
+    body.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
+    let mut seq = start_seq;
+    for (i, &(timestamp, payload)) in inputs.iter().enumerate() {
+        body.extend_from_slice(&encode_record(seq, timestamp, payload)?);
+        if i + 1 < inputs.len() {
+            seq = seq.checked_add(1).ok_or(CodecError::SeqGap)?;
+        }
+    }
+    Ok(finish_frame(body))
 }
 
 fn decode_record(bs: &[u8], off: usize) -> Result<(FrameEvent, usize), CodecError> {
@@ -230,10 +259,7 @@ pub fn read_frame(
         return FrameRead::Torn;
     }
     let body = &rest[8..8 + n];
-    let mut crc_src = Vec::with_capacity(4 + n);
-    crc_src.extend_from_slice(&len.to_le_bytes());
-    crc_src.extend_from_slice(body);
-    if crc != crc32c(&crc_src) {
+    if crc != frame_crc(len, body) {
         return FrameRead::Torn;
     }
     match decode_frame_body(body, expected_seq, last_ts) {
@@ -268,32 +294,16 @@ pub fn fill<R: std::io::Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usiz
     Ok(n)
 }
 
-pub fn read_frame_from<R: std::io::Read>(
-    r: &mut R,
-    scratch: &mut Vec<u8>,
+fn prefix_len(prefix: &[u8; 8]) -> usize {
+    u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize
+}
+
+fn stream_from_scratch(
+    scratch: &[u8],
     expected_seq: Option<u64>,
     last_ts: Option<i64>,
-) -> std::io::Result<StreamFrame> {
-    let mut prefix = [0u8; 8];
-    let n = fill(r, &mut prefix)?;
-    if n == 0 {
-        return Ok(StreamFrame::Eof);
-    }
-    if n < 8 {
-        return Ok(StreamFrame::Torn);
-    }
-    let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
-    if !(4..=MAX_FRAME_LEN).contains(&len) {
-        return Ok(StreamFrame::Torn);
-    }
-    scratch.clear();
-    scratch.extend_from_slice(&prefix);
-    scratch.resize(8 + len, 0);
-    let got = fill(r, &mut scratch[8..])?;
-    if got < len {
-        return Ok(StreamFrame::Torn);
-    }
-    Ok(match read_frame(scratch, 0, expected_seq, last_ts) {
+) -> StreamFrame {
+    match read_frame(scratch, 0, expected_seq, last_ts) {
         FrameRead::Eof => StreamFrame::Eof,
         FrameRead::Torn => StreamFrame::Torn,
         FrameRead::Bad(err) => StreamFrame::Bad(err),
@@ -301,7 +311,43 @@ pub fn read_frame_from<R: std::io::Read>(
             events,
             byte_len: next,
         },
-    })
+    }
+}
+
+pub fn read_frame_from<R: std::io::Read>(
+    r: &mut R,
+    scratch: &mut Vec<u8>,
+    expected_seq: Option<u64>,
+    last_ts: Option<i64>,
+    remaining: u64,
+) -> std::io::Result<StreamFrame> {
+    if remaining == 0 {
+        return Ok(StreamFrame::Eof);
+    }
+    let mut prefix = [0u8; 8];
+    let n = fill(r, &mut prefix)?;
+    if n == 0 {
+        return Ok(StreamFrame::Torn);
+    }
+    if n < 8 {
+        return Ok(StreamFrame::Torn);
+    }
+    let len = prefix_len(&prefix);
+    if !(4..=MAX_FRAME_LEN).contains(&len) {
+        return Ok(StreamFrame::Torn);
+    }
+    let need = 8 + len;
+    if remaining < need as u64 {
+        return Ok(StreamFrame::Torn);
+    }
+    scratch.clear();
+    scratch.extend_from_slice(&prefix);
+    scratch.resize(need, 0);
+    let got = fill(r, &mut scratch[8..])?;
+    if got < len {
+        return Ok(StreamFrame::Torn);
+    }
+    Ok(stream_from_scratch(scratch, expected_seq, last_ts))
 }
 
 pub fn decode_exact_frame(
