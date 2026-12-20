@@ -1,11 +1,11 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-const SOURCES: [&str; 2] = [
-    include_str!("flygraph-db.lean"),
-    include_str!("flygraph-db-trace.lean"),
+const SOURCES: [&str; 3] = [
+    include_str!("lean/EventLog.lean"),
+    include_str!("lean/Index.lean"),
+    include_str!("lean/Trace.lean"),
 ];
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 const FORBIDDEN: [&str; 10] = [
@@ -25,20 +25,53 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn run_lean(source: String) -> Vec<String> {
-    let mut lean = Command::new("lean")
-        .arg("--stdin")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+fn compile_modules(dir: &Path) {
+    for name in ["EventLog.lean", "Index.lean", "Trace.lean"] {
+        let src = repo_root().join("tests/lean").join(name);
+        let text = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        fs::write(dir.join(name), text).unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let event = Command::new("lean")
+        .arg("--root")
+        .arg(dir)
+        .arg("-o")
+        .arg(dir.join("EventLog.olean"))
+        .arg(dir.join("EventLog.lean"))
+        .output()
         .unwrap_or_else(|e| panic!("{e:?}"));
-    let mut stdin = lean.stdin.take().unwrap_or_else(|| panic!("lean stdin"));
-    let writer = std::thread::spawn(move || stdin.write_all(source.as_bytes()));
-    let output = lean.wait_with_output().unwrap_or_else(|e| panic!("{e:?}"));
-    writer
-        .join()
-        .unwrap_or_else(|e| panic!("{e:?}"))
+    assert!(
+        event.status.success(),
+        "{}",
+        String::from_utf8_lossy(&event.stderr)
+    );
+    let index = Command::new("lean")
+        .env("LEAN_PATH", dir)
+        .arg("--root")
+        .arg(dir)
+        .arg("-o")
+        .arg(dir.join("Index.olean"))
+        .arg(dir.join("Index.lean"))
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        index.status.success(),
+        "{}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+}
+
+fn run_lean(source: String) -> Vec<String> {
+    let dir = std::env::temp_dir().join("flygraph-db-lean-axioms");
+    let _ = fs::create_dir_all(&dir);
+    compile_modules(&dir);
+    let check = dir.join("Check.lean");
+    fs::write(&check, source).unwrap_or_else(|e| panic!("{e:?}"));
+    let output = Command::new("lean")
+        .env("LEAN_PATH", &dir)
+        .arg("--root")
+        .arg(&dir)
+        .arg(&check)
+        .output()
         .unwrap_or_else(|e| panic!("{e:?}"));
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let err = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -240,19 +273,19 @@ fn assert_forbidden_tokens() {
 }
 
 fn theorem_names() -> Vec<String> {
-    let mut names = column0_theorems(SOURCES[0]);
-    names.extend(column0_theorems(SOURCES[1]));
+    let mut names = Vec::new();
+    for source in SOURCES {
+        names.extend(column0_theorems(source));
+    }
     assert!(!names.is_empty());
     names
 }
 
 fn assert_standard_axioms(names: &[String]) {
-    let mut source = SOURCES.join("\n");
-    source.push_str("\nnamespace EventLogSpec\n");
+    let mut source = String::from("import Index\n");
     for name in names {
-        source.push_str(&format!("#print axioms {name}\n"));
+        source.push_str(&format!("#print axioms EventLogSpec.{name}\n"));
     }
-    source.push_str("end EventLogSpec\n");
     let reports = run_lean(source);
     assert_eq!(reports.len(), names.len(), "{reports:#?}");
     for report in &reports {

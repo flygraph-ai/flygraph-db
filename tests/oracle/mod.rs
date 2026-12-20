@@ -434,3 +434,192 @@ pub fn read_after(state: &LogState, after: u64, limit: usize) -> Vec<Event> {
         .take(limit)
         .collect()
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameEntry {
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub offset: usize,
+    pub byte_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailState {
+    pub next_seq: Option<u64>,
+    pub last_ts: Option<i64>,
+    pub valid_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameIndex {
+    pub first_seq: u64,
+    pub entries: Vec<FrameEntry>,
+    pub tail: TailState,
+}
+
+fn mk_entry(events: &[Event], offset: usize, byte_len: usize) -> FrameEntry {
+    match (events.first(), events.last()) {
+        (Some(first), Some(last)) => FrameEntry {
+            first_seq: first.seq,
+            last_seq: last.seq,
+            offset,
+            byte_len,
+        },
+        _ => FrameEntry {
+            first_seq: 0,
+            last_seq: 0,
+            offset,
+            byte_len,
+        },
+    }
+}
+
+fn index_tail(first_seq: u64, batches: &[Vec<Event>], valid_bytes: usize) -> TailState {
+    let last = batches.iter().flatten().last();
+    TailState {
+        next_seq: match last {
+            Some(e) => e.seq.checked_add(1),
+            None => Some(first_seq),
+        },
+        last_ts: last.map(|e| e.timestamp),
+        valid_bytes,
+    }
+}
+
+pub fn stream_scan(bs: &[u8]) -> Result<(LogState, FrameIndex), LogError> {
+    let (header, _) = decode_header(bs)?;
+    if header.first_seq == 0 {
+        return Err(LogError::CorruptHeader);
+    }
+    let mut expected = Some(header.first_seq);
+    let mut last_ts = None;
+    let mut batches = Vec::new();
+    let mut entries = Vec::new();
+    let mut offset = HEADER_LEN;
+    let mut rest = &bs[HEADER_LEN.min(bs.len())..];
+    if bs.len() < HEADER_LEN {
+        return Err(LogError::CorruptHeader);
+    }
+    loop {
+        match read_frame(expected, last_ts, rest) {
+            FrameRead::Eof => break,
+            FrameRead::Torn => return Err(LogError::CorruptBody),
+            FrameRead::Bad(err) => return Err(err),
+            FrameRead::Got(events, next) => {
+                let consumed = rest.len() - next.len();
+                entries.push(mk_entry(&events, offset, consumed));
+                expected = next_seq_after(&events);
+                last_ts = last_ts_after(last_ts, &events);
+                offset += consumed;
+                batches.push(events);
+                rest = next;
+            }
+        }
+    }
+    let state = LogState {
+        first_seq: header.first_seq,
+        batches,
+    };
+    let idx = FrameIndex {
+        first_seq: header.first_seq,
+        entries,
+        tail: index_tail(header.first_seq, &state.batches, bs.len()),
+    };
+    Ok((state, idx))
+}
+
+pub fn build_index(bs: &[u8]) -> Result<FrameIndex, LogError> {
+    stream_scan(bs).map(|(_, idx)| idx)
+}
+
+fn read_frame_at(
+    expected_seq: Option<u64>,
+    last_ts: Option<i64>,
+    bs: &[u8],
+    entry: &FrameEntry,
+) -> Result<Vec<Event>, LogError> {
+    let end = entry
+        .offset
+        .checked_add(entry.byte_len)
+        .ok_or(LogError::CorruptBody)?;
+    let slice = bs.get(entry.offset..end).ok_or(LogError::CorruptBody)?;
+    match read_frame(expected_seq, last_ts, slice) {
+        FrameRead::Got(events, []) => Ok(events),
+        FrameRead::Bad(err) => Err(err),
+        _ => Err(LogError::CorruptBody),
+    }
+}
+
+fn prev_context(
+    bs: &[u8],
+    idx: &FrameIndex,
+    start: usize,
+) -> Result<(Option<u64>, Option<i64>), LogError> {
+    if start == 0 {
+        return Ok((Some(idx.first_seq), None));
+    }
+    let prev = idx.entries.get(start - 1).ok_or(LogError::CorruptBody)?;
+    let events = read_frame_at(Some(prev.first_seq), None, bs, prev)?;
+    let last = events.last().ok_or(LogError::CorruptBody)?;
+    Ok((last.seq.checked_add(1), Some(last.timestamp)))
+}
+
+pub fn find_start(entries: &[FrameEntry], after: u64) -> usize {
+    entries
+        .iter()
+        .position(|e| after < e.last_seq)
+        .unwrap_or(entries.len())
+}
+
+pub fn indexed_events(bs: &[u8], idx: &FrameIndex, after: u64) -> Result<Vec<Event>, LogError> {
+    let start = find_start(&idx.entries, after);
+    let _ = start;
+    if idx.entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (seq, ts) = prev_context(bs, idx, 0)?;
+    let mut expected = seq;
+    let mut last_ts = ts;
+    let mut events = Vec::new();
+    for entry in &idx.entries {
+        let batch = read_frame_at(expected, last_ts, bs, entry)?;
+        expected = next_seq_after(&batch);
+        last_ts = last_ts_after(last_ts, &batch);
+        events.extend(batch);
+    }
+    Ok(events)
+}
+
+pub fn indexed_read_after(
+    bs: &[u8],
+    idx: &FrameIndex,
+    after: u64,
+    limit: usize,
+) -> Result<Vec<Event>, LogError> {
+    let events = indexed_events(bs, idx, after)?;
+    Ok(events
+        .into_iter()
+        .filter(|e| e.seq > after)
+        .take(limit)
+        .collect())
+}
+
+pub fn stream_read_after(bs: &[u8], after: u64, limit: usize) -> Result<Vec<Event>, LogError> {
+    let (_, idx) = stream_scan(bs)?;
+    indexed_read_after(bs, &idx, after, limit)
+}
+
+pub fn append_index(idx: &FrameIndex, events: &[Event]) -> FrameIndex {
+    let entry = mk_entry(events, idx.tail.valid_bytes, encode_frame(events).len());
+    let mut entries = idx.entries.clone();
+    entries.push(entry.clone());
+    FrameIndex {
+        first_seq: idx.first_seq,
+        entries,
+        tail: TailState {
+            next_seq: next_seq_after(events).or(idx.tail.next_seq),
+            last_ts: last_ts_after(idx.tail.last_ts, events),
+            valid_bytes: idx.tail.valid_bytes + entry.byte_len,
+        },
+    }
+}
