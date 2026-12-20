@@ -7,8 +7,8 @@ mod tempdir;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flygraph_db::{EventLog, LogError};
-use oracle::encode_header;
+use flygraph_db::{Durability, EventId, EventLog, LogError};
+use oracle::{Snapshot, encode_header, encode_snapshot};
 use tempdir::temp_dir;
 
 fn seg(dir: &Path, seq: u64) -> PathBuf {
@@ -226,5 +226,262 @@ fn oversized_length_prefix_on_tiny_file_is_corrupt() {
     ));
     let after = fs::read(seg(&dir, 1)).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(after, bytes);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn snapshot_file(dir: &Path) -> PathBuf {
+    dir.join("snapshot.fgsnap")
+}
+
+fn snapshot_tmp(dir: &Path) -> PathBuf {
+    dir.join("snapshot.fgsnap.tmp")
+}
+
+fn write_two_with_snapshot(dir: &Path) -> Vec<u8> {
+    let mut log = EventLog::open(dir).unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(2, b"b").unwrap_or_else(|e| panic!("{e:?}"));
+    log.write_snapshot(EventId(2), b"ab")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    drop(log);
+    fs::read(snapshot_file(dir)).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn assert_corrupt_load(dir: &Path) {
+    let log = EventLog::open_existing(dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let err = log.load_snapshot();
+    assert!(matches!(err, Err(LogError::CorruptSnapshot)));
+    let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(events.len(), 2);
+}
+
+fn snapshot_fd_open(dir: &Path) -> bool {
+    let published = snapshot_file(dir);
+    let tmp = snapshot_tmp(dir);
+    let entries = fs::read_dir("/proc/self/fd").unwrap_or_else(|e| panic!("{e:?}"));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| panic!("{e:?}"));
+        if let Ok(target) = fs::read_link(entry.path())
+            && (target == published || target == tmp)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn snapshot_byte_corruption_rejected_open_unaffected() {
+    let dir = temp_dir("snap-crash");
+    let original = write_two_with_snapshot(&dir);
+    for i in 0..original.len() {
+        let mut bad = original.clone();
+        bad[i] ^= 1;
+        fs::write(snapshot_file(&dir), &bad).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_corrupt_load(&dir);
+        let after = fs::read(snapshot_file(&dir)).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(after, bad);
+    }
+    fs::write(snapshot_file(&dir), &original).unwrap_or_else(|e| panic!("{e:?}"));
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let snap = log
+        .load_snapshot()
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .unwrap_or_else(|| panic!("snapshot"));
+    assert_eq!(snap.through_seq, EventId(2));
+    assert_eq!(snap.payload, b"ab");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_truncation_trailing_magic_crc_rejected() {
+    let dir = temp_dir("snap-crash");
+    let original = write_two_with_snapshot(&dir);
+    fs::write(snapshot_file(&dir), &original[..original.len() - 1])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_corrupt_load(&dir);
+    let mut trailing = original.clone();
+    trailing.push(0);
+    fs::write(snapshot_file(&dir), &trailing).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_corrupt_load(&dir);
+    let mut magic = original.clone();
+    magic[0] ^= 1;
+    fs::write(snapshot_file(&dir), &magic).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_corrupt_load(&dir);
+    let mut header_crc = original.clone();
+    header_crc[28] ^= 1;
+    fs::write(snapshot_file(&dir), &header_crc).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_corrupt_load(&dir);
+    let mut payload_crc = original.clone();
+    let last = payload_crc.len() - 1;
+    payload_crc[last] ^= 1;
+    fs::write(snapshot_file(&dir), &payload_crc).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_corrupt_load(&dir);
+    let mut version = original.clone();
+    version[8] = 2;
+    fs::write(snapshot_file(&dir), &version).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_corrupt_load(&dir);
+    let mut flags = original;
+    flags[12] = 1;
+    fs::write(snapshot_file(&dir), &flags).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_corrupt_load(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_oversize_header_on_tiny_file_is_corrupt() {
+    let dir = temp_dir("snap-crash");
+    {
+        let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let mut hdr = [0u8; 32];
+    hdr[..8].copy_from_slice(b"FLYG_SNP");
+    hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+    hdr[16..24].copy_from_slice(&1u64.to_le_bytes());
+    hdr[24..28].copy_from_slice(&(256 * 1024 * 1024u32).to_le_bytes());
+    let crc = oracle::crc32c(&hdr[..28]);
+    hdr[28..32].copy_from_slice(&crc.to_le_bytes());
+    fs::write(snapshot_file(&dir), hdr).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_corrupt_load_one(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn assert_corrupt_load_one(dir: &Path) {
+    let log = EventLog::open_existing(dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let err = log.load_snapshot();
+    assert!(matches!(err, Err(LogError::CorruptSnapshot)));
+    let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn orphan_snapshot_tmp_ignored_and_cleaned_by_repair() {
+    let dir = temp_dir("snap-crash");
+    let original = write_two_with_snapshot(&dir);
+    fs::write(snapshot_tmp(&dir), b"orphan").unwrap_or_else(|e| panic!("{e:?}"));
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let snap = log
+        .load_snapshot()
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .unwrap_or_else(|| panic!("snapshot"));
+    assert_eq!(snap.payload, b"ab");
+    drop(log);
+    assert!(snapshot_tmp(&dir).exists());
+    EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!snapshot_tmp(&dir).exists());
+    let kept = fs::read(snapshot_file(&dir)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kept, original);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repair_preserves_valid_snapshot_and_drops_corrupt() {
+    let dir = temp_dir("snap-crash");
+    let original = write_two_with_snapshot(&dir);
+    EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let kept = fs::read(snapshot_file(&dir)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kept, original);
+    let mut bad = original;
+    bad[0] ^= 1;
+    fs::write(snapshot_file(&dir), &bad).unwrap_or_else(|e| panic!("{e:?}"));
+    EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!snapshot_file(&dir).exists());
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        log.load_snapshot().unwrap_or_else(|e| panic!("{e:?}")),
+        None
+    );
+    let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(events.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn torn_tail_repair_rejects_and_cleans_ahead_snapshot() {
+    let dir = temp_dir("snap-crash");
+    write_two_with_snapshot(&dir);
+    let path = seg(&dir, 1);
+    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    fs::write(&path, &bytes[..bytes.len() - 1]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(matches!(
+        EventLog::open_existing(&dir),
+        Err(LogError::CorruptBody)
+    ));
+    EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!snapshot_file(&dir).exists());
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(log.last_seq(), 1);
+    assert_eq!(
+        log.load_snapshot().unwrap_or_else(|e| panic!("{e:?}")),
+        None
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_snapshot_syncs_buffered_log_before_publish() {
+    let dir = temp_dir("snap-crash");
+    let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    log.set_durability(Durability::Buffered);
+    log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    log.write_snapshot(EventId(1), b"a")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    drop(log);
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(events.len(), 1);
+    let snap = log
+        .load_snapshot()
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .unwrap_or_else(|| panic!("snapshot"));
+    assert_eq!(snap.payload, b"a");
+    let encoded = encode_snapshot(&Snapshot {
+        through_seq: 1,
+        payload: b"a".to_vec(),
+    });
+    let bytes = fs::read(snapshot_file(&dir)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(bytes, encoded);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_open_fds_stay_constant() {
+    let dir = temp_dir("snap-crash");
+    let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    log.write_snapshot(EventId(1), b"a")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!snapshot_fd_open(&dir));
+    for _ in 0..16 {
+        let snap = log
+            .load_snapshot()
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .unwrap_or_else(|| panic!("snapshot"));
+        assert_eq!(snap.payload, b"a");
+        assert!(!snapshot_fd_open(&dir));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_snapshot_loads_none_and_open_ignores_corrupt() {
+    let dir = temp_dir("snap-crash");
+    {
+        let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(
+            log.load_snapshot().unwrap_or_else(|e| panic!("{e:?}")),
+            None
+        );
+    }
+    fs::write(snapshot_file(&dir), b"nope").unwrap_or_else(|e| panic!("{e:?}"));
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let events = log.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(events.len(), 1);
+    let err = log.load_snapshot();
+    assert!(matches!(err, Err(LogError::CorruptSnapshot)));
+    let still = fs::read(snapshot_file(&dir)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(still, b"nope");
     let _ = fs::remove_dir_all(&dir);
 }

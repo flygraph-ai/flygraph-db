@@ -31,15 +31,20 @@ fn main() {
         let log_dir = path.join("log");
         let _ = fs::create_dir_all(&log_dir);
         let _ = fs::write(log_dir.join("00000000000000000001.fglog"), &bytes);
+        let _ = fs::write(path.join("snapshot.fgsnap"), &bytes);
         if let Ok(log) = EventLog::open_existing(&path) {
             let _ = log.iter_all();
             let _ = log.read_after(0, 8);
+            let _ = log.load_snapshot();
         } else {
             let _ = EventLog::repair(&path);
             if let Ok(mut log) = EventLog::open_existing(&path) {
                 let ts = log.last_timestamp().unwrap_or(0);
                 let _ = log.append(ts, b"fuzz");
                 let _ = log.read_after(0, 8);
+                let seq = log.last_seq();
+                let _ = log.write_snapshot(flygraph_db::EventId(seq), b"fuzz");
+                let _ = log.load_snapshot();
             }
         }
         let _ = fs::remove_dir_all(&path);
@@ -50,8 +55,12 @@ fn main() {
         for i in 0..iters.min(32) {
             let _ = log.append(i as i64, &[i as u8]);
             let _ = log.read_after(i / 2, 4);
+            let seq = log.last_seq();
+            let _ = log.write_snapshot(flygraph_db::EventId(seq), &[i as u8]);
+            let _ = log.load_snapshot();
         }
         let _ = log.iter_all();
+        let _ = log.load_snapshot();
     }
     let _ = fs::remove_dir_all(&dir);
 }

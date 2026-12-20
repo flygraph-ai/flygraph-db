@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use flygraph_db::{Durability, EventLog};
+use flygraph_db::{Durability, EventId, EventLog};
 
 fn main() {
     let mut log = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
@@ -25,8 +25,17 @@ fn main() {
     let start = Instant::now();
     let _ = log.iter_all();
     let replay = start.elapsed();
+    let start = Instant::now();
+    let seq = log.last_seq();
+    let _ = log.write_snapshot(EventId(seq), &payload);
+    let snap_write = start.elapsed();
+    let start = Instant::now();
+    let _ = log.load_snapshot();
+    let snap_load = start.elapsed();
     println!("append_full_ns {}", full.as_nanos());
     println!("append_buffered_ns {}", buffered.as_nanos());
     println!("append_batch_ns {}", batched.as_nanos());
     println!("iter_all_ns {}", replay.as_nanos());
+    println!("write_snapshot_ns {}", snap_write.as_nanos());
+    println!("load_snapshot_ns {}", snap_load.as_nanos());
 }

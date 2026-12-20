@@ -12,6 +12,10 @@ use crate::segments::{
     DEFAULT_MAX_SEGMENT_BYTES, create_segment_file, discover_segments, has_segments, io_err,
     log_dir, needs_rotate, remove_tmp_files, segment_path,
 };
+use crate::snapshot::{
+    MAX_SNAPSHOT_LEN, decode_snapshot_bytes, encode_snapshot, load_published, publish,
+    repair_snapshots, store_dir, validate_through,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventId(pub u64);
@@ -20,6 +24,12 @@ pub struct EventId(pub u64);
 pub struct EventRecord {
     pub id: EventId,
     pub timestamp: i64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub through_seq: EventId,
     pub payload: Vec<u8>,
 }
 
@@ -57,6 +67,7 @@ enum Storage {
     Memory {
         closed: Vec<Vec<u8>>,
         active: Cursor<Vec<u8>>,
+        snapshot: Option<Vec<u8>>,
     },
 }
 
@@ -486,6 +497,7 @@ impl EventLog {
                 storage: Storage::Memory {
                     closed: Vec::new(),
                     active: cursor,
+                    snapshot: None,
                 },
                 scratch: Vec::new(),
             }),
@@ -575,6 +587,11 @@ impl EventLog {
             active.sync_data().map_err(io_err)?;
         }
         remove_tmp_files(&log_dir)?;
+        let last_seq = match segments.last() {
+            Some(seg) => seg.last_seq(),
+            None => 0,
+        };
+        repair_snapshots(dir, last_seq)?;
         let events_kept = segments.iter().map(|seg| seg.events_kept).sum();
         drop(lock);
         Ok(RepairReport {
@@ -785,6 +802,52 @@ impl EventLog {
             Ok(())
         }
     }
+
+    pub fn write_snapshot(&mut self, through_seq: EventId, payload: &[u8]) -> Result<(), LogError> {
+        self.check_poisoned()?;
+        validate_through(through_seq.0, self.last_seq())?;
+        if payload.len() > MAX_SNAPSHOT_LEN {
+            return Err(LogError::CorruptSnapshot);
+        }
+        self.sync()?;
+        let bytes = encode_snapshot(through_seq.0, payload)?;
+        let mut io = lock_io(&self.io)?;
+        publish_snapshot(&mut io.storage, &bytes)
+    }
+
+    pub fn load_snapshot(&self) -> Result<Option<Snapshot>, LogError> {
+        let last_seq = self.last_seq();
+        let io = lock_io(&self.io)?;
+        let decoded = match load_stored(&io.storage)? {
+            None => return Ok(None),
+            Some(decoded) => decoded,
+        };
+        validate_through(decoded.through_seq, last_seq)?;
+        Ok(Some(Snapshot {
+            through_seq: EventId(decoded.through_seq),
+            payload: decoded.payload,
+        }))
+    }
+}
+
+fn publish_snapshot(storage: &mut Storage, bytes: &[u8]) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk { log_dir, .. } => publish(store_dir(log_dir)?, bytes),
+        Storage::Memory { snapshot, .. } => {
+            *snapshot = Some(bytes.to_vec());
+            Ok(())
+        }
+    }
+}
+
+fn load_stored(storage: &Storage) -> Result<Option<crate::snapshot::DecodedSnapshot>, LogError> {
+    match storage {
+        Storage::Disk { log_dir, .. } => load_published(store_dir(log_dir)?),
+        Storage::Memory { snapshot, .. } => match snapshot {
+            None => Ok(None),
+            Some(bytes) => decode_snapshot_bytes(bytes).map(Some),
+        },
+    }
 }
 
 fn empty_meta(first_seq: u64) -> SegmentMeta {
@@ -870,7 +933,7 @@ fn rotate_storage(storage: &mut Storage, next: u64) -> Result<(), LogError> {
             *active = open_active(&path)?;
             Ok(())
         }
-        Storage::Memory { closed, active } => {
+        Storage::Memory { closed, active, .. } => {
             let bytes = std::mem::replace(active, Cursor::new(encode_header(next).to_vec()));
             closed.push(bytes.into_inner());
             active.seek(SeekFrom::End(0)).map_err(io_err)?;
@@ -925,7 +988,7 @@ fn decode_segment_entries(
                 decode_entries(&mut file, scratch, walk, out)
             }
         }
-        Storage::Memory { closed, active } => {
+        Storage::Memory { closed, active, .. } => {
             if index + 1 == total {
                 decode_entries(active, scratch, walk, out)
             } else {
