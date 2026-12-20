@@ -1,13 +1,17 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::codec::{
-    FrameEvent, HEADER_LEN, StreamFrame, decode_exact_frame, decode_header, encode_frame,
-    encode_header, fill, read_frame_from,
+    FrameEvent, HEADER_LEN, StreamFrame, decode_exact_frame, decode_header, encode_header,
+    encode_inputs, fill, read_frame_from,
 };
 use crate::error::{LogError, RepairReport};
+use crate::segments::{
+    DEFAULT_MAX_SEGMENT_BYTES, create_segment_file, discover_segments, has_segments, io_err,
+    log_dir, needs_rotate, remove_tmp_files, segment_path,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventId(pub u64);
@@ -34,18 +38,10 @@ struct FrameEntry {
     byte_len: u64,
 }
 
-enum Backend {
-    Disk(File),
-    Memory(Cursor<Vec<u8>>),
-}
-
-struct IoState {
-    backend: Backend,
-    scratch: Vec<u8>,
-}
-
-struct ScanOut {
+#[derive(Clone, Debug)]
+struct SegmentMeta {
     first_seq: u64,
+    first_ts: Option<i64>,
     entries: Vec<FrameEntry>,
     next_seq: Option<u64>,
     last_ts: Option<i64>,
@@ -53,78 +49,33 @@ struct ScanOut {
     events_kept: usize,
 }
 
+enum Storage {
+    Disk {
+        log_dir: PathBuf,
+        active: File,
+    },
+    Memory {
+        closed: Vec<Vec<u8>>,
+        active: Cursor<Vec<u8>>,
+    },
+}
+
+struct IoState {
+    storage: Storage,
+    scratch: Vec<u8>,
+}
+
 pub struct EventLog {
     io: Mutex<IoState>,
     _lock: Option<File>,
     durability: Durability,
-    first_seq: u64,
-    entries: Vec<FrameEntry>,
-    next_seq: Option<u64>,
-    last_ts: Option<i64>,
-    write_offset: u64,
-}
-
-fn io_err(err: std::io::Error) -> LogError {
-    LogError::Io(err.to_string())
+    max_segment_bytes: u64,
+    segments: Vec<SegmentMeta>,
 }
 
 fn lock_io(io: &Mutex<IoState>) -> Result<std::sync::MutexGuard<'_, IoState>, LogError> {
     io.lock()
         .map_err(|_| LogError::Io(String::from("poisoned lock")))
-}
-
-impl Read for Backend {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Disk(file) => file.read(buf),
-            Self::Memory(cursor) => cursor.read(buf),
-        }
-    }
-}
-
-impl Seek for Backend {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        match self {
-            Self::Disk(file) => file.seek(pos),
-            Self::Memory(cursor) => cursor.seek(pos),
-        }
-    }
-}
-
-impl Write for Backend {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Disk(file) => file.write(buf),
-            Self::Memory(cursor) => cursor.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Disk(file) => file.flush(),
-            Self::Memory(cursor) => cursor.flush(),
-        }
-    }
-}
-
-impl Backend {
-    fn sync_data(&mut self) -> Result<(), LogError> {
-        match self {
-            Self::Disk(file) => file.sync_data().map_err(io_err),
-            Self::Memory(_) => Ok(()),
-        }
-    }
-
-    fn set_len(&mut self, len: u64) -> Result<(), LogError> {
-        match self {
-            Self::Disk(file) => file.set_len(len).map_err(io_err),
-            Self::Memory(cursor) => {
-                let n = usize::try_from(len).map_err(|_| LogError::CorruptBody)?;
-                cursor.get_mut().truncate(n);
-                Ok(())
-            }
-        }
-    }
 }
 
 fn mk_entry(events: &[FrameEvent], offset: u64, byte_len: u64) -> FrameEntry {
@@ -146,6 +97,37 @@ fn mk_entry(events: &[FrameEvent], offset: u64, byte_len: u64) -> FrameEntry {
     }
 }
 
+impl SegmentMeta {
+    fn last_seq(&self) -> u64 {
+        match self.next_seq {
+            Some(next) => next.saturating_sub(1),
+            None => u64::MAX,
+        }
+    }
+
+    fn from_scan(scanned: ScanOut) -> Self {
+        Self {
+            first_seq: scanned.first_seq,
+            first_ts: scanned.first_ts,
+            entries: scanned.entries,
+            next_seq: scanned.next_seq,
+            last_ts: scanned.last_ts,
+            write_offset: scanned.write_offset,
+            events_kept: scanned.events_kept,
+        }
+    }
+}
+
+struct ScanOut {
+    first_seq: u64,
+    first_ts: Option<i64>,
+    entries: Vec<FrameEntry>,
+    next_seq: Option<u64>,
+    last_ts: Option<i64>,
+    write_offset: u64,
+    events_kept: usize,
+}
+
 fn find_start(entries: &[FrameEntry], after: u64) -> usize {
     entries.partition_point(|entry| entry.last_seq <= after)
 }
@@ -160,9 +142,9 @@ fn seek_seq(first_seq: u64, entries: &[FrameEntry], start: usize) -> Option<u64>
     }
 }
 
-fn seek_ts(entries: &[FrameEntry], start: usize) -> Option<i64> {
+fn seek_ts(prev_last_ts: Option<i64>, entries: &[FrameEntry], start: usize) -> Option<i64> {
     if start == 0 {
-        None
+        prev_last_ts
     } else {
         entries.get(start - 1).map(|prev| prev.last_ts)
     }
@@ -174,55 +156,6 @@ fn to_record(event: FrameEvent) -> EventRecord {
         timestamp: event.timestamp,
         payload: event.payload,
     }
-}
-
-fn scan_backend(
-    backend: &mut Backend,
-    scratch: &mut Vec<u8>,
-    repair: bool,
-) -> Result<ScanOut, LogError> {
-    backend.seek(SeekFrom::Start(0)).map_err(io_err)?;
-    let mut reader = BufReader::new(&mut *backend);
-    let mut hdr = [0u8; HEADER_LEN];
-    let n = fill(&mut reader, &mut hdr).map_err(io_err)?;
-    if n < HEADER_LEN {
-        return Err(LogError::CorruptHeader);
-    }
-    let (header, _) = decode_header(&hdr).map_err(LogError::from)?;
-    let mut expected = Some(header.first_seq);
-    let mut last_ts = None;
-    let mut entries = Vec::new();
-    let mut events_kept = 0usize;
-    let mut offset = HEADER_LEN as u64;
-    loop {
-        match read_frame_from(&mut reader, scratch, expected, last_ts).map_err(io_err)? {
-            StreamFrame::Eof => break,
-            StreamFrame::Torn => {
-                if repair {
-                    break;
-                }
-                return Err(LogError::CorruptBody);
-            }
-            StreamFrame::Bad(err) => return Err(err.into()),
-            StreamFrame::Got { events, byte_len } => {
-                entries.push(mk_entry(&events, offset, byte_len as u64));
-                last_ts = events.last().map(|event| event.timestamp).or(last_ts);
-                expected = events.last().and_then(|event| event.seq.checked_add(1));
-                events_kept = events_kept.saturating_add(events.len());
-                offset = offset.saturating_add(byte_len as u64);
-            }
-        }
-    }
-    drop(reader);
-    backend.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-    Ok(ScanOut {
-        first_seq: header.first_seq,
-        entries,
-        next_seq: expected,
-        last_ts,
-        write_offset: offset,
-        events_kept,
-    })
 }
 
 fn take_after(
@@ -242,102 +175,333 @@ fn take_after(
     false
 }
 
+fn apply_got(scan: &mut ScanOut, events: &[FrameEvent], offset: u64, byte_len: u64) {
+    if scan.first_ts.is_none() {
+        scan.first_ts = events.first().map(|event| event.timestamp);
+    }
+    scan.entries.push(mk_entry(events, offset, byte_len));
+    scan.last_ts = events.last().map(|event| event.timestamp).or(scan.last_ts);
+    scan.next_seq = events.last().and_then(|event| event.seq.checked_add(1));
+    scan.events_kept = scan.events_kept.saturating_add(events.len());
+    scan.write_offset = offset.saturating_add(byte_len);
+}
+
+fn scan_frames<T: Read + Seek>(
+    io: &mut T,
+    scratch: &mut Vec<u8>,
+    repair: bool,
+    file_len: u64,
+    mut scan: ScanOut,
+) -> Result<ScanOut, LogError> {
+    io.seek(SeekFrom::Start(HEADER_LEN as u64))
+        .map_err(io_err)?;
+    let mut reader = BufReader::new(io);
+    let mut offset = HEADER_LEN as u64;
+    loop {
+        let remaining = file_len.saturating_sub(offset);
+        match read_frame_from(&mut reader, scratch, scan.next_seq, scan.last_ts, remaining)
+            .map_err(io_err)?
+        {
+            StreamFrame::Eof => break,
+            StreamFrame::Torn => {
+                if repair {
+                    break;
+                }
+                return Err(LogError::CorruptBody);
+            }
+            StreamFrame::Bad(err) => return Err(err.into()),
+            StreamFrame::Got { events, byte_len } => {
+                apply_got(&mut scan, &events, offset, byte_len as u64);
+                offset = scan.write_offset;
+            }
+        }
+    }
+    drop(reader);
+    Ok(scan)
+}
+
+fn read_header<T: Read + Seek>(io: &mut T) -> Result<(u64, u64), LogError> {
+    let file_len = io.seek(SeekFrom::End(0)).map_err(io_err)?;
+    io.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    let mut hdr = [0u8; HEADER_LEN];
+    let n = fill(io, &mut hdr).map_err(io_err)?;
+    if n < HEADER_LEN {
+        return Err(LogError::CorruptHeader);
+    }
+    let (header, _) = decode_header(&hdr).map_err(LogError::from)?;
+    Ok((header.first_seq, file_len))
+}
+
+fn scan_rw<T: Read + Seek>(
+    io: &mut T,
+    scratch: &mut Vec<u8>,
+    repair: bool,
+) -> Result<ScanOut, LogError> {
+    let (first_seq, file_len) = read_header(io)?;
+    let scan = ScanOut {
+        first_seq,
+        first_ts: None,
+        entries: Vec::new(),
+        next_seq: Some(first_seq),
+        last_ts: None,
+        write_offset: HEADER_LEN as u64,
+        events_kept: 0,
+    };
+    let scanned = scan_frames(io, scratch, repair, file_len, scan)?;
+    io.seek(SeekFrom::Start(scanned.write_offset))
+        .map_err(io_err)?;
+    Ok(scanned)
+}
+
+fn scan_path(path: &Path, scratch: &mut Vec<u8>, repair: bool) -> Result<ScanOut, LogError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(repair)
+        .open(path)
+        .map_err(io_err)?;
+    scan_rw(&mut file, scratch, repair)
+}
+
+fn named_scan(
+    seq: u64,
+    path: &Path,
+    scratch: &mut Vec<u8>,
+    repair: bool,
+) -> Result<SegmentMeta, LogError> {
+    let scanned = scan_path(path, scratch, repair)?;
+    if scanned.first_seq != seq {
+        return Err(LogError::CorruptHeader);
+    }
+    Ok(SegmentMeta::from_scan(scanned))
+}
+
+fn closed_nonempty(segments: &[SegmentMeta]) -> bool {
+    if segments.is_empty() {
+        return true;
+    }
+    segments[..segments.len() - 1]
+        .iter()
+        .all(|seg| !seg.entries.is_empty())
+}
+
+fn seq_chain_ok(segments: &[SegmentMeta]) -> bool {
+    let mut expected = Some(1u64);
+    for seg in segments {
+        let Some(want) = expected else {
+            return false;
+        };
+        if seg.first_seq != want {
+            return false;
+        }
+        expected = seg.next_seq;
+    }
+    true
+}
+
+fn timestamp_chain_ok(segments: &[SegmentMeta]) -> bool {
+    let mut last = None;
+    for seg in segments {
+        if let (Some(prev), Some(first)) = (last, seg.first_ts)
+            && first < prev
+        {
+            return false;
+        }
+        last = seg.last_ts.or(last);
+    }
+    true
+}
+
+fn verify_chain(segments: &[SegmentMeta]) -> Result<(), LogError> {
+    let Some(first) = segments.first() else {
+        return Err(LogError::CorruptHeader);
+    };
+    if first.first_seq != 1 {
+        return Err(LogError::CorruptHeader);
+    }
+    if !closed_nonempty(segments) {
+        return Err(LogError::CorruptBody);
+    }
+    if !seq_chain_ok(segments) {
+        return Err(LogError::SeqGap);
+    }
+    if !timestamp_chain_ok(segments) {
+        return Err(LogError::ClockRewind);
+    }
+    Ok(())
+}
+
+fn scan_closed(
+    files: &[(u64, PathBuf)],
+    scratch: &mut Vec<u8>,
+    require_nonempty: bool,
+) -> Result<Vec<SegmentMeta>, LogError> {
+    let mut segments = Vec::new();
+    for (seq, path) in files {
+        let meta = named_scan(*seq, path, scratch, false)?;
+        if require_nonempty && meta.entries.is_empty() {
+            return Err(LogError::CorruptBody);
+        }
+        segments.push(meta);
+    }
+    Ok(segments)
+}
+
+fn open_active(path: &Path) -> Result<File, LogError> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io_err)
+}
+
+fn lock_dir(dir: &Path) -> Result<File, LogError> {
+    let lock_path = dir.join("LOCK");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(io_err)?;
+    lock.lock().map_err(io_err)?;
+    Ok(lock)
+}
+
+fn prev_last_ts(segments: &[SegmentMeta], index: usize) -> Option<i64> {
+    if index == 0 {
+        None
+    } else {
+        segments[..index].iter().rev().find_map(|seg| seg.last_ts)
+    }
+}
+
+fn read_exact_frame<T: Read + Seek>(
+    io: &mut T,
+    scratch: &mut Vec<u8>,
+    entry: &FrameEntry,
+    expected: Option<u64>,
+    last_ts: Option<i64>,
+) -> Result<Vec<FrameEvent>, LogError> {
+    if expected != Some(entry.first_seq) {
+        return Err(LogError::SeqGap);
+    }
+    let file_len = io.seek(SeekFrom::End(0)).map_err(io_err)?;
+    let end = entry
+        .offset
+        .checked_add(entry.byte_len)
+        .ok_or(LogError::CorruptBody)?;
+    if end > file_len {
+        return Err(LogError::CorruptBody);
+    }
+    io.seek(SeekFrom::Start(entry.offset)).map_err(io_err)?;
+    let byte_len = usize::try_from(entry.byte_len).map_err(|_| LogError::CorruptBody)?;
+    scratch.clear();
+    scratch.resize(byte_len, 0);
+    let n = fill(io, scratch).map_err(io_err)?;
+    if n != byte_len {
+        return Err(LogError::CorruptBody);
+    }
+    decode_exact_frame(scratch, expected, last_ts).map_err(LogError::from)
+}
+
 impl EventLog {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, LogError> {
+        Self::open_with_max_segment_bytes(dir, DEFAULT_MAX_SEGMENT_BYTES)
+    }
+
+    pub fn open_with_max_segment_bytes(
+        dir: impl AsRef<Path>,
+        max_segment_bytes: u64,
+    ) -> Result<Self, LogError> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir).map_err(io_err)?;
-        Self::open_dir(dir, true)
+        Self::open_dir(dir, true, max_segment_bytes)
     }
 
     pub fn open_existing(dir: impl AsRef<Path>) -> Result<Self, LogError> {
+        Self::open_existing_with_max_segment_bytes(dir, DEFAULT_MAX_SEGMENT_BYTES)
+    }
+
+    pub fn open_existing_with_max_segment_bytes(
+        dir: impl AsRef<Path>,
+        max_segment_bytes: u64,
+    ) -> Result<Self, LogError> {
         let dir = dir.as_ref();
         if !dir.exists() {
             return Err(LogError::NotFound);
         }
-        Self::open_dir(dir, false)
+        if !has_segments(dir)? {
+            return Err(LogError::NotFound);
+        }
+        Self::open_dir(dir, false, max_segment_bytes)
     }
 
     pub fn open_in_memory() -> Result<Self, LogError> {
+        Self::open_in_memory_with_max_segment_bytes(DEFAULT_MAX_SEGMENT_BYTES)
+    }
+
+    pub fn open_in_memory_with_max_segment_bytes(max_segment_bytes: u64) -> Result<Self, LogError> {
         let mut cursor = Cursor::new(encode_header(1).to_vec());
         cursor.seek(SeekFrom::End(0)).map_err(io_err)?;
         Ok(Self {
             io: Mutex::new(IoState {
-                backend: Backend::Memory(cursor),
+                storage: Storage::Memory {
+                    closed: Vec::new(),
+                    active: cursor,
+                },
                 scratch: Vec::new(),
             }),
             _lock: None,
             durability: Durability::Full,
-            first_seq: 1,
-            entries: Vec::new(),
-            next_seq: Some(1),
-            last_ts: None,
-            write_offset: HEADER_LEN as u64,
+            max_segment_bytes,
+            segments: vec![empty_meta(1)],
         })
     }
 
-    fn create_header(dir: &Path, log_path: &Path) -> Result<(), LogError> {
-        let tmp = dir.join("log.fglog.tmp");
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .map_err(io_err)?;
-            file.write_all(&encode_header(1)).map_err(io_err)?;
-            file.sync_data().map_err(io_err)?;
-            fs::rename(&tmp, log_path).map_err(io_err)?;
-            File::open(dir).and_then(|d| d.sync_all()).map_err(io_err)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+    fn open_dir(dir: &Path, create: bool, max_segment_bytes: u64) -> Result<Self, LogError> {
+        let lock = lock_dir(dir)?;
+        let log_dir = log_dir(dir);
+        if create {
+            fs::create_dir_all(&log_dir).map_err(io_err)?;
         }
-        result
+        let mut files = discover_segments(&log_dir)?;
+        if files.is_empty() {
+            if !create {
+                return Err(LogError::NotFound);
+            }
+            create_segment_file(&log_dir, 1)?;
+            files = discover_segments(&log_dir)?;
+        }
+        Self::finish_open(lock, log_dir, files, max_segment_bytes)
     }
 
-    fn lock_dir(dir: &Path) -> Result<File, LogError> {
-        let lock_path = dir.join("LOCK");
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(io_err)?;
-        lock.lock().map_err(io_err)?;
-        Ok(lock)
-    }
-
-    fn open_dir(dir: &Path, create: bool) -> Result<Self, LogError> {
-        let log_path = dir.join("log.fglog");
-        if !log_path.exists() && !create {
-            return Err(LogError::NotFound);
-        }
-        let lock = Self::lock_dir(dir)?;
-        if !log_path.exists() {
-            Self::create_header(dir, &log_path)?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&log_path)
-            .map_err(io_err)?;
-        let mut io = IoState {
-            backend: Backend::Disk(file),
-            scratch: Vec::new(),
+    fn finish_open(
+        lock: File,
+        log_dir: PathBuf,
+        files: Vec<(u64, PathBuf)>,
+        max_segment_bytes: u64,
+    ) -> Result<Self, LogError> {
+        let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
+            return Err(LogError::CorruptHeader);
         };
-        let scanned = scan_backend(&mut io.backend, &mut io.scratch, false)?;
+        let mut scratch = Vec::new();
+        let mut segments = scan_closed(closed_files, &mut scratch, false)?;
+        let mut active = open_active(active_path)?;
+        let scanned = scan_rw(&mut active, &mut scratch, false)?;
+        if scanned.first_seq != *active_seq {
+            return Err(LogError::CorruptHeader);
+        }
+        segments.push(SegmentMeta::from_scan(scanned));
+        verify_chain(&segments)?;
         Ok(Self {
-            io: Mutex::new(io),
+            io: Mutex::new(IoState {
+                storage: Storage::Disk { log_dir, active },
+                scratch,
+            }),
             _lock: Some(lock),
             durability: Durability::Full,
-            first_seq: scanned.first_seq,
-            entries: scanned.entries,
-            next_seq: scanned.next_seq,
-            last_ts: scanned.last_ts,
-            write_offset: scanned.write_offset,
+            max_segment_bytes,
+            segments,
         })
     }
 
@@ -345,30 +509,38 @@ impl EventLog {
         if !dir.exists() {
             return Err(LogError::NotFound);
         }
-        let log_path = dir.join("log.fglog");
-        if !log_path.exists() {
+        let log_dir = log_dir(dir);
+        if !log_dir.is_dir() {
             return Err(LogError::NotFound);
         }
-        let lock = Self::lock_dir(dir)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&log_path)
-            .map_err(io_err)?;
-        let mut backend = Backend::Disk(file);
-        let file_len = backend.seek(SeekFrom::End(0)).map_err(io_err)?;
+        let lock = lock_dir(dir)?;
+        remove_tmp_files(&log_dir)?;
+        let files = discover_segments(&log_dir)?;
+        let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
+            return Err(LogError::NotFound);
+        };
         let mut scratch = Vec::new();
-        let scanned = scan_backend(&mut backend, &mut scratch, true)?;
-        let discarded = file_len.saturating_sub(scanned.write_offset);
-        if discarded > 0 {
-            backend.set_len(scanned.write_offset)?;
-            backend.sync_data()?;
+        let mut segments = scan_closed(closed_files, &mut scratch, true)?;
+        let mut active = open_active(active_path)?;
+        let file_len = active.seek(SeekFrom::End(0)).map_err(io_err)?;
+        let scanned = scan_rw(&mut active, &mut scratch, true)?;
+        if scanned.first_seq != *active_seq {
+            return Err(LogError::CorruptHeader);
         }
+        let discarded = file_len.saturating_sub(scanned.write_offset);
+        let valid_bytes = scanned.write_offset;
+        segments.push(SegmentMeta::from_scan(scanned));
+        verify_chain(&segments)?;
+        if discarded > 0 {
+            active.set_len(valid_bytes).map_err(io_err)?;
+            active.sync_data().map_err(io_err)?;
+        }
+        let events_kept = segments.iter().map(|seg| seg.events_kept).sum();
         drop(lock);
         Ok(RepairReport {
-            valid_bytes: scanned.write_offset,
+            valid_bytes,
             discarded_bytes: discarded,
-            events_kept: scanned.events_kept,
+            events_kept,
         })
     }
 
@@ -382,18 +554,15 @@ impl EventLog {
 
     pub fn sync(&mut self) -> Result<(), LogError> {
         let mut io = lock_io(&self.io)?;
-        io.backend.sync_data()
+        sync_active(&mut io.storage)
     }
 
     pub fn last_seq(&self) -> u64 {
-        match self.next_seq {
-            Some(next) => next.saturating_sub(1),
-            None => u64::MAX,
-        }
+        self.segments.last().map(SegmentMeta::last_seq).unwrap_or(0)
     }
 
     pub fn last_timestamp(&self) -> Option<i64> {
-        self.last_ts
+        self.segments.iter().rev().find_map(|seg| seg.last_ts)
     }
 
     pub fn append(&mut self, timestamp: i64, payload: &[u8]) -> Result<EventRecord, LogError> {
@@ -406,29 +575,22 @@ impl EventLog {
             return Err(LogError::EmptyBatch);
         }
         self.check_clock(inputs)?;
-        let events = self.assign_events(inputs)?;
-        let frame_events: Vec<FrameEvent> = events
-            .iter()
-            .map(|event| FrameEvent {
-                seq: event.id.0,
-                timestamp: event.timestamp,
-                payload: event.payload.clone(),
-            })
-            .collect();
-        let frame = encode_frame(&frame_events)?;
+        let start = self.batch_start_seq(inputs.len())?;
+        let frame = encode_inputs(start, inputs).map_err(LogError::from)?;
         self.write_frame(&frame)?;
-        if self.durability == Durability::Full {
-            self.sync()?;
-        }
-        self.commit_frame(&frame_events, frame.len() as u64);
+        let events = records_from(start, inputs);
+        self.commit_events(&events, frame.len() as u64);
         Ok(events)
     }
 
     pub fn read_after(&self, after_seq: u64, limit: usize) -> Result<Vec<EventRecord>, LogError> {
-        if limit == 0 {
+        if limit == 0 || after_seq == u64::MAX {
             return Ok(Vec::new());
         }
-        self.decode_from(find_start(&self.entries, after_seq), Some(after_seq), limit)
+        let start = self
+            .segments
+            .partition_point(|seg| after_seq >= seg.last_seq());
+        self.decode_from(start, Some(after_seq), limit)
     }
 
     pub fn iter_all(&self) -> Result<Vec<EventRecord>, LogError> {
@@ -437,37 +599,64 @@ impl EventLog {
 
     fn decode_from(
         &self,
-        start: usize,
+        start_seg: usize,
         after: Option<u64>,
         limit: usize,
     ) -> Result<Vec<EventRecord>, LogError> {
-        let mut expected = seek_seq(self.first_seq, &self.entries, start);
-        let mut last_ts = seek_ts(&self.entries, start);
         let mut io = lock_io(&self.io)?;
         let mut out = Vec::new();
-        for entry in self.entries.iter().skip(start) {
-            io.backend
-                .seek(SeekFrom::Start(entry.offset))
-                .map_err(io_err)?;
-            let byte_len = usize::try_from(entry.byte_len).map_err(|_| LogError::CorruptBody)?;
-            if expected != Some(entry.first_seq) {
-                return Err(LogError::SeqGap);
-            }
-            let IoState { backend, scratch } = &mut *io;
-            scratch.clear();
-            scratch.resize(byte_len, 0);
-            let n = fill(backend, scratch).map_err(io_err)?;
-            if n != byte_len {
-                return Err(LogError::CorruptBody);
-            }
-            let batch = decode_exact_frame(scratch, expected, last_ts).map_err(LogError::from)?;
-            expected = batch.last().and_then(|event| event.seq.checked_add(1));
-            last_ts = batch.last().map(|event| event.timestamp).or(last_ts);
-            if take_after(&mut out, batch, after, limit) {
+        for index in start_seg..self.segments.len() {
+            if self.decode_segment(&mut io, index, after, limit, &mut out)? {
                 return Ok(out);
             }
         }
         Ok(out)
+    }
+
+    fn decode_segment(
+        &self,
+        io: &mut IoState,
+        index: usize,
+        after: Option<u64>,
+        limit: usize,
+        out: &mut Vec<EventRecord>,
+    ) -> Result<bool, LogError> {
+        let first_seq = self
+            .segments
+            .get(index)
+            .map(|seg| seg.first_seq)
+            .ok_or(LogError::CorruptBody)?;
+        let after_seq = after.unwrap_or(0);
+        let start = if after.is_some() {
+            find_start(&self.segments[index].entries, after_seq)
+        } else {
+            0
+        };
+        let mut expected = seek_seq(first_seq, &self.segments[index].entries, start);
+        let mut last_ts = seek_ts(
+            prev_last_ts(&self.segments, index),
+            &self.segments[index].entries,
+            start,
+        );
+        let total_entries = self.segments[index].entries.len();
+        for offset in start..total_entries {
+            let entry = self.segments[index].entries[offset];
+            let batch = read_segment_frame(
+                io,
+                index,
+                self.segments.len(),
+                first_seq,
+                &entry,
+                expected,
+                last_ts,
+            )?;
+            expected = batch.last().and_then(|event| event.seq.checked_add(1));
+            last_ts = batch.last().map(|event| event.timestamp).or(last_ts);
+            if take_after(out, batch, after, limit) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn check_clock(&self, inputs: &[(i64, &[u8])]) -> Result<(), LogError> {
@@ -483,38 +672,170 @@ impl EventLog {
         Ok(())
     }
 
-    fn assign_events(&self, inputs: &[(i64, &[u8])]) -> Result<Vec<EventRecord>, LogError> {
-        let Some(mut next) = self.next_seq else {
+    fn batch_start_seq(&self, count: usize) -> Result<u64, LogError> {
+        let Some(next) = self.segments.last().and_then(|seg| seg.next_seq) else {
             return Err(LogError::SeqGap);
         };
-        let mut out = Vec::with_capacity(inputs.len());
-        for (i, &(timestamp, payload)) in inputs.iter().enumerate() {
-            out.push(EventRecord {
-                id: EventId(next),
-                timestamp,
-                payload: payload.to_vec(),
-            });
-            if i + 1 < inputs.len() {
-                next = next.checked_add(1).ok_or(LogError::SeqGap)?;
-            }
+        if count > 1 {
+            next.checked_add((count as u64) - 1)
+                .ok_or(LogError::SeqGap)?;
         }
-        Ok(out)
+        Ok(next)
     }
 
     fn write_frame(&mut self, frame: &[u8]) -> Result<(), LogError> {
+        let durability = self.durability;
+        let max_segment_bytes = self.max_segment_bytes;
+        let active = self.segments.last().ok_or(LogError::CorruptBody)?;
+        let rotate = needs_rotate(
+            active.write_offset,
+            frame.len() as u64,
+            max_segment_bytes,
+            active.next_seq,
+        );
+        let next_seq = active.next_seq;
         let mut io = lock_io(&self.io)?;
-        io.backend
-            .seek(SeekFrom::Start(self.write_offset))
-            .map_err(io_err)?;
-        io.backend.write_all(frame).map_err(io_err)?;
+        if rotate {
+            let next = next_seq.ok_or(LogError::SeqGap)?;
+            if durability == Durability::Full {
+                sync_active(&mut io.storage)?;
+            }
+            rotate_storage(&mut io.storage, next)?;
+            self.segments.push(empty_meta(next));
+        }
+        let offset = self
+            .segments
+            .last()
+            .map(|seg| seg.write_offset)
+            .ok_or(LogError::CorruptBody)?;
+        write_active(&mut io.storage, offset, frame)?;
+        if durability == Durability::Full {
+            sync_active(&mut io.storage)?;
+        }
         Ok(())
     }
 
-    fn commit_frame(&mut self, events: &[FrameEvent], byte_len: u64) {
-        self.entries
-            .push(mk_entry(events, self.write_offset, byte_len));
-        self.next_seq = events.last().and_then(|event| event.seq.checked_add(1));
-        self.last_ts = events.last().map(|event| event.timestamp).or(self.last_ts);
-        self.write_offset = self.write_offset.saturating_add(byte_len);
+    fn commit_events(&mut self, events: &[EventRecord], byte_len: u64) {
+        let Some(active) = self.segments.last_mut() else {
+            return;
+        };
+        let framed: Vec<FrameEvent> = events
+            .iter()
+            .map(|rec| FrameEvent {
+                seq: rec.id.0,
+                timestamp: rec.timestamp,
+                payload: Vec::new(),
+            })
+            .collect();
+        if active.first_ts.is_none() {
+            active.first_ts = framed.first().map(|event| event.timestamp);
+        }
+        active
+            .entries
+            .push(mk_entry(&framed, active.write_offset, byte_len));
+        active.next_seq = framed.last().and_then(|event| event.seq.checked_add(1));
+        active.last_ts = framed
+            .last()
+            .map(|event| event.timestamp)
+            .or(active.last_ts);
+        active.events_kept = active.events_kept.saturating_add(framed.len());
+        active.write_offset = active.write_offset.saturating_add(byte_len);
+    }
+}
+
+fn empty_meta(first_seq: u64) -> SegmentMeta {
+    SegmentMeta::from_scan(ScanOut {
+        first_seq,
+        first_ts: None,
+        entries: Vec::new(),
+        next_seq: Some(first_seq),
+        last_ts: None,
+        write_offset: HEADER_LEN as u64,
+        events_kept: 0,
+    })
+}
+
+fn records_from(start: u64, inputs: &[(i64, &[u8])]) -> Vec<EventRecord> {
+    let mut seq = start;
+    let mut out = Vec::with_capacity(inputs.len());
+    for (i, &(timestamp, payload)) in inputs.iter().enumerate() {
+        out.push(EventRecord {
+            id: EventId(seq),
+            timestamp,
+            payload: payload.to_vec(),
+        });
+        if i + 1 < inputs.len() {
+            seq = seq.saturating_add(1);
+        }
+    }
+    out
+}
+
+fn sync_active(storage: &mut Storage) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk { active, .. } => active.sync_data().map_err(io_err),
+        Storage::Memory { .. } => Ok(()),
+    }
+}
+
+fn write_active(storage: &mut Storage, offset: u64, frame: &[u8]) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk { active, .. } => {
+            active.seek(SeekFrom::Start(offset)).map_err(io_err)?;
+            active.write_all(frame).map_err(io_err)?;
+            Ok(())
+        }
+        Storage::Memory { active, .. } => {
+            active.seek(SeekFrom::Start(offset)).map_err(io_err)?;
+            active.write_all(frame).map_err(io_err)?;
+            Ok(())
+        }
+    }
+}
+
+fn rotate_storage(storage: &mut Storage, next: u64) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk { log_dir, active } => {
+            let path = create_segment_file(log_dir, next)?;
+            *active = open_active(&path)?;
+            Ok(())
+        }
+        Storage::Memory { closed, active } => {
+            let bytes = std::mem::replace(active, Cursor::new(encode_header(next).to_vec()));
+            closed.push(bytes.into_inner());
+            active.seek(SeekFrom::End(0)).map_err(io_err)?;
+            Ok(())
+        }
+    }
+}
+
+fn read_segment_frame(
+    io: &mut IoState,
+    index: usize,
+    total: usize,
+    seq: u64,
+    entry: &FrameEntry,
+    expected: Option<u64>,
+    last_ts: Option<i64>,
+) -> Result<Vec<FrameEvent>, LogError> {
+    let IoState { storage, scratch } = io;
+    match storage {
+        Storage::Disk { log_dir, active } => {
+            if index + 1 == total {
+                read_exact_frame(active, scratch, entry, expected, last_ts)
+            } else {
+                let mut file = File::open(segment_path(log_dir, seq)).map_err(io_err)?;
+                read_exact_frame(&mut file, scratch, entry, expected, last_ts)
+            }
+        }
+        Storage::Memory { closed, active } => {
+            if index + 1 == total {
+                read_exact_frame(active, scratch, entry, expected, last_ts)
+            } else {
+                let bytes = closed.get(index).ok_or(LogError::CorruptBody)?;
+                let mut cursor = Cursor::new(bytes.as_slice());
+                read_exact_frame(&mut cursor, scratch, entry, expected, last_ts)
+            }
+        }
     }
 }
