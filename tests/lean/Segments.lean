@@ -1637,6 +1637,750 @@ theorem logState_eq_of_fields (a b : LogState)
   cases b
   simp_all
 
+def fileSeqsSorted : List SegmentFile → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest =>
+    decide (a.fileSeq.toNat ≤ b.fileSeq.toNat) && fileSeqsSorted (b :: rest)
+
+theorem sortSegments_of_fileSeqsSorted (files : List SegmentFile)
+    (h : fileSeqsSorted files = true) :
+    sortSegments files = files := by
+  induction files with
+  | nil =>
+    rfl
+  | cons f rest ih =>
+    cases rest with
+    | nil =>
+      simp [sortSegments, insertSegment]
+    | cons g gs =>
+      simp [fileSeqsSorted] at h
+      have hsort := ih h.2
+      unfold sortSegments
+      rw [hsort]
+      simp [insertSegment, h.1]
+
+theorem encoded_fileSeqs (states : List LogState) :
+    (states.map encodedFile).map (·.fileSeq) = states.map (·.firstSeq) := by
+  induction states with
+  | nil =>
+    rfl
+  | cons s rest ih =>
+    simp [encodedFile, ih]
+
+theorem fileSeqsSorted_congr (xs ys : List SegmentFile)
+    (h : xs.map (·.fileSeq) = ys.map (·.fileSeq))
+    (hs : fileSeqsSorted xs = true) :
+    fileSeqsSorted ys = true := by
+  induction xs generalizing ys with
+  | nil =>
+    cases ys with
+    | nil =>
+      simp [fileSeqsSorted]
+    | cons y yt =>
+      simp at h
+  | cons x xt ih =>
+    cases ys with
+    | nil =>
+      simp at h
+    | cons y yt =>
+      simp at h
+      cases xt with
+      | nil =>
+        cases yt with
+        | nil =>
+          simp [fileSeqsSorted]
+        | cons z zs =>
+          simp at h
+      | cons x2 xt2 =>
+        cases yt with
+        | nil =>
+          simp at h
+        | cons y2 yt2 =>
+          simp [fileSeqsSorted] at hs ⊢
+          have hxy : x.fileSeq = y.fileSeq := h.1
+          have htail : (x2 :: xt2).map (·.fileSeq) = (y2 :: yt2).map (·.fileSeq) := h.2
+          have hx2 : x2.fileSeq = y2.fileSeq := by
+            simpa using congrArg List.head? htail
+          refine ⟨?_, ih (y2 :: yt2) htail hs.2⟩
+          simpa [hxy, hx2] using hs.1
+
+theorem fileSeqsSorted_snoc (files : List SegmentFile) (f : SegmentFile)
+    (hs : fileSeqsSorted files = true)
+    (hne : files ≠ [])
+    (hle : (files.getLast hne).fileSeq.toNat ≤ f.fileSeq.toNat) :
+    fileSeqsSorted (files ++ [f]) = true := by
+  induction files with
+  | nil =>
+    cases hne rfl
+  | cons g rest ih =>
+    cases rest with
+    | nil =>
+      have hg : g.fileSeq.toNat ≤ f.fileSeq.toNat := by
+        simpa using hle
+      simp [fileSeqsSorted, hg]
+    | cons x xs =>
+      simp [fileSeqsSorted] at hs ⊢
+      have hne' : x :: xs ≠ [] := by simp
+      have hlast : (g :: x :: xs).getLast hne = (x :: xs).getLast hne' := by
+        simp [List.getLast]
+      exact ⟨hs.1, ih hs.2 hne' (by simpa [hlast] using hle)⟩
+
+theorem timestampsOk_none_of_some (last : Int64) (ts : List Int64)
+    (h : timestampsOk (some last) ts = true) :
+    timestampsOk none ts = true := by
+  cases ts with
+  | nil =>
+    simp [timestampsOk]
+  | cons t rest =>
+    simp [timestampsOk] at h ⊢
+    exact h.2
+
+theorem batchTimestampsOk_of_flat (flatActive : Option Int64) (activeLast : Option Int64)
+    (inputs : List Input)
+    (hflat : batchTimestampsOk flatActive inputs = true)
+    (hrel : activeLast = none ∨ activeLast = flatActive) :
+    batchTimestampsOk activeLast inputs = true := by
+  cases hrel with
+  | inl hnone =>
+    subst hnone
+    cases flatActive with
+    | none =>
+      simpa [batchTimestampsOk] using hflat
+    | some t =>
+      simp [batchTimestampsOk] at hflat ⊢
+      exact timestampsOk_none_of_some t _ hflat
+  | inr heq =>
+    simpa [heq] using hflat
+
+theorem flatten_events_append (closed : List LogState) (active : LogState) :
+    (flattenStates (closed ++ [active])).events =
+      match closed with
+      | [] => active.events
+      | s :: rest => (flattenStates (s :: rest)).events ++ active.events := by
+  cases closed with
+  | nil =>
+    simp [flattenStates, flattenBatches, LogState.events]
+  | cons s rest =>
+    simp [flattenStates, flattenBatches, LogState.events, List.flatten_append]
+    induction rest generalizing s with
+    | nil =>
+      simp [flattenBatches]
+    | cons t ts ih =>
+      simp [flattenBatches, ih t]
+
+theorem flatten_nextSeq_chain (expected : UInt64) (states : List LogState)
+    (hne : states ≠ [])
+    (hseq : seqChainOk (some expected) states = true) :
+    (flattenStates states).nextSeq = (states.getLast hne).nextSeq := by
+  induction states generalizing expected with
+  | nil =>
+    cases hne rfl
+  | cons s rest ih =>
+    cases rest with
+    | nil =>
+      simp [flattenStates, flattenBatches, LogState.nextSeq, LogState.events]
+    | cons t ts =>
+      simp [seqChainOk] at hseq
+      have hne' : t :: ts ≠ [] := by simp
+      have hlast : (s :: t :: ts).getLast hne = (t :: ts).getLast hne' := by
+        simp [List.getLast]
+      cases hns : s.nextSeq with
+      | none =>
+        simp [hns, seqChainOk] at hseq
+      | some n =>
+        have hrest : seqChainOk (some n) (t :: ts) = true := by
+          simpa [hns] using hseq.2
+        have ih' := ih n hne' hrest
+        have hflat :
+            (flattenStates (s :: t :: ts)).events =
+              s.events ++ (flattenStates (t :: ts)).events := by
+          simp [flattenStates, flattenBatches, LogState.events, List.flatten_append]
+        cases ht : (flattenStates (t :: ts)).events.getLast? with
+        | some e =>
+          have hlastEv : (flattenStates (s :: t :: ts)).events.getLast? = some e := by
+            rw [hflat]
+            simp [List.getLast?_append, ht]
+          have htail : (flattenStates (t :: ts)).nextSeq = succSeq e.seq := by
+            simp [LogState.nextSeq, ht]
+          rw [hlast, ← ih']
+          unfold LogState.nextSeq
+          simp [hlastEv, ht]
+        | none =>
+          have htailEmpty : (flattenStates (t :: ts)).events = [] :=
+            List.getLast?_eq_none_iff.mp ht
+          have htailNext : (flattenStates (t :: ts)).nextSeq =
+              some (flattenStates (t :: ts)).firstSeq := by
+            simp [LogState.nextSeq, ht]
+          have hfirstTail : (flattenStates (t :: ts)).firstSeq = t.firstSeq := by
+            simp [flattenStates]
+          have htFirst : t.firstSeq = n := by
+            simp [seqChainOk] at hrest
+            exact hrest.1
+          cases hs : s.events.getLast? with
+          | some e =>
+            have hsNext : s.nextSeq = succSeq e.seq := by
+              simp [LogState.nextSeq, hs]
+            have hflatLast : (flattenStates (s :: t :: ts)).events.getLast? = some e := by
+              rw [hflat, htailEmpty]
+              simp [hs]
+            have hsucc : succSeq e.seq = some n := by
+              rw [← hsNext, hns]
+            rw [hlast, ← ih']
+            unfold LogState.nextSeq
+            simp [hflatLast, ht, hsucc, hfirstTail, htFirst]
+          | none =>
+            have hsEmpty : s.events = [] := List.getLast?_eq_none_iff.mp hs
+            have hsNext : s.nextSeq = some s.firstSeq := by
+              simp [LogState.nextSeq, hs]
+            have hflatEmpty : (flattenStates (s :: t :: ts)).events = [] := by
+              rw [hflat, htailEmpty, hsEmpty]
+              simp
+            have hflatFirst : (flattenStates (s :: t :: ts)).firstSeq = s.firstSeq := by
+              simp [flattenStates]
+            have hsFirst : s.firstSeq = n := by
+              have : s.nextSeq = some s.firstSeq := hsNext
+              rw [hns] at this
+              exact Option.some.inj this.symm
+            rw [hlast, ← ih']
+            unfold LogState.nextSeq
+            have hflatFirstN : (flattenStates (s :: t :: ts)).firstSeq = n := by
+              simp [flattenStates, hsFirst]
+            simp [hflatEmpty, ht, hflatFirstN, hfirstTail, htFirst]
+
+theorem flatten_lastTimestamp_of_nonempty_active (closed : List LogState) (active : LogState)
+    (hne : active.events ≠ []) :
+    (flattenStates (closed ++ [active])).lastTimestamp = active.lastTimestamp := by
+  have hflat := flatten_events_append closed active
+  cases ha : active.events.getLast? with
+  | none =>
+    have : active.events = [] := List.getLast?_eq_none_iff.mp ha
+    exact (hne this).elim
+  | some e =>
+    have hlast : (flattenStates (closed ++ [active])).events.getLast? = some e := by
+      cases closed with
+      | nil =>
+        have : (flattenStates [active]).events = active.events := by
+          simp [flattenStates, flattenBatches, LogState.events]
+        simpa [this] using ha
+      | cons s rest =>
+        have : (flattenStates (s :: rest ++ [active])).events =
+            (flattenStates (s :: rest)).events ++ active.events := by
+          simpa using hflat
+        rw [this]
+        simp [List.getLast?_append, ha]
+    simp [LogState.lastTimestamp, hlast, ha]
+
+theorem active_lastTimestamp_none_of_empty (active : LogState)
+    (h : active.events = []) :
+    active.lastTimestamp = none := by
+  simp [LogState.lastTimestamp, h]
+
+theorem seqStart_eq_of_nextSeq (s : LogState) (next : UInt64)
+    (h : s.nextSeq = some next) :
+    seqStart s = next.toNat := by
+  cases hl : s.events.getLast? with
+  | none =>
+    simp [LogState.nextSeq, hl] at h
+    cases h
+    simp [seqStart, hl]
+  | some e =>
+    simp [LogState.nextSeq, hl, succSeq] at h
+    by_cases hmax : e.seq = seqMax
+    · simp [hmax] at h
+    · simp [hmax] at h
+      cases h
+      simp [seqStart, hl]
+      have hlt : e.seq.toNat < 18446744073709551615 := by
+        have hne : e.seq.toNat ≠ seqMax.toNat := by
+          intro heq
+          exact hmax (UInt64.toNat_inj.mp heq)
+        have hmaxNat : seqMax.toNat = 18446744073709551615 := by
+          decide
+        have hle : e.seq.toNat ≤ 18446744073709551615 := by
+          have := UInt64.toNat_lt e.seq
+          omega
+        exact Nat.lt_of_le_of_ne hle (by simpa [hmaxNat] using hne)
+      have hadd : (e.seq + 1).toNat = e.seq.toNat + 1 := by
+        rw [UInt64.toNat_add]
+        have : (1 : UInt64).toNat = 1 := rfl
+        simp [this]
+        omega
+      exact hadd.symm
+
+theorem seqStart_none_max (s : LogState) (h : s.nextSeq = none) :
+    seqStart s = 18446744073709551616 := by
+  cases hl : s.events.getLast? with
+  | none =>
+    simp [LogState.nextSeq, hl] at h
+  | some e =>
+    simp [LogState.nextSeq, hl, succSeq] at h
+    have hmax : e.seq = seqMax := by
+      simpa using h
+    simp [seqStart, hl, hmax, seqMax]
+
+theorem seqFits_of_nextSeq_eq (a b : LogState) (n : Nat)
+    (ha : a.nextSeq = b.nextSeq)
+    (hb : seqFits b n = true) :
+    seqFits a n = true := by
+  cases hn : b.nextSeq with
+  | none =>
+    have ha0 : a.nextSeq = none := by simpa [hn] using ha
+    have hsa := seqStart_none_max a ha0
+    have hsb := seqStart_none_max b hn
+    simp [seqFits, hsa, hsb] at hb ⊢
+    exact hb
+  | some next =>
+    have ha' : a.nextSeq = some next := by simpa [hn] using ha
+    have hsa := seqStart_eq_of_nextSeq a next ha'
+    have hsb := seqStart_eq_of_nextSeq b next hn
+    simp [seqFits, hsa, hsb] at hb ⊢
+    exact hb
+
+theorem active_wellFormed_of_batch (active : LogState)
+    (hseq : active.firstSeq ≠ 0)
+    (hok : batchChainOk (some active.firstSeq) none active.batches = true) :
+    wellFormed active = true := by
+  have hscan := encoded_streamScan active hseq hok
+  exact streamScan_ok_wellFormed (encodeSegment active) active (encodedIndex active) hscan
+
+theorem stepAppendBatch_active_of_flat (flat active : LogState) (inputs : List Input)
+    (flat' : LogState)
+    (hstep : stepAppendBatch flat inputs = .ok flat')
+    (hnext : active.nextSeq = flat.nextSeq)
+    (hts :
+      active.lastTimestamp = none ∨ active.lastTimestamp = flat.lastTimestamp) :
+    ∃ active', stepAppendBatch active inputs = .ok active' := by
+  have hne : inputs ≠ [] := by
+    intro hz
+    subst hz
+    simp [stepAppendBatch] at hstep
+  have hpay : payloadFits inputs = true := by
+    unfold stepAppendBatch at hstep
+    split at hstep
+    · cases hstep
+    · split at hstep
+      · cases hstep
+      · simp_all
+  have htsFlat : batchTimestampsOk flat.lastTimestamp inputs = true := by
+    unfold stepAppendBatch at hstep
+    split at hstep
+    · cases hstep
+    · split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · simp_all
+  have htsA : batchTimestampsOk active.lastTimestamp inputs = true :=
+    batchTimestampsOk_of_flat flat.lastTimestamp active.lastTimestamp inputs htsFlat hts
+  have hfitFlat : seqFits flat inputs.length = true := by
+    unfold stepAppendBatch at hstep
+    split at hstep
+    · cases hstep
+    · split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · split at hstep
+          · cases hstep
+          · simp_all
+  have hfitA : seqFits active inputs.length = true :=
+    seqFits_of_nextSeq_eq active flat inputs.length hnext hfitFlat
+  cases hns : flat.nextSeq with
+  | none =>
+    unfold stepAppendBatch at hstep
+    simp [hne, hpay, htsFlat, hfitFlat, hns] at hstep
+  | some next =>
+    have hnsA : active.nextSeq = some next := by simpa [hns] using hnext
+    unfold stepAppendBatch at hstep
+    simp [hne, hpay, htsFlat, hfitFlat, hns] at hstep
+    unfold stepAppendBatch
+    simp [hne, hpay, htsA, hfitA, hnsA]
+    by_cases hgt : frameLenOf (assignSeqs next inputs) > maxFrameLen
+    · simp [hgt] at hstep
+    · refine ⟨{ active with batches := active.batches ++ [assignSeqs next inputs] }, ?_⟩
+      simp [hgt]
+
+theorem insertSegment_congr_fileSeq (f f' : SegmentFile) (xs ys : List SegmentFile)
+    (hf : f.fileSeq = f'.fileSeq)
+    (h : xs.map (·.fileSeq) = ys.map (·.fileSeq)) :
+    (insertSegment f xs).map (·.fileSeq) = (insertSegment f' ys).map (·.fileSeq) := by
+  induction xs generalizing ys with
+  | nil =>
+    cases ys with
+    | nil =>
+      simp [insertSegment, hf]
+    | cons y yt =>
+      simp at h
+  | cons x xt ih =>
+    cases ys with
+    | nil =>
+      simp at h
+    | cons y yt =>
+      simp at h
+      have hx : x.fileSeq = y.fileSeq := h.1
+      simp [insertSegment, hf, hx]
+      by_cases hle : f.fileSeq.toNat ≤ x.fileSeq.toNat
+      · have hle' : f'.fileSeq.toNat ≤ y.fileSeq.toNat := by
+          simpa [hf, hx] using hle
+        simp [hle, hle', hf, h]
+      · have hle' : ¬ f'.fileSeq.toNat ≤ y.fileSeq.toNat := by
+          simpa [hf, hx] using hle
+        simp [hle, hle', hx]
+        exact ih yt h.2
+
+theorem sortSegments_congr_fileSeq (xs ys : List SegmentFile)
+    (h : xs.map (·.fileSeq) = ys.map (·.fileSeq)) :
+    (sortSegments xs).map (·.fileSeq) = (sortSegments ys).map (·.fileSeq) := by
+  induction xs generalizing ys with
+  | nil =>
+    cases ys with
+    | nil =>
+      rfl
+    | cons y yt =>
+      simp at h
+  | cons x xt ih =>
+    cases ys with
+    | nil =>
+      simp at h
+    | cons y yt =>
+      simp at h
+      have hx : x.fileSeq = y.fileSeq := h.1
+      simp [sortSegments]
+      exact insertSegment_congr_fileSeq x y (sortSegments xt) (sortSegments yt) hx (ih yt h.2)
+
+theorem insertSegment_prefix (f : SegmentFile) (sorted : List SegmentFile) (g : SegmentFile)
+    (rest : List SegmentFile)
+    (h : insertSegment f sorted = f :: g :: rest) :
+    sorted = g :: rest ∧ f.fileSeq.toNat ≤ g.fileSeq.toNat := by
+  cases sorted with
+  | nil =>
+    simp [insertSegment] at h
+  | cons x xs =>
+    simp [insertSegment] at h
+    by_cases hle : f.fileSeq.toNat ≤ x.fileSeq.toNat
+    · simp [hle] at h
+      cases h.1
+      cases h.2
+      exact ⟨rfl, hle⟩
+    · simp [hle] at h
+      have hx : x = f := h.1
+      have hxf : x.fileSeq.toNat = f.fileSeq.toNat := by
+        simp [hx]
+      have : f.fileSeq.toNat ≤ x.fileSeq.toNat := by
+        simp [hxf]
+      exact (hle this).elim
+
+theorem sortSegments_tail_id (f : SegmentFile) (rest : List SegmentFile)
+    (h : sortSegments (f :: rest) = f :: rest) :
+    sortSegments rest = rest := by
+  cases rest with
+  | nil =>
+    rfl
+  | cons g gs =>
+    have hins : insertSegment f (sortSegments (g :: gs)) = f :: g :: gs := by
+      simpa [sortSegments] using h
+    have := insertSegment_prefix f (sortSegments (g :: gs)) g gs hins
+    exact this.1
+
+theorem fileSeqsSorted_of_sort_id (files : List SegmentFile)
+    (h : sortSegments files = files) :
+    fileSeqsSorted files = true := by
+  induction files with
+  | nil =>
+    simp [fileSeqsSorted]
+  | cons f rest ih =>
+    cases rest with
+    | nil =>
+      simp [fileSeqsSorted]
+    | cons g gs =>
+      have htail := sortSegments_tail_id f (g :: gs) h
+      have hins : insertSegment f (sortSegments (g :: gs)) = f :: g :: gs := by
+        simpa [sortSegments] using h
+      rw [htail] at hins
+      have hle := (insertSegment_prefix f (g :: gs) g gs hins).2
+      simp [fileSeqsSorted, hle, ih htail]
+
+theorem sortSegments_id_of_fileSeqs (xs ys : List SegmentFile)
+    (hseq : xs.map (·.fileSeq) = ys.map (·.fileSeq))
+    (hsort : sortSegments xs = xs) :
+    sortSegments ys = ys := by
+  have hsorted := fileSeqsSorted_of_sort_id xs hsort
+  have hsortedY := fileSeqsSorted_congr xs ys hseq hsorted
+  exact sortSegments_of_fileSeqsSorted ys hsortedY
+
+theorem seqsFrom_le_last (expected : UInt64) (events : List Event) (e : Event)
+    (h : seqsFrom expected events = true)
+    (hmem : e ∈ events) :
+    expected.toNat ≤ e.seq.toNat := by
+  induction events generalizing expected with
+  | nil =>
+    cases hmem
+  | cons x xs ih =>
+    have hseq0 : seqsFrom expected (x :: xs) = true := h
+    simp [seqsFrom] at h
+    have hx : x.seq = expected := by
+      simpa using h.1
+    have hmem' : e = x ∨ e ∈ xs := by
+      simpa using hmem
+    cases hmem' with
+    | inl heq =>
+      subst heq
+      simp [hx]
+    | inr htail =>
+      cases xs with
+      | nil =>
+        cases htail
+      | cons y ys =>
+        have hseqCons : (x.seq == expected &&
+            match succSeq expected with
+            | none => false
+            | some next => seqsFrom next (y :: ys)) = true := by
+          change seqsFrom expected (x :: y :: ys) = true
+          exact hseq0
+        cases hsucc : succSeq expected with
+        | none =>
+          simp [hsucc] at hseqCons
+        | some next =>
+          have hrest : seqsFrom next (y :: ys) = true := by
+            simp [hsucc] at hseqCons
+            exact hseqCons.2
+          have := ih next hrest htail
+          have hle : expected.toNat ≤ next.toNat := by
+            have hne : expected ≠ seqMax := by
+              intro heq
+              simp [succSeq, heq] at hsucc
+            have hnext : next = expected + 1 := by
+              simp [succSeq, hne] at hsucc
+              exact hsucc.symm
+            have hlt : expected.toNat < 18446744073709551615 := by
+              have hne' : expected.toNat ≠ seqMax.toNat := by
+                intro heq'
+                exact hne (UInt64.toNat_inj.mp heq')
+              have hmaxNat : seqMax.toNat = 18446744073709551615 := by
+                decide
+              have hleMax : expected.toNat ≤ 18446744073709551615 := by
+                have := UInt64.toNat_lt expected
+                omega
+              exact Nat.lt_of_le_of_ne hleMax (by simpa [hmaxNat] using hne')
+            have hadd : (expected + 1).toNat = expected.toNat + 1 := by
+              rw [UInt64.toNat_add]
+              simp
+              omega
+            rw [hnext, hadd]
+            exact Nat.le_succ _
+          exact Nat.le_trans hle this
+
+theorem seqChainOk_last_batches (expected : UInt64) (states : List LogState) (s : LogState)
+    (b1 b2 : List (List Event)) :
+    seqChainOk (some expected) (states ++ [{ s with batches := b1 }]) =
+      seqChainOk (some expected) (states ++ [{ s with batches := b2 }]) := by
+  induction states generalizing expected with
+  | nil =>
+    simp [seqChainOk]
+  | cons x xs ih =>
+    simp [seqChainOk]
+    cases hns : x.nextSeq with
+    | none =>
+      cases xs <;> simp [hns, seqChainOk]
+    | some n =>
+      have := ih n
+      simp [hns, this]
+
+theorem timestampChainOk_append_last (last : Option Int64) (states : List LogState)
+    (s : LogState)
+    (h : timestampChainOk last states = true)
+    (hne : states ≠ [])
+    (hts : timestampsOk (states.getLast hne).lastTimestamp (s.events.map (·.timestamp)) = true)
+    (hlastEv : (states.getLast hne).events ≠ []) :
+    timestampChainOk last (states ++ [s]) = true := by
+  induction states generalizing last with
+  | nil =>
+    cases hne rfl
+  | cons x xs ih =>
+    simp [timestampChainOk] at h ⊢
+    refine ⟨h.1, ?_⟩
+    cases xs with
+    | nil =>
+      have hneEv : x.events ≠ [] := by
+        simpa using hlastEv
+      have hlast : x.lastTimestamp = lastTsAfter last x.events := by
+        cases hl : x.events.getLast? with
+        | none =>
+          have : x.events = [] := List.getLast?_eq_none_iff.mp hl
+          exact (hneEv this).elim
+        | some e =>
+          simp [LogState.lastTimestamp, lastTsAfter, hl]
+      simpa [timestampChainOk, hlast] using hts
+    | cons y ys =>
+      have hne' : y :: ys ≠ [] := by simp
+      have hlast : (x :: y :: ys).getLast hne = (y :: ys).getLast hne' := by
+        simp [List.getLast]
+      have hts' :
+          timestampsOk ((y :: ys).getLast hne').lastTimestamp (s.events.map (·.timestamp)) =
+            true := by
+        simpa [hlast] using hts
+      have hev' : ((y :: ys).getLast hne').events ≠ [] := by
+        simpa [hlast] using hlastEv
+      exact ih (lastTsAfter last x.events) h.2 hne' hts' hev'
+
+theorem closedNonempty_false_of_last_empty (states : List LogState) (hne : states ≠ [])
+    (hempty : (states.getLast hne).batches = []) :
+    closedNonempty states = false := by
+  induction states with
+  | nil =>
+    cases hne rfl
+  | cons s rest ih =>
+    cases rest with
+    | nil =>
+      have hs : s.batches = [] := by
+        simpa using hempty
+      simp [closedNonempty, hs]
+    | cons t ts =>
+      have hne' : t :: ts ≠ [] := by simp
+      have hlast : (s :: t :: ts).getLast hne = (t :: ts).getLast hne' := by
+        simp [List.getLast]
+      have htail := ih hne' (by simpa [hlast] using hempty)
+      by_cases hs : s.batches = []
+      · simp [closedNonempty, hs]
+      · by_cases ht : t.batches = []
+        · simp [closedNonempty, hs, ht]
+        · have htsFalse : closedNonempty ts = false := by
+            have := htail
+            simp [closedNonempty, ht] at this
+            exact this
+          simp [closedNonempty, hs, ht, htsFalse]
+
+theorem timestampChainOk_drop_last_empty (last : Option Int64) (states : List LogState)
+    (active : LogState)
+    (h : timestampChainOk last (states ++ [active]) = true)
+    (hne : states ≠ []) :
+    timestampChainOk last states = true := by
+  induction states generalizing last with
+  | nil =>
+    cases hne rfl
+  | cons s rest ih =>
+    simp [timestampChainOk] at h ⊢
+    refine ⟨h.1, ?_⟩
+    cases rest with
+    | nil =>
+      simp [timestampChainOk]
+    | cons t ts =>
+      have hne' : t :: ts ≠ [] := by simp
+      exact ih (lastTsAfter last s.events) h.2 hne'
+
+theorem dropLast_append_getLast (states : List LogState) (hne : states ≠ []) :
+    states.dropLast ++ [states.getLast hne] = states := by
+  induction states with
+  | nil =>
+    cases hne rfl
+  | cons x xs ih =>
+    cases xs with
+    | nil =>
+      simp
+    | cons y ys =>
+      have hne' : y :: ys ≠ [] := by simp
+      have := ih hne'
+      simp [List.dropLast, List.getLast]
+      exact this
+
+theorem timestampsOk_append (last : Option Int64) (xs tail : List Int64)
+    (hx : timestampsOk last xs = true)
+    (hy : timestampsOk (match xs.getLast? with | some t => some t | none => last) tail = true) :
+    timestampsOk last (xs ++ tail) = true := by
+  induction xs generalizing last with
+  | nil =>
+    simpa using hy
+  | cons x xt ih =>
+    simp [timestampsOk] at hx ⊢
+    cases xt with
+    | nil =>
+      have hx' : timestampsOk (some x) tail = true := by
+        simpa [List.getLast?] using hy
+      cases last with
+      | none =>
+        simp [timestampsOk] at hx ⊢
+        simpa [hx] using hy
+      | some t =>
+        simp [timestampsOk] at hx ⊢
+        exact ⟨hx, by simpa [List.getLast?] using hy⟩
+    | cons y ys =>
+      have htail : timestampsOk (some x) (y :: ys) = true := by
+        cases last with
+        | none =>
+          change timestampsOk (some x) (y :: ys) = true
+          simpa [timestampsOk] using hx
+        | some t =>
+          have hx' : (if x.toInt < t.toInt then false else timestampsOk (some x) (y :: ys)) = true := by
+            simpa [timestampsOk] using hx
+          by_cases hlt : x.toInt < t.toInt
+          · simp [hlt] at hx'
+          · simpa [hlt] using hx'
+      have hlast : (x :: y :: ys).getLast? = (y :: ys).getLast? := rfl
+      have hy' :
+          timestampsOk
+              (match (y :: ys).getLast? with
+              | some t => some t
+              | none => some x)
+              tail = true := by
+        cases hg : (y :: ys).getLast? with
+        | none =>
+          simp [List.getLast?] at hg
+        | some t =>
+          have hySome : timestampsOk (some t) tail = true := by
+            have := hy
+            rw [hlast, hg] at this
+            simpa using this
+          simpa [hg] using hySome
+      have hrec := ih (some x) htail hy'
+      cases last with
+      | none =>
+        have hx1 : timestampsOk (some x) ((y :: ys) ++ tail) = true := hrec
+        simp [timestampsOk] at hx ⊢
+        have hx1' : x.toInt ≤ y.toInt ∧ timestampsOk (some y) (ys ++ tail) = true := by
+          simpa [timestampsOk] using hx1
+        exact ⟨hx.1, hx1'.2⟩
+      | some t =>
+        have hx1 : timestampsOk (some x) ((y :: ys) ++ tail) = true := hrec
+        simp [timestampsOk] at hx ⊢
+        have hx1' : x.toInt ≤ y.toInt ∧ timestampsOk (some y) (ys ++ tail) = true := by
+          simpa [timestampsOk] using hx1
+        exact ⟨hx.1, hx1'⟩
+
+theorem timestampChainOk_last_event_timestamps (last : Option Int64) (states : List LogState)
+    (active : LogState)
+    (h : timestampChainOk last (states ++ [active]) = true)
+    (hne : states ≠ [])
+    (hlastEv : (states.getLast hne).events ≠ []) :
+    timestampsOk (states.getLast hne).lastTimestamp (active.events.map (·.timestamp)) = true := by
+  induction states generalizing last with
+  | nil =>
+    cases hne rfl
+  | cons s rest ih =>
+    simp [timestampChainOk] at h
+    cases rest with
+    | nil =>
+      have hlast : (s :: ([] : List LogState)).getLast hne = s := rfl
+      have hts : timestampsOk (lastTsAfter last s.events) (active.events.map (·.timestamp)) = true := by
+        have htail : timestampChainOk (lastTsAfter last s.events) [active] = true := h.2
+        simpa [timestampChainOk] using htail
+      have hlastTs : s.lastTimestamp = lastTsAfter last s.events := by
+        cases hl : s.events.getLast? with
+        | none =>
+          have : s.events = [] := List.getLast?_eq_none_iff.mp hl
+          exact (hlastEv (by simpa [hlast] using this)).elim
+        | some e =>
+          simp [LogState.lastTimestamp, lastTsAfter, hl]
+      simpa [hlast, hlastTs] using hts
+    | cons t ts =>
+      have hne' : t :: ts ≠ [] := by simp
+      have hlast : (s :: t :: ts).getLast hne = (t :: ts).getLast hne' := by
+        simp [List.getLast]
+      have htailEv : ((t :: ts).getLast hne').events ≠ [] := by
+        simpa [hlast] using hlastEv
+      have := ih (lastTsAfter last s.events) h.2 hne' htailEv
+      simpa [hlast] using this
+
 theorem append_segments_preserves
     (log log' : SegmentedLog) (inputs : List Input)
     (closed : List LogState) (active : LogState)
@@ -1653,27 +2397,7 @@ theorem append_segments_preserves
       (closed ++ [active]).map encodedFile)
     (hseq0 : ∀ s ∈ closed ++ [active], s.firstSeq ≠ 0)
     (hok0 : ∀ s ∈ closed ++ [active], batchChainOk (some s.firstSeq) none s.batches = true)
-    (hchain0 : chainOk (closed ++ [active]) = true)
-    (hnoHyp :
-      needsRotate log flat.nextSeq (encodedFrameLen events) = false →
-        closed ++ [{ active with batches := active.batches ++ [events] }] ≠ [] ∧
-          sortSegments
-              ((closed ++ [{ active with batches := active.batches ++ [events] }]).map encodedFile) =
-            (closed ++ [{ active with batches := active.batches ++ [events] }]).map encodedFile ∧
-            (∀ s ∈ closed ++ [{ active with batches := active.batches ++ [events] }],
-              s.firstSeq ≠ 0) ∧
-              (∀ s ∈ closed ++ [{ active with batches := active.batches ++ [events] }],
-                batchChainOk (some s.firstSeq) none s.batches = true) ∧
-                chainOk (closed ++ [{ active with batches := active.batches ++ [events] }]) = true)
-    (hrotHyp :
-      needsRotate log flat.nextSeq (encodedFrameLen events) = true →
-        sortSegments
-            ((closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile) =
-          (closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile ∧
-          (∀ s ∈ closed ++ [active, { firstSeq := next, batches := [events] }], s.firstSeq ≠ 0) ∧
-            (∀ s ∈ closed ++ [active, { firstSeq := next, batches := [events] }],
-              batchChainOk (some s.firstSeq) none s.batches = true) ∧
-              chainOk (closed ++ [active, { firstSeq := next, batches := [events] }]) = true) :
+    (hchain0 : chainOk (closed ++ [active]) = true) :
     decodeSegments (segmentFiles log') = .ok flat' ∧
       wellFormed flat' = true ∧
         flat'.events = flat.events ++ events := by
@@ -1718,7 +2442,391 @@ theorem append_segments_preserves
       simpa [hflat1, hevEq] using hneed
     have hrotate' : rotate log flat = .ok rotated := by
       simpa [hflat1] using hrotate
-    rcases hrotHyp hneed' with ⟨hsort', hseq', hok', hchain'⟩
+    have hnext0 : next ≠ 0 := by
+      have hseqA : active.firstSeq ≠ 0 := hseq0 active (by simp)
+      have hokA : batchChainOk (some active.firstSeq) none active.batches = true :=
+        hok0 active (by simp)
+      have hwfA := active_wellFormed_of_batch active hseqA hokA
+      have hseqFlat : flat.firstSeq ≠ 0 := (wellFormed_seq flat hwfFlat).1
+      have hseqs : seqsFrom flat.firstSeq flat.events = true := (wellFormed_seq flat hwfFlat).2.1
+      cases hl : flat.events.getLast? with
+      | none =>
+        simp [LogState.nextSeq, hl] at hnext
+        cases hnext
+        exact hseqFlat
+      | some e =>
+        simp [LogState.nextSeq, hl, succSeq] at hnext
+        by_cases hmax : e.seq = seqMax
+        · simp [hmax] at hnext
+        · simp [hmax] at hnext
+          cases hnext
+          intro hz
+          have : (e.seq + 1).toNat = 0 := by
+            simp [hz]
+          have hlt : e.seq.toNat < 18446744073709551615 := by
+            have hne : e.seq.toNat ≠ seqMax.toNat := by
+              intro heq
+              exact hmax (UInt64.toNat_inj.mp heq)
+            have hmaxNat : seqMax.toNat = 18446744073709551615 := by
+              decide
+            have hle : e.seq.toNat ≤ 18446744073709551615 := by
+              have := UInt64.toNat_lt e.seq
+              omega
+            exact Nat.lt_of_le_of_ne hle (by simpa [hmaxNat] using hne)
+          have hadd : (e.seq + 1).toNat = e.seq.toNat + 1 := by
+            rw [UInt64.toNat_add]
+            simp
+            omega
+          omega
+    have hseqChain := (chainOk_contiguous (closed ++ [active]) hchain0).1
+    have hnextActive : active.nextSeq = some next := by
+      have := flatten_nextSeq_chain 1 (closed ++ [active]) hne0 hseqChain
+      have hflatNext : (flattenStates (closed ++ [active])).nextSeq = some next := by
+        simpa [hflatEq] using hnext
+      simpa [this] using hflatNext
+    have htsRel :
+        active.lastTimestamp = none ∨ active.lastTimestamp = flat.lastTimestamp := by
+      cases ha : active.events with
+      | nil =>
+        left
+        exact active_lastTimestamp_none_of_empty active ha
+      | cons e es =>
+        right
+        have hneEv : active.events ≠ [] := by
+          simp [ha]
+        have := flatten_lastTimestamp_of_nonempty_active closed active hneEv
+        simpa [hflatEq] using this.symm
+    have hstepA :=
+      stepAppendBatch_active_of_flat flat active inputs flat' hstep
+        (by simp [hnextActive, hnext]) htsRel
+    rcases hstepA with ⟨active', hstepActive⟩
+    have hokActive' :=
+      batchChainOk_step active active' inputs (hseq0 active (by simp))
+        (hok0 active (by simp)) hstepActive
+    have hseqA' : active'.firstSeq = active.firstSeq := by
+      rcases stepAppendBatch_batch active active' inputs hstepActive with ⟨_, _, _, _, hs, _, _⟩
+      simp [hs]
+    have hbatchesA' : active'.batches = active.batches ++ [events] := by
+      rcases stepAppendBatch_batch active active' inputs hstepActive with
+        ⟨nA, evA, hnA, hevA, hs, _, _⟩
+      have : nA = next := by
+        rw [hnextActive] at hnA
+        cases hnA
+        rfl
+      simp [hs, hevA, this, hevents]
+    have hfileSeqs :
+        ((closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile).map
+            (·.fileSeq) =
+          (((closed ++ [active]).map encodedFile) ++
+              [({ fileSeq := next, bytes := [] } : SegmentFile)]).map (·.fileSeq) := by
+      simp [encodedFile]
+    have hsortBase : fileSeqsSorted ((closed ++ [active]).map encodedFile) = true :=
+      fileSeqsSorted_of_sort_id _ hsort0
+    have hlastSeq :
+        (((closed ++ [active]).map encodedFile).getLast (by simp)).fileSeq.toNat ≤ next.toNat := by
+      have hlastFile :
+          ((closed ++ [active]).map encodedFile).getLast (by simp) = encodedFile active := by
+        simp [encodedFile]
+      simp [hlastFile, encodedFile]
+      cases hl : active.events.getLast? with
+      | none =>
+        have : active.nextSeq = some active.firstSeq := by
+          simp [LogState.nextSeq, hl]
+        rw [this] at hnextActive
+        cases hnextActive
+        exact Nat.le_refl _
+      | some e =>
+        have : active.nextSeq = succSeq e.seq := by
+          simp [LogState.nextSeq, hl]
+        rw [this] at hnextActive
+        by_cases hmax : e.seq = seqMax
+        · simp [succSeq, hmax] at hnextActive
+        · simp [succSeq, hmax] at hnextActive
+          cases hnextActive
+          have hwfA :=
+            active_wellFormed_of_batch active (hseq0 active (by simp)) (hok0 active (by simp))
+          have hseqs : seqsFrom active.firstSeq active.events = true :=
+            (wellFormed_seq active hwfA).2.1
+          have hle : active.firstSeq.toNat ≤ e.seq.toNat := by
+            have hwfA :=
+              active_wellFormed_of_batch active (hseq0 active (by simp)) (hok0 active (by simp))
+            have hseqs : seqsFrom active.firstSeq active.events = true :=
+              (wellFormed_seq active hwfA).2.1
+            have hmem : e ∈ active.events := List.mem_of_getLast? hl
+            exact seqsFrom_le_last active.firstSeq active.events e hseqs hmem
+          have hlt : e.seq.toNat < 18446744073709551615 := by
+            have hne : e.seq.toNat ≠ seqMax.toNat := by
+              intro heq
+              exact hmax (UInt64.toNat_inj.mp heq)
+            have hmaxNat : seqMax.toNat = 18446744073709551615 := by
+              decide
+            have hleMax : e.seq.toNat ≤ 18446744073709551615 := by
+              have := UInt64.toNat_lt e.seq
+              omega
+            exact Nat.lt_of_le_of_ne hleMax (by simpa [hmaxNat] using hne)
+          have hadd : (e.seq + 1).toNat = e.seq.toNat + 1 := by
+            rw [UInt64.toNat_add]
+            simp
+            omega
+          omega
+    have hsortSnoc :=
+      fileSeqsSorted_snoc ((closed ++ [active]).map encodedFile)
+        ({ fileSeq := next, bytes := [] } : SegmentFile) hsortBase (by simp) hlastSeq
+    have hsort' :
+        sortSegments
+            ((closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile) =
+          (closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile := by
+      have hsortedNew :
+          fileSeqsSorted
+              ((closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile) =
+            true := by
+        have hcong :=
+          fileSeqsSorted_congr
+            (((closed ++ [active]).map encodedFile) ++
+              [({ fileSeq := next, bytes := [] } : SegmentFile)])
+            ((closed ++ [active, { firstSeq := next, batches := [events] }]).map encodedFile)
+            (by simp [encodedFile]) hsortSnoc
+        exact hcong
+      exact sortSegments_of_fileSeqsSorted _ hsortedNew
+    have hseq' :
+        ∀ s ∈ closed ++ [active, { firstSeq := next, batches := [events] }], s.firstSeq ≠ 0 := by
+      intro s hs
+      simp [List.mem_append, List.mem_cons, List.mem_singleton] at hs
+      rcases hs with hin | heq | heq
+      · exact hseq0 s (by simp [List.mem_append, hin])
+      · subst heq
+        exact hseq0 s (by simp)
+      · subst heq
+        exact hnext0
+    have hok' :
+        ∀ s ∈ closed ++ [active, { firstSeq := next, batches := [events] }],
+          batchChainOk (some s.firstSeq) none s.batches = true := by
+      intro s hs
+      simp [List.mem_append, List.mem_cons, List.mem_singleton] at hs
+      rcases hs with hin | heq | heq
+      · exact hok0 s (by simp [List.mem_append, hin])
+      · subst heq
+        exact hok0 s (by simp)
+      · subst heq
+        have hemptyNext : ({ firstSeq := next, batches := [] } : LogState).nextSeq = some next := by
+          simp [LogState.nextSeq, LogState.events]
+        have hstepNewExists :=
+          stepAppendBatch_active_of_flat flat { firstSeq := next, batches := [] } inputs flat' hstep
+            (by simp [hemptyNext, hnext]) (Or.inl (by simp [LogState.lastTimestamp, LogState.events]))
+        rcases hstepNewExists with ⟨newActive, hstepNew⟩
+        have hnewEq : newActive = { firstSeq := next, batches := [events] } := by
+          rcases stepAppendBatch_batch { firstSeq := next, batches := [] } newActive inputs hstepNew with
+            ⟨nN, evN, hnN, hevN, hs, _, _⟩
+          have : nN = next := by
+            rw [hemptyNext] at hnN
+            cases hnN
+            rfl
+          simp [hs, hevN, this, hevents]
+        have hstepNew' :
+            stepAppendBatch { firstSeq := next, batches := [] } inputs =
+              .ok { firstSeq := next, batches := [events] } := by
+          simpa [hnewEq] using hstepNew
+        exact
+          batchChainOk_step { firstSeq := next, batches := [] }
+            { firstSeq := next, batches := [events] } inputs hnext0 (by simp [batchChainOk])
+            hstepNew'
+    have hchain' :
+        chainOk (closed ++ [active, { firstSeq := next, batches := [events] }]) = true := by
+      have hfirst : (closed ++ [active]).head?.map (·.firstSeq) =
+          (closed ++ [active, { firstSeq := next, batches := [events] }]).head?.map (·.firstSeq) := by
+        cases closed <;> simp
+      have hdrop :
+          (closed ++ [active, { firstSeq := next, batches := [events] }]).dropLast =
+            closed ++ [active] := by
+        simp
+      have hnonemptyActive : active.batches ≠ [] := by
+        have hrotNeed : activeNonempty log = true := by
+          simp [needsRotate] at hneed'
+          exact hneed'.1.1
+        have hbytes : headerLen < (encodedFile active).bytes.length := by
+          have : log.active = encodedFile active := hactive
+          simp [activeNonempty, fileValidBytes, this] at hrotNeed
+          exact hrotNeed
+        intro hempty
+        have : (encodedFile active).bytes.length = headerLen := by
+          simp [encodedFile, encodeSegment, hempty, encodeBatches, encodeHeader_length, headerLen]
+        omega
+      have hclosedNew : closedNonempty (closed ++ [active]) = true := by
+        have hold : closedNonempty (closed ++ [active]).dropLast = true := by
+          have := hchain0
+          cases hs : closed ++ [active] with
+          | nil =>
+            cases hne0 hs
+          | cons s rest =>
+            simp [chainOk, hs] at this
+            exact this.1.1.2
+        cases closed with
+        | nil =>
+          simp [closedNonempty, hnonemptyActive]
+        | cons s rest =>
+          have hclosedOnly : closedNonempty (s :: rest) = true := by
+            have hdropClosed : (s :: (rest ++ [active])).dropLast = s :: rest := by
+              simp [List.dropLast_cons_of_ne_nil]
+            have hold' : closedNonempty (s :: (rest ++ [active])).dropLast = true := by
+              simpa using hold
+            simpa [hdropClosed] using hold'
+          exact closedNonempty_append_nonempty (s :: rest) active hclosedOnly hnonemptyActive
+      have hseqNew :
+          seqChainOk (some 1)
+              (closed ++ [active, { firstSeq := next, batches := [events] }]) =
+            true := by
+        have hsnoc :=
+          seqChainOk_snoc_empty 1 (closed ++ [active]) next hseqChain hne0 (by
+            have : (closed ++ [active]).getLast hne0 = active := by
+              simp [List.getLast]
+            simpa [this] using hnextActive)
+        have hseqEmpty :
+            seqChainOk (some 1)
+                (closed ++ [active, { firstSeq := next, batches := [] }]) =
+              true := by
+          simpa using hsnoc
+        have hseqEq :
+            seqChainOk (some 1)
+                (closed ++ [active, { firstSeq := next, batches := [events] }]) =
+              seqChainOk (some 1)
+                (closed ++ [active, { firstSeq := next, batches := [] }]) := by
+          simpa using
+            seqChainOk_last_batches 1 (closed ++ [active])
+              { firstSeq := next, batches := [] } [events] []
+        simpa [hseqEq] using hseqEmpty
+      have htsNew :
+          timestampChainOk none
+              (closed ++ [active, { firstSeq := next, batches := [events] }]) =
+            true := by
+        have htsOld := (chainOk_contiguous (closed ++ [active]) hchain0).2
+        have htsEvents : timestampsOk flat.lastTimestamp (events.map (·.timestamp)) = true := by
+          have hbatch : batchTimestampsOk flat.lastTimestamp inputs = true := by
+            unfold stepAppendBatch at hstep
+            split at hstep
+            · cases hstep
+            · split at hstep
+              · cases hstep
+              · split at hstep
+                · cases hstep
+                · simp_all
+          have hmap : events.map (·.timestamp) = inputs.map (·.timestamp) := by
+            rw [hevents]
+            exact assignSeqs_timestamps next inputs
+          simpa [batchTimestampsOk, hmap] using hbatch
+        have hlastTs :
+            ((closed ++ [active]).getLast hne0).lastTimestamp = flat.lastTimestamp := by
+          have hneEv : active.events ≠ [] := by
+            intro hempty
+            cases hb : active.batches with
+            | nil =>
+              exact hnonemptyActive hb
+            | cons b bs =>
+              have hwfA :=
+                active_wellFormed_of_batch active (hseq0 active (by simp))
+                  (hok0 active (by simp))
+              have hbne : batchesNonempty (b :: bs) = true := by
+                have := hwfA
+                simp [wellFormed, Bool.and_eq_true, hb] at this
+                exact this.1.1.2
+              simp [batchesNonempty] at hbne
+              have hflat : active.events = b ++ bs.flatten := by
+                simp [LogState.events, hb, List.flatten]
+              have hbnil : b = [] := by
+                have : b ++ bs.flatten = [] := by
+                  simpa [hflat] using hempty
+                exact (List.append_eq_nil_iff.mp this).1
+              exact hbne.1 hbnil
+          have htsEq := flatten_lastTimestamp_of_nonempty_active closed active hneEv
+          have hlast : (closed ++ [active]).getLast hne0 = active := by
+            simp [List.getLast]
+          have hflatTs : flat.lastTimestamp = active.lastTimestamp := by
+            simpa [hflatEq] using htsEq
+          rw [hlast, hflatTs]
+        have htsActive :
+            timestampsOk ((closed ++ [active]).getLast hne0).lastTimestamp
+                (({ firstSeq := next, batches := [events] } : LogState).events.map (·.timestamp)) =
+              true := by
+          have hev : ({ firstSeq := next, batches := [events] } : LogState).events = events := by
+            simp [LogState.events]
+          have htsFlat := htsEvents
+          rw [← hlastTs] at htsFlat
+          simpa [hev] using htsFlat
+        have hlastEv : ((closed ++ [active]).getLast hne0).events ≠ [] := by
+          have hlast : (closed ++ [active]).getLast hne0 = active := by
+            simp [List.getLast]
+          intro hempty
+          have hneEv : active.events ≠ [] := by
+            intro hnone
+            cases hb : active.batches with
+            | nil =>
+              exact hnonemptyActive hb
+            | cons b bs =>
+              have hwfA :=
+                active_wellFormed_of_batch active (hseq0 active (by simp))
+                  (hok0 active (by simp))
+              have hbne : batchesNonempty (b :: bs) = true := by
+                have := hwfA
+                simp [wellFormed, Bool.and_eq_true, hb] at this
+                exact this.1.1.2
+              simp [batchesNonempty] at hbne
+              have hflat : active.events = b ++ bs.flatten := by
+                simp [LogState.events, hb, List.flatten]
+              have hbnil : b = [] := by
+                have : b ++ bs.flatten = [] := by
+                  simpa [hflat] using hnone
+                exact (List.append_eq_nil_iff.mp this).1
+              exact hbne.1 hbnil
+          exact hneEv (by simpa [hlast] using hempty)
+        have happTs :=
+          timestampChainOk_append_last none (closed ++ [active])
+            { firstSeq := next, batches := [events] } htsOld hne0 htsActive hlastEv
+        simpa using happTs
+      cases hhead : closed ++ [active, { firstSeq := next, batches := [events] }] with
+      | nil =>
+        simp at hhead
+      | cons s rest =>
+        have hchainGoal :
+            chainOk (closed ++ [active, { firstSeq := next, batches := [events] }]) = true := by
+          cases hfull : closed ++ [active, { firstSeq := next, batches := [events] }] with
+          | nil =>
+            simp at hfull
+          | cons u us =>
+            have hdropU : (u :: us).dropLast = closed ++ [active] := by
+              simpa [hfull] using hdrop
+            have hseqU : seqChainOk (some 1) (u :: us) = true := by
+              simpa [hfull] using hseqNew
+            have htsU : timestampChainOk none (u :: us) = true := by
+              simpa [hfull] using htsNew
+            simp [chainOk, hdropU, hclosedNew, hseqU, htsU]
+            have hfirst1 : u.firstSeq = 1 := by
+              have := hchain0
+              cases hold : closed ++ [active] with
+              | nil =>
+                cases hne0 hold
+              | cons t ts =>
+                simp [chainOk, hold] at this
+                have ht : t.firstSeq = 1 := by
+                  simpa using this.1.1.1
+                have hut : u.firstSeq = t.firstSeq := by
+                  have hheads :
+                      (closed ++ [active, { firstSeq := next, batches := [events] }]).head? =
+                        (closed ++ [active]).head? := by
+                    cases closed <;> simp
+                  have hu : some u = some t := by
+                    calc
+                      some u = (u :: us).head? := rfl
+                      _ = (closed ++ [active, { firstSeq := next, batches := [events] }]).head? := by
+                        simp [hfull]
+                      _ = (closed ++ [active]).head? := hheads
+                      _ = (t :: ts).head? := by
+                        simp [hold]
+                      _ = some t := rfl
+                  exact congrArg LogState.firstSeq (Option.some.inj hu)
+                simp [hut, ht]
+            simp [hfirst1]
+        simpa [hhead] using hchainGoal
+    have hne' : closed ++ [active, { firstSeq := next, batches := [events] }] ≠ [] := by
+      simp
     have hp := rotate_closed_prefix log rotated flat hrotate'
     have hempty := rotate_opens_empty_active log rotated flat next hrotate' hnext
     have hfiles :
@@ -1790,7 +2898,457 @@ theorem append_segments_preserves
   | inr hnr =>
     have hno' : needsRotate log flat.nextSeq (encodedFrameLen events) = false := by
       simpa [hflat1, hevEq] using hnr.1
-    rcases hnoHyp hno' with ⟨hne', hsort', hseq', hok', hchain'⟩
+    have hseqChain := (chainOk_contiguous (closed ++ [active]) hchain0).1
+    have hnextActive : active.nextSeq = some next := by
+      have := flatten_nextSeq_chain 1 (closed ++ [active]) hne0 hseqChain
+      have hflatNext : (flattenStates (closed ++ [active])).nextSeq = some next := by
+        simpa [hflatEq] using hnext
+      simpa [this] using hflatNext
+    have htsRel :
+        active.lastTimestamp = none ∨ active.lastTimestamp = flat.lastTimestamp := by
+      cases ha : active.events with
+      | nil =>
+        left
+        exact active_lastTimestamp_none_of_empty active ha
+      | cons e es =>
+        right
+        have hneEv : active.events ≠ [] := by
+          simp [ha]
+        have := flatten_lastTimestamp_of_nonempty_active closed active hneEv
+        simpa [hflatEq] using this.symm
+    have hstepA :=
+      stepAppendBatch_active_of_flat flat active inputs flat' hstep
+        (by simp [hnextActive, hnext]) htsRel
+    rcases hstepA with ⟨active', hstepActive⟩
+    have hokActive' :=
+      batchChainOk_step active active' inputs (hseq0 active (by simp))
+        (hok0 active (by simp)) hstepActive
+    have hbatchesA' : active'.batches = active.batches ++ [events] := by
+      rcases stepAppendBatch_batch active active' inputs hstepActive with
+        ⟨nA, evA, hnA, hevA, hs, _, _⟩
+      have : nA = next := by
+        rw [hnextActive] at hnA
+        cases hnA
+        rfl
+      have hevA' : evA = events := by
+        simp [hevA, this, hevents]
+      simp [hs, hevA']
+    have hactiveEq : active' = { active with batches := active.batches ++ [events] } := by
+      rcases stepAppendBatch_batch active active' inputs hstepActive with
+        ⟨_, _, _, _, hs, _, _⟩
+      apply logState_eq_of_fields
+      · simp [hs]
+      · simp [hs]
+        have hbatches := hbatchesA'
+        simp [hs] at hbatches
+        exact hbatches
+    have hne' : closed ++ [{ active with batches := active.batches ++ [events] }] ≠ [] := by
+      simp
+    have hfileSeqs :
+        ((closed ++ [({ active with batches := active.batches ++ [events] } : LogState)]).map
+              encodedFile).map
+            (·.fileSeq) =
+          ((closed ++ [active]).map encodedFile).map (·.fileSeq) := by
+      simp [encodedFile]
+    have hsort' :
+        sortSegments
+            ((closed ++ [{ active with batches := active.batches ++ [events] }]).map encodedFile) =
+          (closed ++ [{ active with batches := active.batches ++ [events] }]).map encodedFile :=
+      sortSegments_id_of_fileSeqs _ _ hfileSeqs.symm hsort0
+    have hseq' :
+        ∀ s ∈ closed ++ [{ active with batches := active.batches ++ [events] }],
+          s.firstSeq ≠ 0 := by
+      intro s hs
+      simp [List.mem_append, List.mem_cons, List.mem_singleton] at hs
+      rcases hs with hin | heq
+      · exact hseq0 s (by simp [List.mem_append, hin])
+      · subst heq
+        exact hseq0 active (by simp)
+    have hok' :
+        ∀ s ∈ closed ++ [{ active with batches := active.batches ++ [events] }],
+          batchChainOk (some s.firstSeq) none s.batches = true := by
+      intro s hs
+      simp [List.mem_append, List.mem_cons, List.mem_singleton] at hs
+      rcases hs with hin | heq
+      · exact hok0 s (by simp [List.mem_append, hin])
+      · subst heq
+        simpa [hactiveEq] using hokActive'
+    have hchain' :
+        chainOk (closed ++ [{ active with batches := active.batches ++ [events] }]) = true := by
+      have hdrop :
+          (closed ++ [{ active with batches := active.batches ++ [events] }]).dropLast =
+            (closed ++ [active]).dropLast := by
+        cases closed with
+        | nil =>
+          simp
+        | cons s rest =>
+          simp [List.dropLast]
+      have hclosedSame :
+          closedNonempty
+              (closed ++ [{ active with batches := active.batches ++ [events] }]).dropLast =
+            closedNonempty (closed ++ [active]).dropLast := by
+        simp [hdrop]
+      have hseqSame :
+          seqChainOk (some 1)
+              (closed ++ [{ active with batches := active.batches ++ [events] }]) =
+            seqChainOk (some 1) (closed ++ [active]) := by
+        simpa using
+          seqChainOk_last_batches 1 closed active (active.batches ++ [events]) active.batches
+      have htsOld := (chainOk_contiguous (closed ++ [active]) hchain0).2
+      have htsNew :
+          timestampChainOk none
+              (closed ++ [{ active with batches := active.batches ++ [events] }]) =
+            true := by
+        cases hc : closed with
+        | nil =>
+          have hwfA' :=
+            stepAppendBatch_preserves_wellFormed active active' inputs
+              (active_wellFormed_of_batch active (hseq0 active (by simp)) (hok0 active (by simp)))
+              hstepActive
+          have htsA' : timestampsNondec none active'.events = true :=
+            (wellFormed_seq active' hwfA').2.2
+          have htsOk : timestampsOk none (active'.events.map (·.timestamp)) = true := by
+            simpa [timestampsOk_eq_nondec] using htsA'
+          simpa [timestampChainOk, hactiveEq, LogState.events] using htsOk
+        | cons s rest =>
+          have htsEvents : timestampsOk flat.lastTimestamp (events.map (·.timestamp)) = true := by
+            have hbatch : batchTimestampsOk flat.lastTimestamp inputs = true := by
+              unfold stepAppendBatch at hstep
+              split at hstep
+              · cases hstep
+              · split at hstep
+                · cases hstep
+                · split at hstep
+                  · cases hstep
+                  · simp_all
+            have hmap : events.map (·.timestamp) = inputs.map (·.timestamp) :=
+              assignSeqs_timestamps next inputs ▸ by simp [hevents]
+            simpa [batchTimestampsOk, hmap] using hbatch
+          cases ha : active.events with
+          | nil =>
+            have hclosedNe : closed ≠ [] := by
+              simp [hc]
+            have htsClosed : timestampChainOk none closed = true := by
+              have hfullTs : timestampChainOk none (closed ++ [active]) = true := htsOld
+              cases hcl : closed with
+              | nil =>
+                cases hclosedNe hcl
+              | cons u us =>
+                simp [timestampChainOk] 
+                have := hfullTs
+                simp [hcl, timestampChainOk] at this
+                refine ⟨this.1, ?_⟩
+                cases us with
+                | nil =>
+                  simp [timestampChainOk]
+                | cons v vs =>
+                  have htail : timestampChainOk (lastTsAfter none u.events) ((v :: vs) ++ [active]) = true := by
+                    simpa using this.2
+                  have hneTail : v :: vs ≠ [] := by simp
+                  exact timestampChainOk_drop_last_empty (lastTsAfter none u.events) (v :: vs) active
+                    htail hneTail
+            have hclosedNonempty : closedNonempty closed = true := by
+              have := hchain0
+              simp [chainOk, hc] at this
+              have hdropClosed : (s :: (rest ++ [active])).dropLast = s :: rest := by
+                simp [List.dropLast]
+              have : closedNonempty (s :: rest) = true := by
+                simpa [hdropClosed] using this.1.1.2
+              simpa [hc] using this
+            have hlastClosedEv : (closed.getLast hclosedNe).events ≠ [] := by
+              have hneBatch : (closed.getLast hclosedNe).batches ≠ [] := by
+                intro hempty
+                have hfalse := closedNonempty_false_of_last_empty closed hclosedNe hempty
+                simp [hfalse] at hclosedNonempty
+              have hokLast := hok0 (closed.getLast hclosedNe) (by
+                have : closed.getLast hclosedNe ∈ closed := List.getLast_mem hclosedNe
+                simp [this])
+              have hwfLast :=
+                active_wellFormed_of_batch (closed.getLast hclosedNe)
+                  (hseq0 _ (by
+                    have : closed.getLast hclosedNe ∈ closed := List.getLast_mem hclosedNe
+                    simp [this]))
+                  hokLast
+              have hbne : batchesNonempty (closed.getLast hclosedNe).batches = true := by
+                simp [wellFormed, Bool.and_eq_true] at hwfLast
+                exact hwfLast.1.1.2
+              intro hempty
+              cases hb : (closed.getLast hclosedNe).batches with
+              | nil =>
+                exact hneBatch hb
+              | cons b bs =>
+                have hb' : batchesNonempty (b :: bs) = true := by
+                  simpa [hb] using hbne
+                simp [batchesNonempty] at hb'
+                have hflat : (closed.getLast hclosedNe).events = b ++ bs.flatten := by
+                  simp [LogState.events, hb, List.flatten]
+                have hbnil : b = [] := by
+                  have : b ++ bs.flatten = [] := by
+                    simpa [hflat] using hempty
+                  exact (List.append_eq_nil_iff.mp this).1
+                exact hb'.1 hbnil
+            have hlastClosed :
+                (closed.getLast hclosedNe).lastTimestamp = flat.lastTimestamp := by
+              have hflatEv : flat.events = (flattenStates closed).events := by
+                have := hflatEq
+                have hflatClosedEv :
+                    (flattenStates (closed ++ [active])).events = (flattenStates closed).events := by
+                  have hev := flatten_events_append closed active
+                  cases hcl : closed with
+                  | nil =>
+                    cases hclosedNe hcl
+                  | cons u us =>
+                    have hev' :
+                        (flattenStates (u :: us ++ [active])).events =
+                          (flattenStates (u :: us)).events ++ active.events := by
+                      simpa [hcl] using hev
+                    rw [hev', ha]
+                    simp
+                simpa [hflatEq] using hflatClosedEv
+              have hneClosedEv : (flattenStates closed).events ≠ [] := by
+                intro hempty
+                have hsplit : closed.dropLast ++ [closed.getLast hclosedNe] = closed :=
+                  (dropLast_append_getLast closed hclosedNe)
+                have hflatClosed :
+                    (flattenStates closed).events =
+                      (flattenStates (closed.dropLast ++ [closed.getLast hclosedNe])).events := by
+                  simp [hsplit]
+                have hlast : (closed.getLast hclosedNe).events = [] := by
+                  have hev := flatten_events_append closed.dropLast (closed.getLast hclosedNe)
+                  cases hd : closed.dropLast with
+                  | nil =>
+                    have : (flattenStates closed).events = (closed.getLast hclosedNe).events := by
+                      simpa [hflatClosed, hd] using hev
+                    simpa [this] using hempty
+                  | cons u us =>
+                    have : (flattenStates closed).events =
+                        (flattenStates (u :: us)).events ++ (closed.getLast hclosedNe).events := by
+                      simpa [hflatClosed, hd] using hev
+                    have happ : (flattenStates (u :: us)).events ++ (closed.getLast hclosedNe).events = [] := by
+                      simpa [this] using hempty
+                    exact (List.append_eq_nil_iff.mp happ).2
+                exact hlastClosedEv hlast
+              have htsFlat :=
+                flatten_lastTimestamp_of_nonempty_active closed.dropLast (closed.getLast hclosedNe)
+                  hlastClosedEv
+              have hsplit : closed.dropLast ++ [closed.getLast hclosedNe] = closed :=
+                dropLast_append_getLast closed hclosedNe
+              have hflatClosed : (flattenStates closed).lastTimestamp =
+                  (closed.getLast hclosedNe).lastTimestamp := by
+                simpa [hsplit] using htsFlat
+              have hflatEvTs : flat.lastTimestamp = (flattenStates closed).lastTimestamp := by
+                simp [LogState.lastTimestamp, hflatEv]
+              simp [hflatEvTs, hflatClosed]
+            have htsNewActive :
+                timestampsOk (closed.getLast hclosedNe).lastTimestamp
+                    (({ active with batches := active.batches ++ [events] } : LogState).events.map
+                      (·.timestamp)) =
+                  true := by
+              have htsEvents : timestampsOk flat.lastTimestamp (events.map (·.timestamp)) = true :=
+                htsEvents
+              have hev :
+                  ({ active with batches := active.batches ++ [events] } : LogState).events =
+                    events := by
+                have hbatches : active.batches.flatten = [] := by
+                  simpa [LogState.events] using ha
+                simp [LogState.events, hbatches]
+              simpa [hlastClosed, hev] using htsEvents
+            have happTs :=
+              timestampChainOk_append_last none closed
+                { active with batches := active.batches ++ [events] } htsClosed hclosedNe
+                htsNewActive hlastClosedEv
+            simpa [hc] using happTs
+          | cons e es =>
+            have hneEv : active.events ≠ [] := by
+              simp [ha]
+            have hlastTs : active.lastTimestamp = flat.lastTimestamp := by
+              have := flatten_lastTimestamp_of_nonempty_active closed active hneEv
+              simpa [hflatEq] using this.symm
+            have htsActive :
+                timestampsOk active.lastTimestamp (events.map (·.timestamp)) = true := by
+              simpa [hlastTs] using htsEvents
+            have hwfA' :=
+              stepAppendBatch_preserves_wellFormed active active' inputs
+                (active_wellFormed_of_batch active (hseq0 active (by simp))
+                  (hok0 active (by simp)))
+                hstepActive
+            have htsAll : timestampsOk none (active'.events.map (·.timestamp)) = true := by
+              have := (wellFormed_seq active' hwfA').2.2
+              simpa [timestampsOk_eq_nondec] using this
+            have hclosedNe : closed ≠ [] := by
+              simp [hc]
+            have htsClosed : timestampChainOk none closed = true := by
+              have hfullTs : timestampChainOk none (closed ++ [active]) = true := htsOld
+              cases hcl : closed with
+              | nil =>
+                cases hclosedNe hcl
+              | cons u us =>
+                simp [timestampChainOk]
+                have := hfullTs
+                simp [hcl, timestampChainOk] at this
+                refine ⟨this.1, ?_⟩
+                cases us with
+                | nil =>
+                  simp [timestampChainOk]
+                | cons v vs =>
+                  have htail :
+                      timestampChainOk (lastTsAfter none u.events) ((v :: vs) ++ [active]) = true := by
+                    simpa using this.2
+                  exact timestampChainOk_drop_last_empty (lastTsAfter none u.events) (v :: vs) active
+                    htail (by simp)
+            have hlastClosedEv : (closed.getLast hclosedNe).events ≠ [] := by
+              have hokLast := hok0 (closed.getLast hclosedNe) (by
+                have : closed.getLast hclosedNe ∈ closed := List.getLast_mem hclosedNe
+                simp [this])
+              have hwfLast :=
+                active_wellFormed_of_batch (closed.getLast hclosedNe)
+                  (hseq0 _ (by
+                    have : closed.getLast hclosedNe ∈ closed := List.getLast_mem hclosedNe
+                    simp [this]))
+                  hokLast
+              have hbne : batchesNonempty (closed.getLast hclosedNe).batches = true := by
+                simp [wellFormed, Bool.and_eq_true] at hwfLast
+                exact hwfLast.1.1.2
+              intro hempty
+              cases hb : (closed.getLast hclosedNe).batches with
+              | nil =>
+                have : closedNonempty closed = false :=
+                  closedNonempty_false_of_last_empty closed hclosedNe hb
+                have hclosedNonempty : closedNonempty closed = true := by
+                  have := hchain0
+                  simp [chainOk, hc] at this
+                  have hdropClosed : (s :: (rest ++ [active])).dropLast = s :: rest := by
+                    simp [List.dropLast]
+                  have : closedNonempty (s :: rest) = true := by
+                    simpa [hdropClosed] using this.1.1.2
+                  simpa [hc] using this
+                simp [this] at hclosedNonempty
+              | cons b bs =>
+                have hb' : batchesNonempty (b :: bs) = true := by
+                  simpa [hb] using hbne
+                simp [batchesNonempty] at hb'
+                have hflat : (closed.getLast hclosedNe).events = b ++ bs.flatten := by
+                  simp [LogState.events, hb, List.flatten]
+                have hbnil : b = [] := by
+                  have : b ++ bs.flatten = [] := by
+                    simpa [hflat] using hempty
+                  exact (List.append_eq_nil_iff.mp this).1
+                exact hb'.1 hbnil
+            have htsPrefix :
+                timestampsOk (closed.getLast hclosedNe).lastTimestamp
+                    (active.events.map (·.timestamp)) = true := by
+              have hfullTs : timestampChainOk none (closed ++ [active]) = true := htsOld
+              exact timestampChainOk_last_event_timestamps none closed active hfullTs hclosedNe
+                hlastClosedEv
+            have htsAppend :
+                timestampsOk (closed.getLast hclosedNe).lastTimestamp
+                    ((({ active with batches := active.batches ++ [events] } : LogState).events).map
+                      (·.timestamp)) =
+                  true := by
+              have hev :
+                  ({ active with batches := active.batches ++ [events] } : LogState).events =
+                    active.events ++ events := by
+                simp [LogState.events, List.flatten_append]
+              have htsEvents : timestampsOk flat.lastTimestamp (events.map (·.timestamp)) = true :=
+                htsEvents
+              have hlastTs : active.lastTimestamp = flat.lastTimestamp := hlastTs
+              have htsOldActive :
+                  timestampsOk (closed.getLast hclosedNe).lastTimestamp
+                      (active.events.map (·.timestamp)) = true := htsPrefix
+              have htsNew : timestampsOk active.lastTimestamp (events.map (·.timestamp)) = true :=
+                htsActive
+              have hlastActive : active.lastTimestamp =
+                  lastTsAfter (closed.getLast hclosedNe).lastTimestamp active.events := by
+                cases hl : active.events.getLast? with
+                | none =>
+                  have : active.events = [] := List.getLast?_eq_none_iff.mp hl
+                  exact (hneEv this).elim
+                | some e =>
+                  simp [LogState.lastTimestamp, lastTsAfter, hl]
+              have htsNew' :
+                  timestampsOk
+                      (lastTsAfter (closed.getLast hclosedNe).lastTimestamp active.events)
+                      (events.map (·.timestamp)) = true := by
+                simpa [hlastActive] using htsNew
+              have hcat :
+                  timestampsOk (closed.getLast hclosedNe).lastTimestamp
+                      ((active.events ++ events).map (·.timestamp)) = true := by
+                have hlastMap :
+                    (active.events.map (·.timestamp)).getLast? =
+                      active.events.getLast?.map (·.timestamp) := by
+                  simp [List.getLast?_map]
+                have hright' :
+                    timestampsOk
+                        (match (active.events.map (·.timestamp)).getLast? with
+                        | some t => some t
+                        | none => (closed.getLast hclosedNe).lastTimestamp)
+                        (events.map (·.timestamp)) = true := by
+                  cases hl : active.events.getLast? with
+                  | none =>
+                    have : active.events = [] := List.getLast?_eq_none_iff.mp hl
+                    exact (hneEv this).elim
+                  | some e =>
+                    have hts' := htsNew'
+                    simp [lastTsAfter, hl] at hts'
+                    simpa [hlastMap, hl] using hts'
+                have happTsOk :=
+                  timestampsOk_append (closed.getLast hclosedNe).lastTimestamp
+                    (active.events.map (·.timestamp)) (events.map (·.timestamp)) htsOldActive hright'
+                simpa [List.map_append] using happTsOk
+              have hmapAppend :
+                  (active.events ++ events).map (·.timestamp) =
+                    active.events.map (·.timestamp) ++ events.map (·.timestamp) := by
+                simp [List.map_append]
+              simpa [hev, hmapAppend] using hcat
+            have happTs :=
+              timestampChainOk_append_last none closed
+                { active with batches := active.batches ++ [events] } htsClosed hclosedNe
+                htsAppend hlastClosedEv
+            simpa [hc] using happTs
+      cases hfull : closed ++ [{ active with batches := active.batches ++ [events] }] with
+      | nil =>
+        simp at hfull
+      | cons u us =>
+        have hold : chainOk (closed ++ [active]) = true := hchain0
+        cases hprev : closed ++ [active] with
+        | nil =>
+          cases hne0 hprev
+        | cons t ts =>
+          simp [chainOk, hprev] at hold
+          have hdropU : (u :: us).dropLast = (t :: ts).dropLast := by
+            simpa [hfull, hprev] using hdrop
+          have hseqU : seqChainOk (some 1) (u :: us) = true := by
+            have : seqChainOk (some 1) (closed ++ [{ active with batches := active.batches ++ [events] }]) =
+                seqChainOk (some 1) (closed ++ [active]) := hseqSame
+            have hseqPrev : seqChainOk (some 1) (closed ++ [active]) = true := by
+              simpa [hprev] using hold.1.2
+            have hseqEq := this
+            simpa [hfull, hprev] using hseqEq.trans hseqPrev
+          have htsU : timestampChainOk none (u :: us) = true := by
+            simpa [hfull] using htsNew
+          have hclosedU : closedNonempty (u :: us).dropLast = true := by
+            simpa [hdropU] using hold.1.1.2
+          have hfirstU : u.firstSeq = 1 := by
+            have hheads :
+                ((closed ++ [{ active with batches := active.batches ++ [events] }]).head?).map
+                    (fun s : LogState => s.firstSeq) =
+                  ((closed ++ [active]).head?).map (fun s : LogState => s.firstSeq) := by
+              cases closed <;> simp
+            have hu : some u.firstSeq = some t.firstSeq := by
+              calc
+                some u.firstSeq = ((u :: us).head?).map (fun s : LogState => s.firstSeq) := rfl
+                _ = ((closed ++ [{ active with batches := active.batches ++ [events] }]).head?).map
+                      (fun s : LogState => s.firstSeq) := by
+                  simp [hfull]
+                _ = ((closed ++ [active]).head?).map (fun s : LogState => s.firstSeq) := hheads
+                _ = ((t :: ts).head?).map (fun s : LogState => s.firstSeq) := by
+                  simp [hprev]
+                _ = some t.firstSeq := rfl
+            have : u.firstSeq = t.firstSeq := Option.some.inj hu
+            have ht : t.firstSeq = 1 := by
+              simpa using hold.1.1.1
+            simp [this, ht]
+          simp [chainOk, hfirstU, hclosedU, hseqU, htsU]
     have hfiles :
         segmentFiles log' =
           (closed ++ [{ active with batches := active.batches ++ [events] }]).map encodedFile := by
@@ -2088,7 +3646,8 @@ theorem closed_segment_strict (files : List SegmentFile) (err : LogError)
 theorem open_non_mutating_fails_loudly
     (closed : List SegmentFile) (active : SegmentFile) (err : LogError)
     (hsort : sortSegments (closed ++ [active]) = closed ++ [active])
-    (hclosed : openNamedSegments closed = .ok [])
+    (pref : List OpenSegment)
+    (hclosed : openNamedSegments closed = .ok pref)
     (htorn : streamScan active.bytes = .error err) :
     openSegments (closed ++ [active]) = .error err ∧
       openExisting (closed ++ [active]) = .error err ∧
@@ -2098,7 +3657,7 @@ theorem open_non_mutating_fails_loudly
     simp [decodeNamedSegment, htorn]
   have hy : openNamedSegments [active] = .error err := by
     simp [openNamedSegments, hdec]
-  have hnamed := openNamed_append_error closed [active] [] err hclosed hy
+  have hnamed := openNamed_append_error closed [active] pref err hclosed hy
   have hne : closed ++ [active] ≠ [] := by
     simp
   cases hs : closed ++ [active] with
