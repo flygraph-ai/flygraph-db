@@ -2,9 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCES: [&str; 3] = [
+const SOURCES: [&str; 4] = [
     include_str!("lean/EventLog.lean"),
     include_str!("lean/Index.lean"),
+    include_str!("lean/Segments.lean"),
     include_str!("lean/Trace.lean"),
 ];
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -26,7 +27,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn compile_modules(dir: &Path) {
-    for name in ["EventLog.lean", "Index.lean", "Trace.lean"] {
+    for name in ["EventLog.lean", "Index.lean", "Segments.lean", "Trace.lean"] {
         let src = repo_root().join("tests/lean").join(name);
         let text = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{e:?}"));
         fs::write(dir.join(name), text).unwrap_or_else(|e| panic!("{e:?}"));
@@ -57,6 +58,20 @@ fn compile_modules(dir: &Path) {
         index.status.success(),
         "{}",
         String::from_utf8_lossy(&index.stderr)
+    );
+    let segments = Command::new("lean")
+        .env("LEAN_PATH", dir)
+        .arg("--root")
+        .arg(dir)
+        .arg("-o")
+        .arg(dir.join("Segments.olean"))
+        .arg(dir.join("Segments.lean"))
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        segments.status.success(),
+        "{}",
+        String::from_utf8_lossy(&segments.stderr)
     );
 }
 
@@ -282,7 +297,7 @@ fn theorem_names() -> Vec<String> {
 }
 
 fn assert_standard_axioms(names: &[String]) {
-    let mut source = String::from("import Index\n");
+    let mut source = String::from("import Segments\n");
     for name in names {
         source.push_str(&format!("#print axioms EventLogSpec.{name}\n"));
     }

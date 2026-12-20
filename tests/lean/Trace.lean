@@ -1,4 +1,4 @@
-import Index
+import Segments
 
 namespace EventLogSpec
 
@@ -65,55 +65,85 @@ inductive TraceOp where
   | reopen
   | truncate (k : Nat)
   | repair (k : Nat)
+  | rotate
+  | setMax (n : Nat)
 
-def applyOp (s : LogState) : TraceOp → List String × LogState
+def logicalState (log : SegmentedLog) : Except LogError LogState :=
+  decodeSegments (segmentFiles log)
+
+def renderLog (log : SegmentedLog) : List String :=
+  match logicalState log with
+  | .error e => [renderError e]
+  | .ok s => renderState s
+
+def applyOp (log : SegmentedLog) : TraceOp → List String × SegmentedLog
   | .append ts payload =>
-    match stepAppendBatch s [{ timestamp := ts, payload }] with
-    | .error e => ([renderError e], s)
-    | .ok s' =>
-      match s'.events.getLast? with
-      | some ev => ([s!"ok {ev.seq.toNat}"], s')
-      | none => (["error CorruptBody"], s)
+    match appendSegments log [{ timestamp := ts, payload }] with
+    | .error e => ([renderError e], log)
+    | .ok log' =>
+      match logicalState log' with
+      | .error e => ([renderError e], log)
+      | .ok s =>
+        match s.events.getLast? with
+        | some ev => ([s!"ok {ev.seq.toNat}"], log')
+        | none => (["error CorruptBody"], log)
   | .batch inputs =>
-    match stepAppendBatch s inputs with
-    | .error e => ([renderError e], s)
-    | .ok s' =>
-      let added := s'.events.drop s.events.length
-      (added.map (fun ev => s!"ok {ev.seq.toNat}"), s')
+    match logicalState log with
+    | .error e => ([renderError e], log)
+    | .ok before =>
+      match appendSegments log inputs with
+      | .error e => ([renderError e], log)
+      | .ok log' =>
+        match logicalState log' with
+        | .error e => ([renderError e], log)
+        | .ok after =>
+          let added := after.events.drop before.events.length
+          (added.map (fun ev => s!"ok {ev.seq.toNat}"), log')
   | .readAfter after limit =>
-    match streamReadAfter (encodeSegment s) after limit with
-    | .error e => ([renderError e], s)
-    | .ok rows => (rows.map renderEvent, s)
+    match readAfterSegments (segmentFiles log) after limit with
+    | .error e => ([renderError e], log)
+    | .ok rows => (rows.map renderEvent, log)
   | .iterAll =>
-    match streamScan (encodeSegment s) with
-    | .error e => ([renderError e], s)
-    | .ok (s', _) => (s'.events.map renderEvent, s)
+    match logicalState log with
+    | .error e => ([renderError e], log)
+    | .ok s => (s.events.map renderEvent, log)
   | .reopen =>
-    match streamScan (encodeSegment s) with
-    | .error e => ([renderError e], s)
-    | .ok (s', _) => (["ok reopen"], s')
+    match openSegments (segmentFiles log) with
+    | .error e => ([renderError e], log)
+    | .ok _ => (["ok reopen"], log)
   | .truncate k =>
-    let encoded := encodeSegment s
-    match streamScan (encoded.take k) with
-    | .error e => ([renderError e], s)
-    | .ok (s', _) => (["ok truncate"], s')
+    let trimmed := { log.active with bytes := log.active.bytes.take k }
+    match openSegments (log.closed ++ [trimmed]) with
+    | .error e => ([renderError e], log)
+    | .ok _ => (["ok truncate"], { log with active := trimmed })
   | .repair k =>
-    let encoded := encodeSegment s
-    match repairSegment (encoded.take k) with
-    | .error e => ([renderError e], s)
-    | .ok (s', validLen) =>
-      match buildIndex ((encoded.take k).take validLen) with
-      | .error e => ([renderError e], s)
-      | .ok _ => (["ok repair"], s')
+    let trimmed := { log.active with bytes := log.active.bytes.take k }
+    match repairSegments (log.closed ++ [trimmed]) with
+    | .error e => ([renderError e], log)
+    | .ok (files, _) =>
+      match files.getLast? with
+      | none => (["error CorruptHeader"], log)
+      | some active =>
+        (["ok repair"], { log with closed := files.dropLast, active })
+  | .rotate =>
+    match logicalState log with
+    | .error e => ([renderError e], log)
+    | .ok flat =>
+      match rotate log flat with
+      | .error e => ([renderError e], log)
+      | .ok log' => (["ok rotate"], log')
+  | .setMax n =>
+    (["ok max"], { log with maxSegmentBytes := n })
 
-def traceFrom (s : LogState) : List TraceOp → List String
+def traceFrom (log : SegmentedLog) : List TraceOp → List String
   | [] => ["end"]
   | op :: rest =>
-    let (lines, s') := applyOp s op
-    lines ++ renderState s' ++ traceFrom s' rest
+    let (lines, log') := applyOp log op
+    lines ++ renderLog log' ++ traceFrom log' rest
 
 def trace (ops : List TraceOp) : List String :=
-  renderState emptyState ++ traceFrom emptyState ops
+  let log := emptySegmentedLog defaultMaxSegmentBytes
+  renderLog log ++ traceFrom log ops
 
 def parseNat (s : String) : Option Nat :=
   s.toNat?
@@ -155,6 +185,11 @@ def parseOp (line : String) : Option TraceOp :=
   | ["P", k] =>
     match parseNat k with
     | some n => some (.repair n)
+    | none => none
+  | ["X"] => some .rotate
+  | ["M", n] =>
+    match parseNat n with
+    | some v => some (.setMax v)
     | none => none
   | _ => none
 

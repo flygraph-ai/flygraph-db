@@ -645,3 +645,332 @@ pub fn append_index(idx: &FrameIndex, events: &[Event]) -> FrameIndex {
         },
     }
 }
+
+pub const DEFAULT_MAX_SEGMENT_BYTES: usize = 67_108_864;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentFile {
+    pub file_seq: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenSegment {
+    pub file: SegmentFile,
+    pub state: LogState,
+    pub index: FrameIndex,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentedLog {
+    pub closed: Vec<SegmentFile>,
+    pub active: SegmentFile,
+    pub max_segment_bytes: usize,
+}
+
+pub fn segment_file_name(seq: u64) -> String {
+    format!("{seq:020}.fglog")
+}
+
+pub fn empty_segment_file(first_seq: u64) -> SegmentFile {
+    SegmentFile {
+        file_seq: first_seq,
+        bytes: encode_header(first_seq),
+    }
+}
+
+pub fn empty_segmented_log(max_segment_bytes: usize) -> SegmentedLog {
+    SegmentedLog {
+        closed: Vec::new(),
+        active: empty_segment_file(1),
+        max_segment_bytes,
+    }
+}
+
+pub fn segment_files(log: &SegmentedLog) -> Vec<SegmentFile> {
+    let mut files = log.closed.clone();
+    files.push(log.active.clone());
+    files
+}
+
+fn sort_segments(files: &[SegmentFile]) -> Vec<SegmentFile> {
+    let mut ordered = files.to_vec();
+    ordered.sort_by_key(|f| f.file_seq);
+    ordered
+}
+
+fn decode_named_segment(file: &SegmentFile) -> Result<OpenSegment, LogError> {
+    let (state, index) = stream_scan(&file.bytes)?;
+    if state.first_seq != file.file_seq {
+        return Err(LogError::CorruptHeader);
+    }
+    Ok(OpenSegment {
+        file: file.clone(),
+        state,
+        index,
+    })
+}
+
+fn timestamp_chain_ok(states: &[LogState]) -> bool {
+    let mut last = None;
+    for state in states {
+        let stamps: Vec<i64> = state.events().iter().map(|e| e.timestamp).collect();
+        if !timestamps_ok(last, &stamps) {
+            return false;
+        }
+        last = last_ts_after(last, &state.events());
+    }
+    true
+}
+
+fn seq_chain_ok(states: &[LogState]) -> bool {
+    let mut expected = Some(1u64);
+    for state in states {
+        let Some(want) = expected else {
+            return false;
+        };
+        if state.first_seq != want {
+            return false;
+        }
+        expected = state.next_seq();
+    }
+    true
+}
+
+fn closed_nonempty(states: &[LogState]) -> bool {
+    if states.is_empty() {
+        return true;
+    }
+    states[..states.len() - 1]
+        .iter()
+        .all(|s| !s.batches.is_empty())
+}
+
+fn chain_ok(states: &[LogState]) -> bool {
+    match states.first() {
+        Some(first) => {
+            first.first_seq == 1
+                && closed_nonempty(states)
+                && seq_chain_ok(states)
+                && timestamp_chain_ok(states)
+        }
+        None => false,
+    }
+}
+
+fn chain_error(states: &[LogState]) -> LogError {
+    match states.first() {
+        None => LogError::CorruptHeader,
+        Some(first) if first.first_seq != 1 => LogError::CorruptHeader,
+        Some(_) if !closed_nonempty(states) => LogError::CorruptBody,
+        Some(_) if !seq_chain_ok(states) => LogError::SeqGap,
+        Some(_) if !timestamp_chain_ok(states) => LogError::ClockRewind,
+        Some(_) => LogError::CorruptBody,
+    }
+}
+
+fn flatten_states(states: &[LogState]) -> LogState {
+    match states.first() {
+        None => LogState::empty(),
+        Some(first) => LogState {
+            first_seq: first.first_seq,
+            batches: states.iter().flat_map(|s| s.batches.clone()).collect(),
+        },
+    }
+}
+
+fn open_named_segments(files: &[SegmentFile]) -> Result<Vec<OpenSegment>, LogError> {
+    let mut opened = Vec::new();
+    for file in files {
+        opened.push(decode_named_segment(file)?);
+    }
+    Ok(opened)
+}
+
+pub fn open_segments(files: &[SegmentFile]) -> Result<Vec<OpenSegment>, LogError> {
+    let ordered = sort_segments(files);
+    if ordered.is_empty() {
+        return Err(LogError::CorruptHeader);
+    }
+    let opened = open_named_segments(&ordered)?;
+    let states: Vec<LogState> = opened.iter().map(|s| s.state.clone()).collect();
+    if chain_ok(&states) {
+        Ok(opened)
+    } else {
+        Err(chain_error(&states))
+    }
+}
+
+pub fn decode_segments(files: &[SegmentFile]) -> Result<LogState, LogError> {
+    let opened = open_segments(files)?;
+    let states: Vec<LogState> = opened.iter().map(|s| s.state.clone()).collect();
+    Ok(flatten_states(&states))
+}
+
+fn repair_named_active(file: &SegmentFile) -> Result<(SegmentFile, OpenSegment), LogError> {
+    let (state, valid_len) = repair_segment(&file.bytes)?;
+    if state.first_seq != file.file_seq {
+        return Err(LogError::CorruptHeader);
+    }
+    let trimmed = SegmentFile {
+        file_seq: file.file_seq,
+        bytes: file.bytes[..valid_len].to_vec(),
+    };
+    let opened = decode_named_segment(&trimmed)?;
+    Ok((trimmed, opened))
+}
+
+fn repair_closed(files: &[SegmentFile]) -> Result<Vec<OpenSegment>, LogError> {
+    let mut opened = Vec::new();
+    for file in files {
+        let one = decode_named_segment(file)?;
+        if one.state.batches.is_empty() {
+            return Err(LogError::CorruptBody);
+        }
+        opened.push(one);
+    }
+    Ok(opened)
+}
+
+pub fn repair_segments(
+    files: &[SegmentFile],
+) -> Result<(Vec<SegmentFile>, Vec<OpenSegment>), LogError> {
+    let ordered = sort_segments(files);
+    let Some((active, closed)) = ordered.split_last() else {
+        return Err(LogError::CorruptHeader);
+    };
+    let closed_opened = repair_closed(closed)?;
+    let (trimmed, active_opened) = repair_named_active(active)?;
+    let mut opened = closed_opened;
+    opened.push(active_opened);
+    let states: Vec<LogState> = opened.iter().map(|s| s.state.clone()).collect();
+    if !chain_ok(&states) {
+        return Err(chain_error(&states));
+    }
+    let mut out_files: Vec<SegmentFile> = opened[..opened.len() - 1]
+        .iter()
+        .map(|s| s.file.clone())
+        .collect();
+    out_files.push(trimmed);
+    Ok((out_files, opened))
+}
+
+pub fn find_segment(opened: &[OpenSegment], after: u64) -> usize {
+    opened
+        .iter()
+        .position(|s| after < s.state.last_seq())
+        .unwrap_or(opened.len())
+}
+
+fn read_open_segments(
+    opened: &[OpenSegment],
+    after: u64,
+    limit: usize,
+) -> Result<Vec<Event>, LogError> {
+    let mut out = Vec::new();
+    for segment in opened {
+        if out.len() == limit {
+            break;
+        }
+        let remain = limit - out.len();
+        let rows = indexed_read_after(&segment.file.bytes, &segment.index, after, remain)?;
+        let filled = rows.len() == remain;
+        out.extend(rows);
+        if filled {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+pub fn segmented_read_after(
+    opened: &[OpenSegment],
+    after: u64,
+    limit: usize,
+) -> Result<Vec<Event>, LogError> {
+    if limit == 0 || after == u64::MAX {
+        return Ok(Vec::new());
+    }
+    let start = find_segment(opened, after);
+    read_open_segments(&opened[start..], after, limit)
+}
+
+pub fn read_after_segments(
+    files: &[SegmentFile],
+    after: u64,
+    limit: usize,
+) -> Result<Vec<Event>, LogError> {
+    let opened = open_segments(files)?;
+    segmented_read_after(&opened, after, limit)
+}
+
+fn active_nonempty(log: &SegmentedLog) -> bool {
+    log.active.bytes.len() > HEADER_LEN
+}
+
+fn needs_rotate(log: &SegmentedLog, next_seq: Option<u64>, frame_len: usize) -> bool {
+    active_nonempty(log)
+        && log.active.bytes.len() + frame_len > log.max_segment_bytes
+        && next_seq.is_some()
+}
+
+pub fn rotate(log: &SegmentedLog, active_state: &LogState) -> Result<SegmentedLog, LogError> {
+    if !active_nonempty(log) {
+        return Err(LogError::CorruptBody);
+    }
+    let Some(next) = active_state.next_seq() else {
+        return Err(LogError::SeqGap);
+    };
+    let mut closed = log.closed.clone();
+    closed.push(log.active.clone());
+    Ok(SegmentedLog {
+        closed,
+        active: empty_segment_file(next),
+        max_segment_bytes: log.max_segment_bytes,
+    })
+}
+
+fn append_active_bytes(active: &SegmentFile, events: &[Event]) -> SegmentFile {
+    let mut bytes = active.bytes.clone();
+    bytes.extend_from_slice(&encode_frame(events));
+    SegmentFile {
+        file_seq: active.file_seq,
+        bytes,
+    }
+}
+
+pub fn append_segments(log: &SegmentedLog, inputs: &[Input]) -> Result<SegmentedLog, LogError> {
+    let files = segment_files(log);
+    let flat = decode_segments(&files)?;
+    let _ = step_append_batch(&flat, inputs)?;
+    let Some(next) = flat.next_seq() else {
+        return Err(LogError::SeqGap);
+    };
+    let mut seq = next;
+    let mut events = Vec::new();
+    for (i, input) in inputs.iter().enumerate() {
+        events.push(Event {
+            seq,
+            timestamp: input.timestamp,
+            payload: input.payload.clone(),
+        });
+        if i + 1 < inputs.len() {
+            seq = seq.checked_add(1).ok_or(LogError::SeqGap)?;
+        }
+    }
+    let frame_len = encode_frame(&events).len();
+    if needs_rotate(log, flat.next_seq(), frame_len) {
+        let rotated = rotate(log, &flat)?;
+        Ok(SegmentedLog {
+            closed: rotated.closed,
+            active: append_active_bytes(&rotated.active, &events),
+            max_segment_bytes: rotated.max_segment_bytes,
+        })
+    } else {
+        Ok(SegmentedLog {
+            closed: log.closed.clone(),
+            active: append_active_bytes(&log.active, &events),
+            max_segment_bytes: log.max_segment_bytes,
+        })
+    }
+}

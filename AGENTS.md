@@ -23,7 +23,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
 cargo test
 lean --root tests/lean -o tests/lean/EventLog.olean tests/lean/EventLog.lean
-LEAN_PATH=tests/lean lean --root tests/lean tests/lean/Index.lean
+LEAN_PATH=tests/lean lean --root tests/lean -o tests/lean/Index.olean tests/lean/Index.lean
+LEAN_PATH=tests/lean lean --root tests/lean -o tests/lean/Segments.olean tests/lean/Segments.lean
+LEAN_PATH=tests/lean lean --root tests/lean tests/lean/Trace.lean
 ```
-Lean compiles `tests/lean/EventLog.lean` to `.olean` and `tests/lean/Index.lean` with `LEAN_PATH`. Both commands must exit 0 with no output. Zero comments across the repository.
+Lean compiles `tests/lean/EventLog.lean` to `.olean`, then `Index.lean`, `Segments.lean`, and `Trace.lean` with `LEAN_PATH`. All commands must exit 0 with no output. Zero comments across the repository.
 Default `cargo test` and CI stay lightweight. Heavy benches run locally, not in default test or CI.

@@ -58,7 +58,7 @@ fn lean_bin() -> &'static PathBuf {
         let c_file = dir.join("trace.c");
         let bin = dir.join("trace");
         let lean_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/lean");
-        for name in ["EventLog.lean", "Index.lean", "Trace.lean"] {
+        for name in ["EventLog.lean", "Index.lean", "Segments.lean", "Trace.lean"] {
             let src =
                 std::fs::read_to_string(lean_dir.join(name)).unwrap_or_else(|e| panic!("{e:?}"));
             std::fs::write(dir.join(name), src).unwrap_or_else(|e| panic!("{e:?}"));
@@ -96,6 +96,23 @@ fn lean_bin() -> &'static PathBuf {
             "{}",
             String::from_utf8_lossy(&index.stderr)
         );
+        let segments_c = dir.join("Segments.c");
+        let segments = Command::new("lean")
+            .env("LEAN_PATH", &dir)
+            .arg("--root")
+            .arg(&dir)
+            .arg("-o")
+            .arg(dir.join("Segments.olean"))
+            .arg("-c")
+            .arg(&segments_c)
+            .arg(dir.join("Segments.lean"))
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            segments.status.success(),
+            "{}",
+            String::from_utf8_lossy(&segments.stderr)
+        );
         let compiled = Command::new("lean")
             .env("LEAN_PATH", &dir)
             .arg("--root")
@@ -116,6 +133,7 @@ fn lean_bin() -> &'static PathBuf {
             .arg(&bin)
             .arg(&event_c)
             .arg(&index_c)
+            .arg(&segments_c)
             .arg(&c_file)
             .output()
             .unwrap_or_else(|e| panic!("{e:?}"));
@@ -767,4 +785,40 @@ fn memory_and_disk_max_seq_indexed_reads() {
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(after[0].id.0, u64::MAX);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn segmented_oracle_rotate_and_read() {
+    let mut log = oracle::empty_segmented_log(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    log.max_segment_bytes = 40;
+    log = oracle::append_segments(
+        &log,
+        &[Input {
+            timestamp: 1,
+            payload: b"a".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    log = oracle::append_segments(
+        &log,
+        &[Input {
+            timestamp: 2,
+            payload: b"b".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let files = oracle::segment_files(&log);
+    let decoded = oracle::decode_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(decoded.events().len(), 2);
+    let opened = oracle::open_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(oracle::find_segment(&opened, 1), 1);
+    let rows = oracle::read_after_segments(&files, 0, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rows.len(), 2);
+    let _ = oracle::segmented_read_after(&opened, 0, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    let _ = oracle::segment_file_name(1);
+    let repaired = oracle::repair_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(repaired.0.len(), 2);
+    let flat = oracle::decode_segments(&files).unwrap_or_else(|e| panic!("{e:?}"));
+    let rotated = oracle::rotate(&log, &flat);
+    assert!(rotated.is_err() || rotated.unwrap().closed.len() == 2);
 }
