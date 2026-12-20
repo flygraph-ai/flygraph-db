@@ -22,7 +22,8 @@ cargo check
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
 cargo test
-lean tests/flygraph-db.lean
+lean --root tests/lean -o tests/lean/EventLog.olean tests/lean/EventLog.lean
+LEAN_PATH=tests/lean lean --root tests/lean tests/lean/Index.lean
 ```
-`lean tests/flygraph-db.lean` must exit 0 with no output. Zero comments across the repository.
+Lean compiles `tests/lean/EventLog.lean` to `.olean` and `tests/lean/Index.lean` with `LEAN_PATH`. Both commands must exit 0 with no output. Zero comments across the repository.
 Default `cargo test` and CI stay lightweight. Heavy benches run locally, not in default test or CI.

@@ -55,24 +55,77 @@ fn lean_bin() -> &'static PathBuf {
     BIN.get_or_init(|| {
         let dir = std::env::temp_dir().join("flygraph-db-lean-trace");
         let _ = std::fs::create_dir_all(&dir);
-        let source = dir.join("trace.lean");
         let c_file = dir.join("trace.c");
         let bin = dir.join("trace");
-        let spec = std::fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/flygraph-db.lean"),
-        )
-        .unwrap_or_else(|e| panic!("{e:?}"));
-        let trace = std::fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/flygraph-db-trace.lean"),
-        )
-        .unwrap_or_else(|e| panic!("{e:?}"));
-        std::fs::write(&source, format!("{spec}\n{trace}\n")).unwrap_or_else(|e| panic!("{e:?}"));
+        let lean_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/lean");
+        for name in ["EventLog.lean", "Index.lean", "Trace.lean"] {
+            let src =
+                std::fs::read_to_string(lean_dir.join(name)).unwrap_or_else(|e| panic!("{e:?}"));
+            std::fs::write(dir.join(name), src).unwrap_or_else(|e| panic!("{e:?}"));
+        }
+        let event = Command::new("lean")
+            .arg("--root")
+            .arg(&dir)
+            .arg("-o")
+            .arg(dir.join("EventLog.olean"))
+            .arg(dir.join("EventLog.lean"))
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            event.status.success(),
+            "{}",
+            String::from_utf8_lossy(&event.stderr)
+        );
+        let index = Command::new("lean")
+            .env("LEAN_PATH", &dir)
+            .arg("--root")
+            .arg(&dir)
+            .arg("-o")
+            .arg(dir.join("Index.olean"))
+            .arg(dir.join("Index.lean"))
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            index.status.success(),
+            "{}",
+            String::from_utf8_lossy(&index.stderr)
+        );
+        let event_c = dir.join("EventLog.c");
+        let index_c = dir.join("Index.c");
+        let event_compiled = Command::new("lean")
+            .arg("--root")
+            .arg(&dir)
+            .arg("-c")
+            .arg(&event_c)
+            .arg(dir.join("EventLog.lean"))
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            event_compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&event_compiled.stderr)
+        );
+        let index_compiled = Command::new("lean")
+            .env("LEAN_PATH", &dir)
+            .arg("--root")
+            .arg(&dir)
+            .arg("-c")
+            .arg(&index_c)
+            .arg(dir.join("Index.lean"))
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            index_compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&index_compiled.stderr)
+        );
         let compiled = Command::new("lean")
+            .env("LEAN_PATH", &dir)
             .arg("--root")
             .arg(&dir)
             .arg("-c")
             .arg(&c_file)
-            .arg(&source)
+            .arg(dir.join("Trace.lean"))
             .output()
             .unwrap_or_else(|e| panic!("{e:?}"));
         assert!(
@@ -84,6 +137,8 @@ fn lean_bin() -> &'static PathBuf {
             .arg("-O2")
             .arg("-o")
             .arg(&bin)
+            .arg(&event_c)
+            .arg(&index_c)
             .arg(&c_file)
             .output()
             .unwrap_or_else(|e| panic!("{e:?}"));
@@ -242,15 +297,24 @@ fn apply_oracle(state: &mut LogState, op: &Op) -> Vec<String> {
                 Err(err) => vec![oracle_error(err).into()],
             }
         }
-        Op::ReadAfter { after, limit } => oracle::read_after(state, *after, *limit)
-            .into_iter()
-            .map(|e| format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload)))
-            .collect(),
-        Op::IterAll => state
-            .events()
-            .into_iter()
-            .map(|e| format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload)))
-            .collect(),
+        Op::ReadAfter { after, limit } => {
+            let bytes = oracle::encode_segment(state);
+            oracle::stream_read_after(&bytes, *after, *limit)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+                .into_iter()
+                .map(|e| format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload)))
+                .collect()
+        }
+        Op::IterAll => {
+            let bytes = oracle::encode_segment(state);
+            oracle::stream_scan(&bytes)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+                .0
+                .events()
+                .into_iter()
+                .map(|e| format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload)))
+                .collect()
+        }
     }
 }
 
@@ -374,6 +438,17 @@ fn crc32c_test_vector() {
     assert_eq!(oracle::crc32c(b"123456789"), 0xE306_9283);
 }
 
+fn assert_max_index(max_bytes: &[u8], max_state: &LogState) {
+    let scanned = oracle::stream_scan(max_bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(scanned.0, *max_state);
+    let idx = oracle::build_index(max_bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(idx.entries.len(), 1);
+    assert_eq!(idx.tail.valid_bytes, max_bytes.len());
+    let indexed =
+        oracle::indexed_read_after(max_bytes, &idx, 0, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(indexed, oracle::read_after(max_state, 0, 8));
+}
+
 #[test]
 fn oracle_decode_roundtrip_and_max_bounds() {
     let mut state = LogState::empty();
@@ -400,6 +475,7 @@ fn oracle_decode_roundtrip_and_max_bounds() {
     let max_bytes = oracle::encode_segment(&max_state);
     let reopened = oracle::decode_segment(&max_bytes).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(reopened, max_state);
+    assert_max_index(&max_bytes, &max_state);
     let (repaired, valid_len) =
         oracle::repair_segment(&max_bytes).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(repaired, max_state);
@@ -496,4 +572,53 @@ fn disk_truncate_requires_explicit_repair() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].payload, b"a");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn indexed_scan_matches_c1_and_fails_on_corruption() {
+    let mut state = LogState::empty();
+    state = step_append_batch(
+        &state,
+        &[Input {
+            timestamp: 1,
+            payload: b"a".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    state = step_append_batch(
+        &state,
+        &[Input {
+            timestamp: 2,
+            payload: b"b".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let bytes = oracle::encode_segment(&state);
+    let (scanned, idx) = oracle::stream_scan(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(scanned, state);
+    assert_eq!(idx.entries.len(), 2);
+    assert_eq!(
+        oracle::indexed_read_after(&bytes, &idx, 0, 8).unwrap_or_else(|e| panic!("{e:?}")),
+        oracle::read_after(&state, 0, 8)
+    );
+    assert_eq!(
+        oracle::indexed_read_after(&bytes, &idx, 1, 8).unwrap_or_else(|e| panic!("{e:?}")),
+        oracle::read_after(&state, 1, 8)
+    );
+    let appended = oracle::append_index(
+        &idx,
+        &[Event {
+            seq: 3,
+            timestamp: 3,
+            payload: b"c".to_vec(),
+        }],
+    );
+    assert_eq!(appended.entries.len(), 3);
+    let mut bad = bytes.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    let err = oracle::stream_scan(&bad);
+    assert!(matches!(err, Err(oracle::LogError::CorruptBody)));
+    let read_err = oracle::indexed_read_after(&bad, &idx, 0, 8);
+    assert!(matches!(read_err, Err(oracle::LogError::CorruptBody)));
 }

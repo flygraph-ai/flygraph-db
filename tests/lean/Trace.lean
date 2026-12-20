@@ -1,3 +1,5 @@
+import Index
+
 namespace EventLogSpec
 
 def hexDigit (n : Nat) : Char :=
@@ -79,24 +81,30 @@ def applyOp (s : LogState) : TraceOp → List String × LogState
       let added := s'.events.drop s.events.length
       (added.map (fun ev => s!"ok {ev.seq.toNat}"), s')
   | .readAfter after limit =>
-    let rows := (s.events.filter fun e => after.toNat < e.seq.toNat).take limit
-    (rows.map renderEvent, s)
-  | .iterAll =>
-    (s.events.map renderEvent, s)
-  | .reopen =>
-    match decodeSegment (encodeSegment s) with
+    match streamReadAfter (encodeSegment s) after limit with
     | .error e => ([renderError e], s)
-    | .ok s' => (["ok reopen"], s')
+    | .ok rows => (rows.map renderEvent, s)
+  | .iterAll =>
+    match streamScan (encodeSegment s) with
+    | .error e => ([renderError e], s)
+    | .ok (s', _) => (s'.events.map renderEvent, s)
+  | .reopen =>
+    match streamScan (encodeSegment s) with
+    | .error e => ([renderError e], s)
+    | .ok (s', _) => (["ok reopen"], s')
   | .truncate k =>
     let encoded := encodeSegment s
-    match decodeSegment (encoded.take k) with
+    match streamScan (encoded.take k) with
     | .error e => ([renderError e], s)
-    | .ok s' => (["ok truncate"], s')
+    | .ok (s', _) => (["ok truncate"], s')
   | .repair k =>
     let encoded := encodeSegment s
     match repairSegment (encoded.take k) with
     | .error e => ([renderError e], s)
-    | .ok (s', _) => (["ok repair"], s')
+    | .ok (s', validLen) =>
+      match buildIndex ((encoded.take k).take validLen) with
+      | .error e => ([renderError e], s)
+      | .ok _ => (["ok repair"], s')
 
 def traceFrom (s : LogState) : List TraceOp → List String
   | [] => ["end"]
@@ -177,4 +185,3 @@ def main : IO Unit := do
   let line ← stdin.getLine
   let n := (EventLogSpec.parseNat line.trimAscii.toString).getD 0
   EventLogSpec.runCases stdin n
-
