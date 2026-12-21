@@ -201,7 +201,7 @@ fn render_head(state: &LogState) -> Vec<String> {
 fn run_oracle_script(script: &[&str]) -> Vec<String> {
     let mut log = LogState::empty();
     let mut t0 = 0i64;
-    let mut snapshot: Option<Vec<u8>> = None;
+    let mut snapshot: Option<(u64, Vec<u8>)> = None;
     let mut lines = render_head(&log);
     for line in script {
         let parts: Vec<&str> = line.split(' ').collect();
@@ -247,7 +247,7 @@ fn run_oracle_script(script: &[&str]) -> Vec<String> {
             }
             ["GS"] => {
                 let g = project_graph_state(t0, &log.events());
-                snapshot = Some(encode_graph_state(&g));
+                snapshot = Some((log.last_seq(), encode_graph_state(&g)));
                 lines.push(format!("ok snapshot {}", log.last_seq()));
             }
             ["GQ"] => {
@@ -255,13 +255,12 @@ fn run_oracle_script(script: &[&str]) -> Vec<String> {
             }
             ["GL"] => match &snapshot {
                 None => lines.extend(render_graph(&project_graph_state(t0, &log.events()))),
-                Some(bytes) => match decode_graph_state(bytes) {
+                Some((through, bytes)) => match decode_graph_state(bytes) {
                     None => lines.push("error CorruptSnapshot".into()),
                     Some(g) => {
                         let mut state = g;
-                        let snap_seq = state.last_event_id().saturating_sub(1);
                         for e in log.events() {
-                            if e.seq > snap_seq {
+                            if e.seq > *through {
                                 state = oracle::apply_payload(&state, e.timestamp, &e.payload);
                             }
                         }
