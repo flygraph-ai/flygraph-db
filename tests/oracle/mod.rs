@@ -1173,3 +1173,271 @@ pub fn replay_plan(
         read_after_segments(files, after, flat.events().len()).map_err(SnapshotError::Log)?;
     Ok((loaded, tail))
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderError {
+    ReopenRequired,
+    Log(LogError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaderState {
+    pub closed: Vec<OpenSegment>,
+    pub active: OpenSegment,
+    pub cached_write_offset: usize,
+    pub observed: Vec<Event>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterState {
+    pub closed: Vec<SegmentFile>,
+    pub active_seq: u64,
+    pub cached_write_offset: usize,
+}
+
+pub fn open_writer(store: &SnapshotStore) -> WriterState {
+    WriterState {
+        closed: store.log.closed.clone(),
+        active_seq: store.log.active.file_seq,
+        cached_write_offset: store.log.active.bytes.len(),
+    }
+}
+
+pub fn refresh_writer(
+    writer: &WriterState,
+    store: &SnapshotStore,
+) -> Result<WriterState, ReaderError> {
+    if store.log.active.file_seq == writer.active_seq {
+        if store.log.active.bytes.len() < writer.cached_write_offset {
+            Err(ReaderError::ReopenRequired)
+        } else {
+            Ok(open_writer(store))
+        }
+    } else if writer.closed.len() < store.log.closed.len() {
+        Ok(open_writer(store))
+    } else {
+        Err(ReaderError::Log(LogError::CorruptHeader))
+    }
+}
+
+pub fn reader_opened(reader: &ReaderState) -> Vec<OpenSegment> {
+    let mut opened = reader.closed.clone();
+    opened.push(reader.active.clone());
+    opened
+}
+
+pub fn reader_from_opened(opened: &[OpenSegment]) -> Result<ReaderState, LogError> {
+    let Some(active) = opened.last().cloned() else {
+        return Err(LogError::CorruptHeader);
+    };
+    let closed = opened[..opened.len() - 1].to_vec();
+    let states: Vec<LogState> = opened.iter().map(|s| s.state.clone()).collect();
+    Ok(ReaderState {
+        cached_write_offset: active.file.bytes.len(),
+        observed: flatten_states(&states).events(),
+        closed,
+        active,
+    })
+}
+
+pub fn open_reader(files: &[SegmentFile]) -> Result<ReaderState, LogError> {
+    let opened = open_segments(files)?;
+    reader_from_opened(&opened)
+}
+
+fn is_tmp_name(name: &str) -> bool {
+    name.ends_with(".tmp")
+}
+
+fn is_fglog_name(name: &str) -> bool {
+    name.ends_with(".fglog")
+}
+
+pub fn discover_reader_segments(named: &[(String, Vec<u8>)]) -> Result<Vec<SegmentFile>, LogError> {
+    let mut files = Vec::new();
+    for (name, bytes) in named {
+        if is_tmp_name(name) || !is_fglog_name(name) {
+            continue;
+        }
+        let Some(seq) = parse_reader_segment_name(name) else {
+            return Err(LogError::CorruptHeader);
+        };
+        files.push(SegmentFile {
+            file_seq: seq,
+            bytes: bytes.clone(),
+        });
+    }
+    files.sort_by_key(|f| f.file_seq);
+    Ok(files)
+}
+
+fn parse_reader_segment_name(name: &str) -> Option<u64> {
+    if name.len() != 26 {
+        return None;
+    }
+    let digits = name.get(..20)?;
+    if name.get(20..) != Some(".fglog") {
+        return None;
+    }
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq = digits.parse::<u64>().ok()?;
+    if seq == 0 { None } else { Some(seq) }
+}
+
+pub fn log_named(store: &SnapshotStore, extras: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    let mut named: Vec<(String, Vec<u8>)> = segment_files(&store.log)
+        .into_iter()
+        .map(|f| (segment_file_name(f.file_seq), f.bytes))
+        .collect();
+    named.extend(extras.iter().cloned());
+    named
+}
+
+pub fn open_reader_disk(
+    store: &SnapshotStore,
+    extras: &[(String, Vec<u8>)],
+) -> Result<ReaderState, LogError> {
+    let files = discover_reader_segments(&log_named(store, extras))?;
+    open_reader(&files)
+}
+
+fn scan_tail_frames(
+    opened: &OpenSegment,
+    bytes: &[u8],
+) -> Result<(Vec<Vec<Event>>, Vec<FrameEntry>), LogError> {
+    let valid = opened.index.tail.valid_bytes;
+    if bytes.len() < valid {
+        return Err(LogError::CorruptBody);
+    }
+    if bytes.get(..valid) != Some(opened.file.bytes.as_slice()) {
+        return Err(LogError::CorruptBody);
+    }
+    let rest = &bytes[valid..];
+    let mut expected = opened.index.tail.next_seq;
+    let mut last_ts = opened.index.tail.last_ts;
+    let mut batches = Vec::new();
+    let mut entries = Vec::new();
+    let mut offset = valid;
+    let mut cursor = rest;
+    loop {
+        match read_frame(expected, last_ts, cursor) {
+            FrameRead::Eof => break,
+            FrameRead::Torn => return Err(LogError::CorruptBody),
+            FrameRead::Bad(err) => return Err(err),
+            FrameRead::Got(events, next) => {
+                let consumed = cursor.len() - next.len();
+                entries.push(mk_entry(&events, offset, consumed));
+                expected = next_seq_after(&events);
+                last_ts = last_ts_after(last_ts, &events);
+                offset += consumed;
+                batches.push(events);
+                cursor = next;
+            }
+        }
+    }
+    Ok((batches, entries))
+}
+
+pub fn append_scan(opened: &OpenSegment, bytes: &[u8]) -> Result<OpenSegment, LogError> {
+    let (batches, entries) = scan_tail_frames(opened, bytes)?;
+    let mut state_batches = opened.state.batches.clone();
+    state_batches.extend(batches);
+    let state = LogState {
+        first_seq: opened.state.first_seq,
+        batches: state_batches,
+    };
+    let mut index_entries = opened.index.entries.clone();
+    index_entries.extend(entries);
+    Ok(OpenSegment {
+        file: SegmentFile {
+            file_seq: opened.file.file_seq,
+            bytes: bytes.to_vec(),
+        },
+        index: FrameIndex {
+            first_seq: opened.index.first_seq,
+            entries: index_entries,
+            tail: index_tail(opened.state.first_seq, &state.batches, bytes.len()),
+        },
+        state,
+    })
+}
+
+fn closed_files_match(cached: &[OpenSegment], files: &[SegmentFile]) -> bool {
+    if files.len() < cached.len() {
+        return false;
+    }
+    cached
+        .iter()
+        .zip(files.iter())
+        .all(|(opened, file)| opened.file == *file)
+}
+
+pub fn refresh_reader(
+    reader: &ReaderState,
+    files: &[SegmentFile],
+) -> Result<ReaderState, ReaderError> {
+    let mut ordered = files.to_vec();
+    ordered.sort_by_key(|f| f.file_seq);
+    if ordered.len() < reader.closed.len() + 1 {
+        return Err(ReaderError::Log(LogError::CorruptHeader));
+    }
+    if !closed_files_match(&reader.closed, &ordered) {
+        return Err(ReaderError::Log(LogError::CorruptBody));
+    }
+    let current = &ordered[reader.closed.len()];
+    let newer = &ordered[reader.closed.len() + 1..];
+    if current.file_seq != reader.active.file.file_seq {
+        return Err(ReaderError::Log(LogError::CorruptHeader));
+    }
+    if current.bytes.len() < reader.cached_write_offset {
+        return Err(ReaderError::ReopenRequired);
+    }
+    let scanned = append_scan(&reader.active, &current.bytes).map_err(ReaderError::Log)?;
+    let mut opened = reader.closed.clone();
+    opened.push(scanned);
+    if !newer.is_empty() {
+        for file in newer {
+            opened.push(decode_named_segment(file).map_err(ReaderError::Log)?);
+        }
+        let states: Vec<LogState> = opened.iter().map(|s| s.state.clone()).collect();
+        if !chain_ok(&states) {
+            return Err(ReaderError::Log(chain_error(&states)));
+        }
+    }
+    reader_from_opened(&opened).map_err(ReaderError::Log)
+}
+
+pub fn refresh_reader_disk(
+    reader: &ReaderState,
+    store: &SnapshotStore,
+    extras: &[(String, Vec<u8>)],
+) -> Result<ReaderState, ReaderError> {
+    let files = discover_reader_segments(&log_named(store, extras)).map_err(ReaderError::Log)?;
+    refresh_reader(reader, &files)
+}
+
+pub fn reader_read_after(
+    reader: &ReaderState,
+    after: u64,
+    limit: usize,
+) -> Result<Vec<Event>, LogError> {
+    segmented_read_after(&reader_opened(reader), after, limit)
+}
+
+pub fn reader_load_snapshot(
+    reader: &ReaderState,
+    snap_bytes: Option<&[u8]>,
+) -> Result<(Option<Snapshot>, Vec<Event>), SnapshotError> {
+    let states: Vec<LogState> = reader_opened(reader)
+        .iter()
+        .map(|s| s.state.clone())
+        .collect();
+    let flat = flatten_states(&states);
+    let loaded = load_snapshot(snap_bytes, flat.last_seq())?;
+    let after = loaded.as_ref().map(|s| s.through_seq).unwrap_or(0);
+    let tail =
+        reader_read_after(reader, after, reader.observed.len()).map_err(SnapshotError::Log)?;
+    Ok((loaded, tail))
+}

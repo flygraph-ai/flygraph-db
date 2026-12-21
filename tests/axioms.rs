@@ -2,11 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCES: [&str; 5] = [
+const SOURCES: [&str; 6] = [
     include_str!("lean/EventLog.lean"),
     include_str!("lean/Index.lean"),
     include_str!("lean/Segments.lean"),
     include_str!("lean/Snapshot.lean"),
+    include_str!("lean/Reader.lean"),
     include_str!("lean/Trace.lean"),
 ];
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -33,67 +34,42 @@ fn compile_modules(dir: &Path) {
         "Index.lean",
         "Segments.lean",
         "Snapshot.lean",
+        "Reader.lean",
         "Trace.lean",
     ] {
         let src = repo_root().join("tests/lean").join(name);
         let text = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{e:?}"));
         fs::write(dir.join(name), text).unwrap_or_else(|e| panic!("{e:?}"));
     }
-    let event = Command::new("lean")
-        .arg("--root")
-        .arg(dir)
-        .arg("-o")
-        .arg(dir.join("EventLog.olean"))
-        .arg(dir.join("EventLog.lean"))
-        .output()
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        event.status.success(),
-        "{}",
-        String::from_utf8_lossy(&event.stderr)
-    );
-    let index = Command::new("lean")
-        .env("LEAN_PATH", dir)
-        .arg("--root")
-        .arg(dir)
-        .arg("-o")
-        .arg(dir.join("Index.olean"))
-        .arg(dir.join("Index.lean"))
-        .output()
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        index.status.success(),
-        "{}",
-        String::from_utf8_lossy(&index.stderr)
-    );
-    let segments = Command::new("lean")
-        .env("LEAN_PATH", dir)
-        .arg("--root")
-        .arg(dir)
-        .arg("-o")
-        .arg(dir.join("Segments.olean"))
-        .arg(dir.join("Segments.lean"))
-        .output()
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        segments.status.success(),
-        "{}",
-        String::from_utf8_lossy(&segments.stderr)
-    );
-    let snapshot = Command::new("lean")
-        .env("LEAN_PATH", dir)
-        .arg("--root")
-        .arg(dir)
-        .arg("-o")
-        .arg(dir.join("Snapshot.olean"))
-        .arg(dir.join("Snapshot.lean"))
-        .output()
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        snapshot.status.success(),
-        "{}",
-        String::from_utf8_lossy(&snapshot.stderr)
-    );
+    for (idx, name) in [
+        "EventLog.lean",
+        "Index.lean",
+        "Segments.lean",
+        "Snapshot.lean",
+        "Reader.lean",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stem = name.trim_end_matches(".lean");
+        let mut cmd = Command::new("lean");
+        if idx > 0 {
+            cmd.env("LEAN_PATH", dir);
+        }
+        let output = cmd
+            .arg("--root")
+            .arg(dir)
+            .arg("-o")
+            .arg(dir.join(format!("{stem}.olean")))
+            .arg(dir.join(name))
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 fn run_lean(source: String) -> Vec<String> {
@@ -318,7 +294,7 @@ fn theorem_names() -> Vec<String> {
 }
 
 fn assert_standard_axioms(names: &[String]) {
-    let mut source = String::from("import Snapshot\n");
+    let mut source = String::from("import Reader\n");
     for name in names {
         source.push_str(&format!("#print axioms EventLogSpec.{name}\n"));
     }

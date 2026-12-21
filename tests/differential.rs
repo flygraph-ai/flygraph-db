@@ -63,6 +63,7 @@ fn lean_bin() -> &'static PathBuf {
             "Index.lean",
             "Segments.lean",
             "Snapshot.lean",
+            "Reader.lean",
             "Trace.lean",
         ] {
             let src =
@@ -136,6 +137,23 @@ fn lean_bin() -> &'static PathBuf {
             "{}",
             String::from_utf8_lossy(&snapshot.stderr)
         );
+        let reader_c = dir.join("Reader.c");
+        let reader = Command::new("lean")
+            .env("LEAN_PATH", &dir)
+            .arg("--root")
+            .arg(&dir)
+            .arg("-o")
+            .arg(dir.join("Reader.olean"))
+            .arg("-c")
+            .arg(&reader_c)
+            .arg(dir.join("Reader.lean"))
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            reader.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reader.stderr)
+        );
         let compiled = Command::new("lean")
             .env("LEAN_PATH", &dir)
             .arg("--root")
@@ -158,6 +176,7 @@ fn lean_bin() -> &'static PathBuf {
             .arg(&index_c)
             .arg(&segments_c)
             .arg(&snapshot_c)
+            .arg(&reader_c)
             .arg(&c_file)
             .output()
             .unwrap_or_else(|e| panic!("{e:?}"));
@@ -1814,5 +1833,329 @@ proptest! {
     #[test]
     fn snapshot_eventlog_proptest_fold(seed in 1u64..1_000) {
         drive_snapshot_fold(40, seed);
+    }
+}
+
+fn reader_slot<'a>(
+    readers: &'a [Option<oracle::ReaderState>],
+    idx: &str,
+) -> Option<&'a oracle::ReaderState> {
+    let i: usize = idx.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    readers.get(i).and_then(|r| r.as_ref())
+}
+
+fn apply_reader_open(
+    store: &oracle::SnapshotStore,
+    extras: &[(String, Vec<u8>)],
+    readers: &mut Vec<Option<oracle::ReaderState>>,
+    idx: &str,
+) -> Vec<String> {
+    let i: usize = idx.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    match oracle::open_reader_disk(store, extras) {
+        Ok(reader) => {
+            if readers.len() <= i {
+                readers.resize(i + 1, None);
+            }
+            let last = oracle::decode_segments(&oracle::segment_files(&store.log))
+                .map(|s| s.last_seq())
+                .unwrap_or(0);
+            let n = reader.observed.len();
+            readers[i] = Some(reader);
+            vec![format!("ok reader {i} {last} {n}")]
+        }
+        Err(err) => vec![oracle_error(err).to_string()],
+    }
+}
+
+fn apply_reader_refresh(
+    store: &oracle::SnapshotStore,
+    extras: &[(String, Vec<u8>)],
+    readers: &mut [Option<oracle::ReaderState>],
+    idx: &str,
+) -> Vec<String> {
+    let i: usize = idx.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    let Some(reader) = readers.get(i).and_then(|r| r.clone()) else {
+        return vec!["error CorruptHeader".into()];
+    };
+    match oracle::refresh_reader_disk(&reader, store, extras) {
+        Ok(next) => {
+            let last = next
+                .observed
+                .last()
+                .map(|e| e.seq)
+                .unwrap_or_else(|| next.active.state.last_seq());
+            let n = next.observed.len();
+            readers[i] = Some(next);
+            vec![format!("ok refresh {i} {last} {n}")]
+        }
+        Err(oracle::ReaderError::ReopenRequired) => vec!["error ReopenRequired".into()],
+        Err(oracle::ReaderError::Log(err)) => vec![oracle_error(err).to_string()],
+    }
+}
+
+fn render_reader_rows(rows: Vec<oracle::Event>) -> Vec<String> {
+    rows.into_iter()
+        .map(|e| format!("event {} {} {}", e.seq, e.timestamp, hex_encode(&e.payload)))
+        .collect()
+}
+
+fn apply_reader_read(
+    readers: &[Option<oracle::ReaderState>],
+    idx: &str,
+    after: &str,
+    limit: &str,
+) -> Vec<String> {
+    match reader_slot(readers, idx) {
+        None => vec!["error CorruptHeader".into()],
+        Some(reader) => match oracle::reader_read_after(
+            reader,
+            after.parse().unwrap_or_else(|e| panic!("{e:?}")),
+            limit.parse().unwrap_or_else(|e| panic!("{e:?}")),
+        ) {
+            Ok(rows) => render_reader_rows(rows),
+            Err(err) => vec![oracle_error(err).to_string()],
+        },
+    }
+}
+
+fn apply_reader_load(
+    store: &oracle::SnapshotStore,
+    readers: &[Option<oracle::ReaderState>],
+    idx: &str,
+) -> Vec<String> {
+    match reader_slot(readers, idx) {
+        None => vec!["error CorruptHeader".into()],
+        Some(reader) => match oracle::reader_load_snapshot(reader, store.snapshot.as_deref()) {
+            Ok((None, tail)) => {
+                let mut lines = vec!["ok none".into()];
+                lines.extend(render_reader_rows(tail));
+                lines
+            }
+            Ok((Some(snap), tail)) => {
+                let mut lines = vec![format!(
+                    "snapshot {} {}",
+                    snap.through_seq,
+                    hex_encode(&snap.payload)
+                )];
+                lines.extend(render_reader_rows(tail));
+                lines
+            }
+            Err(err) => vec![snapshot_error(err)],
+        },
+    }
+}
+
+fn apply_reader_line(
+    store: &mut oracle::SnapshotStore,
+    extras: &mut Vec<(String, Vec<u8>)>,
+    readers: &mut Vec<Option<oracle::ReaderState>>,
+    line: &str,
+) -> Vec<String> {
+    let parts: Vec<&str> = line.split(' ').collect();
+    match parts.as_slice() {
+        ["RO", idx] => apply_reader_open(store, extras, readers, idx),
+        ["RF", idx] => apply_reader_refresh(store, extras, readers, idx),
+        ["RR", idx, after, limit] => apply_reader_read(readers, idx, after, limit),
+        ["RL", idx] => apply_reader_load(store, readers, idx),
+        ["TF", name, hex] => {
+            extras.push(((*name).to_string(), parse_hex_payload(hex)));
+            vec!["ok extra".into()]
+        }
+        _ => apply_snapshot_line(store, line),
+    }
+}
+
+fn run_reader_oracle(script: &[&str]) -> Vec<String> {
+    let mut store = oracle::empty_snapshot_store(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    let mut extras = Vec::new();
+    let mut readers = Vec::new();
+    let mut lines = render_segmented(&store.log);
+    for line in script {
+        lines.extend(apply_reader_line(
+            &mut store,
+            &mut extras,
+            &mut readers,
+            line,
+        ));
+        lines.extend(render_segmented(&store.log));
+    }
+    lines.push("end".into());
+    lines
+}
+
+#[test]
+fn reader_oracle_open_refresh_and_tmp() {
+    let mut store = oracle::empty_snapshot_store(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    store.log = oracle::append_segments(
+        &store.log,
+        &[Input {
+            timestamp: 1,
+            payload: b"a".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let reader = oracle::open_reader_disk(&store, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(reader.observed.len(), 1);
+    store.log = oracle::append_segments(
+        &store.log,
+        &[Input {
+            timestamp: 2,
+            payload: b"b".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let refreshed =
+        oracle::refresh_reader_disk(&reader, &store, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(refreshed.observed.len(), 2);
+    let extras = vec![("00000000000000000001.fglog.tmp".into(), vec![1, 2, 3])];
+    let ignored = oracle::open_reader_disk(&store, &extras).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(ignored.observed.len(), 2);
+    let rows = oracle::reader_read_after(&refreshed, 0, 8).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn writer_oracle_refresh_fails_on_shrink() {
+    let mut store = oracle::empty_snapshot_store(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    store.log = oracle::append_segments(
+        &store.log,
+        &[Input {
+            timestamp: 1,
+            payload: b"a".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let writer = oracle::open_writer(&store);
+    store.log.active.bytes.truncate(32);
+    let err = oracle::refresh_writer(&writer, &store);
+    assert!(matches!(err, Err(oracle::ReaderError::ReopenRequired)));
+}
+
+#[test]
+fn reader_oracle_refresh_fails_on_shrink() {
+    let mut store = oracle::empty_snapshot_store(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    store.log = oracle::append_segments(
+        &store.log,
+        &[Input {
+            timestamp: 1,
+            payload: b"a".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let reader = oracle::open_reader_disk(&store, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    store.log.active.bytes.truncate(32);
+    let err = oracle::refresh_reader_disk(&reader, &store, &[]);
+    assert!(matches!(err, Err(oracle::ReaderError::ReopenRequired)));
+}
+
+#[test]
+fn reader_lean_oracle_refresh_rotate_snapshot() {
+    let script = [
+        "A 1 61",
+        "RO 0",
+        "A 2 62",
+        "RF 0",
+        "RR 0 0 8",
+        "S 1 61",
+        "RL 0",
+        "M 40",
+        "A 3 63",
+        "A 4 64",
+        "RF 0",
+        "RR 0 1 8",
+        "TF 00000000000000000001.fglog.tmp 00",
+        "RF 0",
+        "P 32",
+        "RF 0",
+    ];
+    let lean_lines = run_lean(&lean_script(&script));
+    let oracle_lines = run_reader_oracle(&script);
+    assert_eq!(lean_lines, oracle_lines);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+    #[test]
+    fn reader_proptest_refresh_matches_open(seed in 1u64..1_000) {
+        let mut rng = XorShift64::new(seed);
+        let mut log = oracle::empty_segmented_log(40);
+        let n = 1 + (rng.next() % 4) as usize;
+        for i in 0..n {
+            log = oracle::append_segments(
+                &log,
+                &[Input {
+                    timestamp: (i as i64) + 1,
+                    payload: vec![rng.next() as u8],
+                }],
+            )
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        }
+        let store = oracle::SnapshotStore {
+            log: log.clone(),
+            snapshot: None,
+            tmp: None,
+        };
+        let reader = oracle::open_reader_disk(&store, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        log = oracle::append_segments(
+            &log,
+            &[Input {
+                timestamp: (n as i64) + 1,
+                payload: vec![rng.next() as u8],
+            }],
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let store = oracle::SnapshotStore {
+            log,
+            snapshot: None,
+            tmp: None,
+        };
+        let refreshed =
+            oracle::refresh_reader_disk(&reader, &store, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let fresh = oracle::open_reader_disk(&store, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        prop_assert_eq!(refreshed.observed, fresh.observed);
+        prop_assert_eq!(refreshed.cached_write_offset, fresh.cached_write_offset);
+        prop_assert!(refreshed.closed.len() >= reader.closed.len());
+        prop_assert_eq!(
+            refreshed.closed[..reader.closed.len()]
+                .iter()
+                .map(|s| s.file.clone())
+                .collect::<Vec<_>>(),
+            reader
+                .closed
+                .iter()
+                .map(|s| s.file.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn reader_proptest_lean_oracle_scripts(seed in 1u64..200) {
+        let mut rng = XorShift64::new(seed);
+        let mut script = Vec::new();
+        let n = 4 + (rng.next() % 5) as usize;
+        script.push("RO 0".to_string());
+        script.push("RO 1".to_string());
+        let mut ts = 1i64;
+        for _ in 0..n {
+            match rng.next() % 8 {
+                0 => {
+                    script.push(format!("A {ts} {:02x}", rng.next() as u8));
+                    ts += 1;
+                }
+                1 => script.push("RF 0".into()),
+                2 => script.push("RF 1".into()),
+                3 => script.push("RR 0 0 8".into()),
+                4 => script.push("RL 0".into()),
+                5 => script.push("S 0 -".into()),
+                6 => script.push("TF 00000000000000000001.fglog.tmp 00".into()),
+                _ => script.push("M 40".into()),
+            }
+        }
+        script.push("RF 0".into());
+        script.push("RR 1 0 8".into());
+        let lines: Vec<&str> = script.iter().map(String::as_str).collect();
+        let lean_lines = run_lean(&lean_script(&lines));
+        let oracle_lines = run_reader_oracle(&lines);
+        prop_assert_eq!(lean_lines, oracle_lines);
     }
 }

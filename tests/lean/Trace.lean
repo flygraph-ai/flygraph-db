@@ -1,4 +1,4 @@
-import Snapshot
+import Reader
 
 namespace EventLogSpec
 
@@ -29,6 +29,11 @@ def renderError : LogError → String
 def renderSnapshotError : SnapshotError → String
   | .corruptSnapshot => "error CorruptSnapshot"
   | .log err => renderError err
+
+def renderReaderError : ReaderError → String
+  | .reopenRequired => "error ReopenRequired"
+  | .log err => renderError err
+  | .snapshot err => renderSnapshotError err
 
 def renderTs : Option Int64 → String
   | none => "none"
@@ -74,6 +79,11 @@ inductive TraceOp where
   | saveSnapshot (throughSeq : UInt64) (payload : Bytes)
   | loadSnapshot
   | corruptSnapshot (k : Nat)
+  | openReader (idx : Nat)
+  | refreshReader (idx : Nat)
+  | readerReadAfter (idx : Nat) (after : UInt64) (limit : Nat)
+  | readerLoadSnapshot (idx : Nat)
+  | putExtra (name : String) (bytes : Bytes)
 
 def logicalState (log : SegmentedLog) : Except LogError LogState :=
   decodeSegments (segmentFiles log)
@@ -86,7 +96,10 @@ def renderLog (log : SegmentedLog) : List String :=
 def renderStore (store : SnapshotStore) : List String :=
   renderLog store.log
 
-def applyOp (store : SnapshotStore) : TraceOp → List String × SnapshotStore
+def worldOf (store : SnapshotStore) : HandleWorld :=
+  { store, extras := [], readers := [], writer := some (openWriter store) }
+
+def applyStoreOp (store : SnapshotStore) : TraceOp → List String × SnapshotStore
   | .append ts payload =>
     match appendSegments store.log [{ timestamp := ts, payload }] with
     | .error e => ([renderError e], store)
@@ -166,16 +179,58 @@ def applyOp (store : SnapshotStore) : TraceOp → List String × SnapshotStore
     match store.snapshot with
     | none => (["error CorruptSnapshot"], store)
     | some bs => (["ok corrupt"], { store with snapshot := some (bs.take k) })
+  | _ => ([], store)
 
-def traceFrom (store : SnapshotStore) : List TraceOp → List String
+def applyOp (world : HandleWorld) : TraceOp → List String × HandleWorld
+  | .openReader idx =>
+    match applyOpenReader world idx with
+    | .error err => ([renderReaderError err], world)
+    | .ok world' =>
+      match getReader world'.readers idx with
+      | none => (["error CorruptHeader"], world)
+      | some reader =>
+        ([s!"ok reader {idx} { (readerLogState reader).lastSeq.toNat } {reader.observed.length}"],
+          world')
+  | .refreshReader idx =>
+    match applyRefreshReader world idx with
+    | .error err => ([renderReaderError err], world)
+    | .ok world' =>
+      match getReader world'.readers idx with
+      | none => (["error CorruptHeader"], world)
+      | some reader =>
+        ([s!"ok refresh {idx} { (readerLogState reader).lastSeq.toNat } {reader.observed.length}"],
+          world')
+  | .readerReadAfter idx after limit =>
+    match getReader world.readers idx with
+    | none => (["error CorruptHeader"], world)
+    | some reader =>
+      match readerReadAfter reader after limit with
+      | .error e => ([renderError e], world)
+      | .ok rows => (rows.map renderEvent, world)
+  | .readerLoadSnapshot idx =>
+    match getReader world.readers idx with
+    | none => (["error CorruptHeader"], world)
+    | some reader =>
+      match readerLoadSnapshot reader world.store.snapshot with
+      | .error err => ([renderSnapshotError err], world)
+      | .ok (none, tail) => ("ok none" :: tail.map renderEvent, world)
+      | .ok (some snap, tail) =>
+        (s!"snapshot {snap.throughSeq.toNat} {bytesHex snap.payload}" :: tail.map renderEvent, world)
+  | .putExtra name bytes =>
+    (["ok extra"], { world with extras := world.extras ++ [(name, bytes)] })
+  | op =>
+    let (lines, store') := applyStoreOp world.store op
+    (lines, { world with store := store' })
+
+def traceFrom (world : HandleWorld) : List TraceOp → List String
   | [] => ["end"]
   | op :: rest =>
-    let (lines, store') := applyOp store op
-    lines ++ renderStore store' ++ traceFrom store' rest
+    let (lines, world') := applyOp world op
+    lines ++ renderStore world'.store ++ traceFrom world' rest
 
 def trace (ops : List TraceOp) : List String :=
-  let store := emptySnapshotStore defaultMaxSegmentBytes
-  renderStore store ++ traceFrom store ops
+  let world := worldOf (emptySnapshotStore defaultMaxSegmentBytes)
+  renderStore world.store ++ traceFrom world ops
 
 def parseNat (s : String) : Option Nat :=
   s.toNat?
@@ -231,6 +286,26 @@ def parseOp (line : String) : Option TraceOp :=
   | ["C", k] =>
     match parseNat k with
     | some n => some (.corruptSnapshot n)
+    | none => none
+  | ["RO", idx] =>
+    match parseNat idx with
+    | some n => some (.openReader n)
+    | none => none
+  | ["RF", idx] =>
+    match parseNat idx with
+    | some n => some (.refreshReader n)
+    | none => none
+  | ["RR", idx, after, limit] =>
+    match parseNat idx, parseNat after, parseNat limit with
+    | some i, some a, some l => some (.readerReadAfter i (UInt64.ofNat a) l)
+    | _, _, _ => none
+  | ["RL", idx] =>
+    match parseNat idx with
+    | some n => some (.readerLoadSnapshot n)
+    | none => none
+  | ["TF", name, hex] =>
+    match parseHexBytes hex.toList with
+    | some bytes => some (.putExtra name bytes)
     | none => none
   | _ => none
 
