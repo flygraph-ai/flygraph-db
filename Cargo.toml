@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/flygraph-db-graph"]
+
 [package]
 name = "flygraph-db"
 version = "0.1.0"

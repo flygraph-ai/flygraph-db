@@ -25,13 +25,13 @@ jobs:
           elan default "$toolchain"
           lean --version
       - name: cargo check
-        run: cargo check --locked
+        run: cargo check --workspace --locked
       - name: cargo fmt
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: cargo clippy
-        run: cargo clippy --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
       - name: cargo test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: cargo bench no-run
         run: cargo bench --locked --no-run
       - name: lean model
