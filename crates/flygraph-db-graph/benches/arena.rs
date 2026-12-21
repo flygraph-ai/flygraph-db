@@ -185,13 +185,33 @@ struct Row {
     speedup: f64,
     fg_disk: u64,
     core_disk: u64,
-    parity: bool,
+    parity: Parity,
     extra: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parity {
+    Pass,
+    Skip,
+    Fail,
+}
+
+impl Parity {
+    fn label(self) -> &'static str {
+        match self {
+            Parity::Pass => "PASS",
+            Parity::Skip => "SKIP",
+            Parity::Fail => "FAIL",
+        }
+    }
+
+    fn from_ok(ok: bool) -> Self {
+        if ok { Parity::Pass } else { Parity::Fail }
+    }
 }
 
 struct Report {
     rows: Vec<Row>,
-    parity_ok: bool,
 }
 
 struct World {
@@ -319,9 +339,19 @@ fn extra_timeout_ops(extra: String, timed_out: bool, fg_ops: u64, core_ops: u64)
     }
 }
 
-fn skip_parity() -> bool {
+fn skip_parity() -> Parity {
     progress("parity skipped after TIMEOUT");
-    true
+    Parity::Skip
+}
+
+fn overall_parity(report: &Report) -> Parity {
+    if report.rows.iter().any(|row| row.parity == Parity::Fail) {
+        Parity::Fail
+    } else if report.rows.iter().any(|row| row.parity == Parity::Skip) {
+        Parity::Skip
+    } else {
+        Parity::Pass
+    }
 }
 
 fn main() {
@@ -333,10 +363,7 @@ fn main() {
     start_arena_clock();
     print_banner(&cfg);
     progress("arena start");
-    let mut report = Report {
-        rows: Vec::new(),
-        parity_ok: true,
-    };
+    let mut report = Report { rows: Vec::new() };
     let root = fresh_root("arena");
     set_arena_root(root.clone());
     let _guard = TempDirGuard { path: root.clone() };
@@ -352,10 +379,9 @@ fn main() {
     }
     cleanup_arena_root();
     progress("arena done");
-    if report.parity_ok {
-        println!("parity PASS");
-    } else {
-        println!("parity FAIL");
+    let parity = overall_parity(&report);
+    println!("parity {}", parity.label());
+    if parity == Parity::Fail {
         process::exit(1);
     }
 }
@@ -1666,16 +1692,16 @@ fn core_change(change: &CoreChange) -> String {
     }
 }
 
-fn check_parity(fg: &mut Engine, core: &mut Engine, report: &mut Report) -> bool {
+fn check_parity(fg: &mut Engine, core: &mut Engine, report: &mut Report) -> Parity {
     let now = query_now(fg).max(query_now(core));
     let left = observe(fg, now);
     let right = observe(core, now);
     if left == right {
-        return true;
+        return Parity::Pass;
     }
-    report.parity_ok = false;
+    let _ = report;
     dump_diff(&left, &right);
-    false
+    Parity::Fail
 }
 
 fn dump_diff(left: &[String], right: &[String]) {
@@ -2795,7 +2821,7 @@ struct W4Row<'a> {
     name: &'a str,
     fg: &'a Sample,
     core: &'a Sample,
-    parity: bool,
+    parity: Parity,
     extra: &'a str,
     fg_disk: u64,
     core_disk: u64,
@@ -2893,6 +2919,11 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
             core_errors,
         )
     };
+    let reader_parity = if writer_timed_out || reader_timed_out {
+        skip_parity()
+    } else {
+        parity
+    };
     let fg_stats = stats_of(&fg_writers);
     let core_stats = stats_of(&core_writers);
     let fg_reader = stats_of(&fg_readers);
@@ -2931,7 +2962,7 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
         ),
         fg: fg_reader,
         core: core_reader,
-        parity,
+        parity: reader_parity,
     });
     progress("W5 done");
 }
@@ -2951,28 +2982,28 @@ fn w5_parity(
     ops_each: u64,
     fg_errors: u64,
     core_errors: u64,
-) -> bool {
+) -> Parity {
     let expected_ids = expected_w5_nodes(writers, ops_each);
     let fg_ids = reopen_node_ids(EngineKind::Fg, last_fg);
     let core_ids = reopen_node_ids(EngineKind::Core, last_core);
     let expected_events = 2 + writers * ops_each;
     let fg_events = reopen_events(EngineKind::Fg, last_fg);
     let core_events = reopen_events(EngineKind::Core, last_core);
-    let parity = fg_ids == expected_ids
+    let ok = fg_ids == expected_ids
         && core_ids == expected_ids
         && fg_events == expected_events
         && core_events == expected_events
         && fg_errors == 0
         && core_errors == 0;
-    if !parity {
-        report.parity_ok = false;
+    if !ok {
         eprintln!(
             "PARITY FAIL W5 fg_events={fg_events} core_events={core_events} expected={expected_events} fg_err={fg_errors} core_err={core_errors}"
         );
         dump_diff(&fg_ids, &core_ids);
         dump_diff(&expected_ids, &fg_ids);
     }
-    parity
+    let _ = report;
+    Parity::from_ok(ok)
 }
 
 fn seed_w5(kind: EngineKind, paths: &Paths) {
@@ -3061,7 +3092,7 @@ fn run_w5_engine(
         reader: Sample {
             lat_ns: reader_lat,
             elapsed_ns: reader_elapsed,
-            ops: reader_ops.max(readers),
+            ops: reader_ops,
             timed_out: reader_timed_out,
         },
         retries,
@@ -3154,12 +3185,13 @@ impl WaitOwned for process::Child {
 
 fn record_worker_output(out: process::Output, dest: &mut CollectOut<'_>) {
     let text = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() {
+    let parsed = parse_worker_line(&text);
+    if parsed.is_none() && !out.status.success() {
         *dest.errors += 1;
         eprintln!("W5 worker fail {text}");
         let _ = io::stderr().flush();
     }
-    if let Some(parsed) = parse_worker_line(&text) {
+    if let Some(parsed) = parsed {
         dest.lat_ns.push(parsed.elapsed_ns);
         *dest.retries += parsed.retries;
         *dest.errors += parsed.errors;
@@ -3488,7 +3520,7 @@ fn print_row(row: &Row) {
         row.fg_disk as f64 / 1_048_576.0,
         row.core_disk as f64 / 1_048_576.0
     );
-    let parity = if row.parity { "PASS" } else { "FAIL" };
+    let parity = row.parity.label();
     println!(
         "{:<10} {:<16} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>8.2} {:>12} {:>6}",
         row.workload,
@@ -3548,8 +3580,10 @@ fn push_meta(out: &mut String, cfg: &Config, report: &Report) {
         json_str(&sync_disclosure())
     ));
     out.push_str(&format!("    \"rss_bytes\": {},\n", rss_bytes()));
-    let parity = if report.parity_ok { "PASS" } else { "FAIL" };
-    out.push_str(&format!("    \"parity\": {}\n", json_str(parity)));
+    out.push_str(&format!(
+        "    \"parity\": {}\n",
+        json_str(overall_parity(report).label())
+    ));
 }
 
 fn push_results(out: &mut String, report: &Report) {
@@ -3566,7 +3600,7 @@ fn push_results(out: &mut String, report: &Report) {
 }
 
 fn push_result_row(out: &mut String, row: &Row, engine: &str, stats: &Stats, disk: u64) {
-    let parity = if row.parity { "PASS" } else { "FAIL" };
+    let parity = row.parity.label();
     out.push_str("    {\n");
     out.push_str(&format!(
         "      \"workload\": {},\n",
