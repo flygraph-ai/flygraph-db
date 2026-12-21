@@ -37,7 +37,7 @@ jobs:
       - name: lean model
         run: |
           mkdir -p /tmp/flygraph-lean
-          cp tests/lean/EventLog.lean tests/lean/Index.lean tests/lean/Segments.lean tests/lean/Snapshot.lean tests/lean/Reader.lean tests/lean/Trace.lean /tmp/flygraph-lean/
+          cp tests/lean/EventLog.lean tests/lean/Index.lean tests/lean/Segments.lean tests/lean/Snapshot.lean tests/lean/Reader.lean tests/lean/Trace.lean tests/lean/FlygraphCore.lean tests/lean/GraphBridge.lean tests/lean/GraphTrace.lean /tmp/flygraph-lean/
           out=$(lean --root /tmp/flygraph-lean -o /tmp/flygraph-lean/EventLog.olean /tmp/flygraph-lean/EventLog.lean 2>&1) || status=$?
           status=${status:-0}
           if [ -n "$out" ] || [ "$status" -ne 0 ]; then
@@ -69,6 +69,24 @@ jobs:
             exit 1
           fi
           out=$(LEAN_PATH=/tmp/flygraph-lean lean --root /tmp/flygraph-lean /tmp/flygraph-lean/Trace.lean 2>&1) || status=$?
+          status=${status:-0}
+          if [ -n "$out" ] || [ "$status" -ne 0 ]; then
+            printf '%s\n' "$out"
+            exit 1
+          fi
+          out=$(lean --root /tmp/flygraph-lean -o /tmp/flygraph-lean/FlygraphCore.olean /tmp/flygraph-lean/FlygraphCore.lean 2>&1) || status=$?
+          status=${status:-0}
+          if [ -n "$out" ] || [ "$status" -ne 0 ]; then
+            printf '%s\n' "$out"
+            exit 1
+          fi
+          out=$(LEAN_PATH=/tmp/flygraph-lean lean --root /tmp/flygraph-lean -o /tmp/flygraph-lean/GraphBridge.olean /tmp/flygraph-lean/GraphBridge.lean 2>&1) || status=$?
+          status=${status:-0}
+          if [ -n "$out" ] || [ "$status" -ne 0 ]; then
+            printf '%s\n' "$out"
+            exit 1
+          fi
+          out=$(LEAN_PATH=/tmp/flygraph-lean lean --root /tmp/flygraph-lean /tmp/flygraph-lean/GraphTrace.lean 2>&1) || status=$?
           status=${status:-0}
           if [ -n "$out" ] || [ "$status" -ne 0 ]; then
             printf '%s\n' "$out"

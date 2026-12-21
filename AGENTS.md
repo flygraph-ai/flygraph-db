@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## Do Not
-- Do not write comments of any kind in any file. Only the Cargo.lock header and `#!` shebangs are exempt.
+- Do not write comments of any kind in any file. Only the Cargo.lock header, `#!` shebangs, and the vendored `tests/lean/FlygraphCore.lean` are exempt.
 - Do not add external crates to `[dependencies]`. `[dependencies]` MUST stay empty. `src/` is `std`-only.
 - `proptest` is allowed in `[dev-dependencies]` for differential property testing.
 - Do not use Mathlib, Lake, `sorry`, `admit`, or nonstandard axioms in Lean. Pure core Lean 4.37.1 only.
@@ -28,6 +28,9 @@ LEAN_PATH=tests/lean lean --root tests/lean -o tests/lean/Segments.olean tests/l
 LEAN_PATH=tests/lean lean --root tests/lean -o tests/lean/Snapshot.olean tests/lean/Snapshot.lean
 LEAN_PATH=tests/lean lean --root tests/lean -o tests/lean/Reader.olean tests/lean/Reader.lean
 LEAN_PATH=tests/lean lean --root tests/lean tests/lean/Trace.lean
+lean --root tests/lean -o tests/lean/FlygraphCore.olean tests/lean/FlygraphCore.lean
+LEAN_PATH=tests/lean lean --root tests/lean -o tests/lean/GraphBridge.olean tests/lean/GraphBridge.lean
+LEAN_PATH=tests/lean lean --root tests/lean tests/lean/GraphTrace.lean
 ```
-Lean compiles `tests/lean/EventLog.lean` to `.olean`, then `Index.lean`, `Segments.lean`, `Snapshot.lean`, `Reader.lean`, and `Trace.lean` with `LEAN_PATH`. All commands must exit 0 with no output. Zero comments across the repository.
+Lean compiles `tests/lean/EventLog.lean` to `.olean`, then `Index.lean`, `Segments.lean`, `Snapshot.lean`, `Reader.lean`, and `Trace.lean` with `LEAN_PATH`. Component 6 adds the vendored `FlygraphCore.lean` (SHA-256 pinned), `GraphBridge.lean`, and `GraphTrace.lean` on the same modular chain. The upcoming `crates/flygraph-db-graph` workspace member will depend only on the public `EventLog` / `EventLogReader` facade. All commands must exit 0 with no output. Zero comments across the repository except the vendored core spec.
 Default `cargo test` and CI stay lightweight. Heavy benches run locally, not in default test or CI.

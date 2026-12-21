@@ -2,14 +2,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCES: [&str; 6] = [
+const SOURCES: [&str; 9] = [
     include_str!("lean/EventLog.lean"),
     include_str!("lean/Index.lean"),
     include_str!("lean/Segments.lean"),
     include_str!("lean/Snapshot.lean"),
     include_str!("lean/Reader.lean"),
     include_str!("lean/Trace.lean"),
+    include_str!("lean/FlygraphCore.lean"),
+    include_str!("lean/GraphBridge.lean"),
+    include_str!("lean/GraphTrace.lean"),
 ];
+const CORE_SHA256: &str = "471bdc079eca9cf264dd7d2a05e02ca7f94dcaade89a0e91d52cd5b6e5691c0c";
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 const FORBIDDEN: [&str; 10] = [
     "sorry",
@@ -36,24 +40,26 @@ fn compile_modules(dir: &Path) {
         "Snapshot.lean",
         "Reader.lean",
         "Trace.lean",
+        "FlygraphCore.lean",
+        "GraphBridge.lean",
+        "GraphTrace.lean",
     ] {
         let src = repo_root().join("tests/lean").join(name);
         let text = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{e:?}"));
         fs::write(dir.join(name), text).unwrap_or_else(|e| panic!("{e:?}"));
     }
-    for (idx, name) in [
+    for name in [
         "EventLog.lean",
         "Index.lean",
         "Segments.lean",
         "Snapshot.lean",
         "Reader.lean",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+        "FlygraphCore.lean",
+        "GraphBridge.lean",
+    ] {
         let stem = name.trim_end_matches(".lean");
         let mut cmd = Command::new("lean");
-        if idx > 0 {
+        if name != "EventLog.lean" && name != "FlygraphCore.lean" {
             cmd.env("LEAN_PATH", dir);
         }
         let output = cmd
@@ -72,16 +78,20 @@ fn compile_modules(dir: &Path) {
     }
 }
 
-fn run_lean(source: String) -> Vec<String> {
+fn lean_build_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("flygraph-db-lean-axioms");
     let _ = fs::create_dir_all(&dir);
     compile_modules(&dir);
+    dir
+}
+
+fn run_lean(dir: &Path, source: String) -> Vec<String> {
     let check = dir.join("Check.lean");
     fs::write(&check, source).unwrap_or_else(|e| panic!("{e:?}"));
     let output = Command::new("lean")
-        .env("LEAN_PATH", &dir)
+        .env("LEAN_PATH", dir)
         .arg("--root")
-        .arg(&dir)
+        .arg(dir)
         .arg(&check)
         .output()
         .unwrap_or_else(|e| panic!("{e:?}"));
@@ -253,6 +263,9 @@ fn walk(dir: &Path, hits: &mut Vec<String>) {
             walk(&path, hits);
             continue;
         }
+        if name == "FlygraphCore.lean" {
+            continue;
+        }
         if let Ok(text) = fs::read_to_string(&path) {
             hits.extend(scan_comments(&path, &text));
         }
@@ -284,21 +297,18 @@ fn assert_forbidden_tokens() {
     }
 }
 
-fn theorem_names() -> Vec<String> {
-    let mut names = Vec::new();
-    for source in SOURCES {
-        names.extend(column0_theorems(source));
-    }
+fn theorem_names(source: &str) -> Vec<String> {
+    let names = column0_theorems(source);
     assert!(!names.is_empty());
     names
 }
 
-fn assert_standard_axioms(names: &[String]) {
-    let mut source = String::from("import Reader\n");
+fn assert_standard_axioms(dir: &Path, import: &str, namespace: &str, names: &[String]) {
+    let mut source = format!("import {import}\n");
     for name in names {
-        source.push_str(&format!("#print axioms EventLogSpec.{name}\n"));
+        source.push_str(&format!("#print axioms {namespace}.{name}\n"));
     }
-    let reports = run_lean(source);
+    let reports = run_lean(dir, source);
     assert_eq!(reports.len(), names.len(), "{reports:#?}");
     for report in &reports {
         for axiom in axioms_of(report) {
@@ -307,12 +317,42 @@ fn assert_standard_axioms(names: &[String]) {
     }
 }
 
+fn assert_core_sha256() {
+    let path = repo_root().join("tests/lean/FlygraphCore.lean");
+    let output = Command::new("sha256sum")
+        .arg(&path)
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    let hash = text.split_whitespace().next().unwrap_or("");
+    assert_eq!(hash, CORE_SHA256);
+}
+
 #[test]
 fn lean_toolchain_and_axioms() {
     assert_lean_version();
     assert_forbidden_tokens();
-    let names = theorem_names();
-    assert_standard_axioms(&names);
+    assert_core_sha256();
+    let mut event_names = Vec::new();
+    for source in &SOURCES[..5] {
+        event_names.extend(column0_theorems(source));
+    }
+    assert!(!event_names.is_empty());
+    let dir = lean_build_dir();
+    assert_standard_axioms(&dir, "Reader", "EventLogSpec", &event_names);
+    assert_standard_axioms(
+        &dir,
+        "FlygraphCore",
+        "GraphStoreSpec",
+        &theorem_names(SOURCES[6]),
+    );
+    assert_standard_axioms(
+        &dir,
+        "GraphBridge",
+        "GraphBridge",
+        &theorem_names(SOURCES[7]),
+    );
 }
 
 #[test]
