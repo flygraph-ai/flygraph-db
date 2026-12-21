@@ -2,11 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCES: [&str; 5] = [
+const SOURCES: [&str; 6] = [
     include_str!("lean/EventLog.lean"),
     include_str!("lean/Index.lean"),
     include_str!("lean/Segments.lean"),
     include_str!("lean/Snapshot.lean"),
+    include_str!("lean/Reader.lean"),
     include_str!("lean/Trace.lean"),
 ];
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -33,6 +34,7 @@ fn compile_modules(dir: &Path) {
         "Index.lean",
         "Segments.lean",
         "Snapshot.lean",
+        "Reader.lean",
         "Trace.lean",
     ] {
         let src = repo_root().join("tests/lean").join(name);
@@ -93,6 +95,20 @@ fn compile_modules(dir: &Path) {
         snapshot.status.success(),
         "{}",
         String::from_utf8_lossy(&snapshot.stderr)
+    );
+    let reader = Command::new("lean")
+        .env("LEAN_PATH", dir)
+        .arg("--root")
+        .arg(dir)
+        .arg("-o")
+        .arg(dir.join("Reader.olean"))
+        .arg(dir.join("Reader.lean"))
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        reader.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reader.stderr)
     );
 }
 
@@ -318,7 +334,7 @@ fn theorem_names() -> Vec<String> {
 }
 
 fn assert_standard_axioms(names: &[String]) {
-    let mut source = String::from("import Snapshot\n");
+    let mut source = String::from("import Reader\n");
     for name in names {
         source.push_str(&format!("#print axioms EventLogSpec.{name}\n"));
     }
