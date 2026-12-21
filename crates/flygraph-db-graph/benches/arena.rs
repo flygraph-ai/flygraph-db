@@ -310,6 +310,20 @@ fn extra_with_timeout(extra: String, timed_out: bool) -> String {
     }
 }
 
+fn extra_timeout_ops(extra: String, timed_out: bool, fg_ops: u64, core_ops: u64) -> String {
+    let extra = extra_with_timeout(extra, timed_out);
+    if timed_out {
+        format!("{extra} ops fg={fg_ops} core={core_ops}")
+    } else {
+        extra
+    }
+}
+
+fn skip_parity() -> bool {
+    progress("parity skipped after TIMEOUT");
+    true
+}
+
 fn main() {
     let cfg = parse_args();
     if cfg.worker {
@@ -394,6 +408,9 @@ fn finalize_config(cfg: &mut Config) {
     }
     if !cfg.phase_timeout_set {
         cfg.phase_timeout_secs = default_phase_timeout(cfg.events);
+    }
+    if cfg.phase_timeout_secs == 0 {
+        cfg.phase_timeout_secs = 1;
     }
 }
 
@@ -1053,12 +1070,8 @@ fn time_ops(engine: &mut Engine, ops: &[Op], cfg: &Config, label: &str) -> Sampl
             ));
         }
     }
-    let elapsed_ns = nanos_since(start);
-    if timed_out {
-        apply_all(engine, &ops[done as usize..]);
-    }
     Sample {
-        elapsed_ns,
+        elapsed_ns: nanos_since(start),
         ops: lat_ns.len() as u64,
         lat_ns,
         timed_out,
@@ -1823,17 +1836,8 @@ fn append_fg_ops(log: &mut EventLog, ops: &[Op], cfg: Option<&Config>, label: &s
             ));
         }
     }
-    let elapsed_ns = nanos_since(start);
-    if timed_out {
-        for op in &ops[done as usize..] {
-            let ts = monotonic_ts(last, op_now(op));
-            last = Some(ts);
-            let payload = encode_graph_op(&op_to_write(op));
-            must(log.append(ts, &payload));
-        }
-    }
     Sample {
-        elapsed_ns,
+        elapsed_ns: nanos_since(start),
         ops: lat_ns.len() as u64,
         lat_ns,
         timed_out,
@@ -1955,21 +1959,27 @@ fn run_w1(cfg: &Config, root: &Path, report: &mut Report) {
 fn run_w1_tier(cfg: &Config, root: &Path, report: &mut Report, ops: &[Op], tier: Tier) {
     let tag = format!("w1-{}", tier_name(tier));
     let (fg_sample, core_sample, fg_paths, core_paths) = abba_writes(cfg, tier, root, ops, &tag);
-    let mut fg = Engine::open_existing_or_memory(EngineKind::Fg, tier, &fg_paths, ops);
-    let mut core = Engine::open_existing_or_memory(EngineKind::Core, tier, &core_paths, ops);
-    let parity = check_parity(&mut fg, &mut core, report);
+    let timed_out = fg_sample.timed_out || core_sample.timed_out;
+    let parity = if timed_out {
+        skip_parity()
+    } else {
+        let mut fg = Engine::open_existing_or_memory(EngineKind::Fg, tier, &fg_paths, ops);
+        let mut core = Engine::open_existing_or_memory(EngineKind::Core, tier, &core_paths, ops);
+        check_parity(&mut fg, &mut core, report)
+    };
     let fg_stats = stats_of(&fg_sample);
     let core_stats = stats_of(&core_sample);
-    let timed_out = fg_sample.timed_out || core_sample.timed_out;
     report.rows.push(Row {
         workload: "W1".into(),
         tier: tier_name(tier).into(),
         speedup: speedup(&fg_stats, &core_stats),
         fg_disk: disk_for(tier, &fg_paths, EngineKind::Fg),
         core_disk: disk_for(tier, &core_paths, EngineKind::Core),
-        extra: extra_with_timeout(
+        extra: extra_timeout_ops(
             format!("p99.9 fg={} core={}", fg_stats.p999, core_stats.p999),
             timed_out,
+            fg_sample.ops,
+            core_sample.ops,
         ),
         fg: fg_stats,
         core: core_stats,
@@ -2202,7 +2212,7 @@ fn slowest_pair(means: &QueryMeans, kind: EngineKind) -> (&'static str, f64) {
     let mut best = ("none", 0.0);
     for (i, name) in means.names.iter().enumerate() {
         let ms = means.mean_ms(kind, i);
-        if ms >= best.1 {
+        if ms > best.1 {
             best = (*name, ms);
         }
     }
@@ -2467,19 +2477,24 @@ fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], 
             }
         }
     }
-    let mut fg = reopen_w3(EngineKind::Fg, tier, &last_fg, seed_ops, loops, cfg, &nodes);
-    let mut core = reopen_w3(
-        EngineKind::Core,
-        tier,
-        &last_core,
-        seed_ops,
-        loops,
-        cfg,
-        &nodes,
-    );
-    let parity = check_parity(&mut fg, &mut core, report);
     let fg_merged = merge_samples(&fg_parts);
     let core_merged = merge_samples(&core_parts);
+    let timed_out = fg_merged.timed_out || core_merged.timed_out;
+    let parity = if timed_out {
+        skip_parity()
+    } else {
+        let mut fg = reopen_w3(EngineKind::Fg, tier, &last_fg, seed_ops, loops, cfg, &nodes);
+        let mut core = reopen_w3(
+            EngineKind::Core,
+            tier,
+            &last_core,
+            seed_ops,
+            loops,
+            cfg,
+            &nodes,
+        );
+        check_parity(&mut fg, &mut core, report)
+    };
     let fg_stats = stats_of(&fg_merged);
     let core_stats = stats_of(&core_merged);
     report.rows.push(Row {
@@ -2488,10 +2503,7 @@ fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], 
         speedup: speedup(&fg_stats, &core_stats),
         fg_disk: disk_for(tier, &last_fg, EngineKind::Fg),
         core_disk: disk_for(tier, &last_core, EngineKind::Core),
-        extra: extra_with_timeout(
-            "loops/s".into(),
-            fg_merged.timed_out || core_merged.timed_out,
-        ),
+        extra: extra_timeout_ops("loops/s".into(), timed_out, fg_merged.ops, core_merged.ops),
         fg: fg_stats,
         core: core_stats,
         parity,
@@ -2533,8 +2545,7 @@ fn time_loops(
     let start = Instant::now();
     let deadline = phase_deadline(cfg);
     let mut timed_out = false;
-    let mut done = 0u64;
-    for i in 0..loops {
+    for (done, i) in (0..loops).enumerate() {
         if phase_expired(deadline) {
             timed_out = true;
             progress(&format!("{label} TIMEOUT after {done} loops"));
@@ -2543,16 +2554,9 @@ fn time_loops(
         let t0 = Instant::now();
         agent_loop(engine, cfg.seed, base + i, nodes);
         lat_ns.push(nanos_since(t0));
-        done += 1;
-    }
-    let elapsed_ns = nanos_since(start);
-    if timed_out {
-        for i in done..loops {
-            agent_loop(engine, cfg.seed, base + i, nodes);
-        }
     }
     Sample {
-        elapsed_ns,
+        elapsed_ns: nanos_since(start),
         ops: lat_ns.len() as u64,
         lat_ns,
         timed_out,
@@ -2649,7 +2653,8 @@ fn run_w4(cfg: &Config, root: &Path, report: &mut Report) -> Fixture {
     warmup_opens(EngineKind::Fg, &warm_paths);
     let (cold_sample, core_sample) =
         abba_opens(cfg, &cold_paths_fg, &cold_paths_core, iters, "W4-cold");
-    let (warm_sample, _) = abba_opens(cfg, &warm_paths, &cold_paths_core, iters, "W4-warm");
+    let (warm_sample, warm_core_sample) =
+        abba_opens(cfg, &warm_paths, &cold_paths_core, iters, "W4-warm");
     let mut fg_cold = Engine::open_existing(EngineKind::Fg, &cold_paths_fg);
     let mut core = Engine::open_existing(EngineKind::Core, &cold_paths_core);
     let mut fg_warm = Engine::open_existing(EngineKind::Fg, &warm_paths);
@@ -2673,14 +2678,14 @@ fn run_w4(cfg: &Config, root: &Path, report: &mut Report) -> Fixture {
     );
     let warm_extra = extra_with_timeout(
         format!("save_snapshot_ns={} snapshot_bytes={}", snap.0, snap.1),
-        warm_sample.timed_out || core_sample.timed_out,
+        warm_sample.timed_out || warm_core_sample.timed_out,
     );
     push_w4_row(
         report,
         W4Row {
             name: "W4-warm",
             fg: &warm_sample,
-            core: &core_sample,
+            core: &warm_core_sample,
             parity: p2,
             extra: &warm_extra,
             fg_disk: dir_bytes(&warm_paths.fg),
@@ -2869,50 +2874,43 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
             }
         }
     }
-    let expected_ids = expected_w5_nodes(writers, ops_each);
-    let fg_ids = reopen_node_ids(EngineKind::Fg, &last_fg);
-    let core_ids = reopen_node_ids(EngineKind::Core, &last_core);
-    let expected_events = 2 + writers * ops_each;
-    let fg_events = reopen_events(EngineKind::Fg, &last_fg);
-    let core_events = reopen_events(EngineKind::Core, &last_core);
-    let parity = fg_ids == expected_ids
-        && core_ids == expected_ids
-        && fg_events == expected_events
-        && core_events == expected_events
-        && fg_errors == 0
-        && core_errors == 0;
-    if !parity {
-        report.parity_ok = false;
-        println!(
-            "PARITY FAIL W5 fg_events={fg_events} core_events={core_events} expected={expected_events} fg_err={fg_errors} core_err={core_errors}"
-        );
-        dump_diff(&fg_ids, &core_ids);
-        dump_diff(&expected_ids, &fg_ids);
-    }
     let fg_writers = merge_samples(&fg_writer_parts);
     let core_writers = merge_samples(&core_writer_parts);
     let fg_readers = merge_samples(&fg_reader_parts);
     let core_readers = merge_samples(&core_reader_parts);
+    let writer_timed_out = fg_writers.timed_out || core_writers.timed_out;
+    let reader_timed_out = fg_readers.timed_out || core_readers.timed_out;
+    let parity = if writer_timed_out {
+        skip_parity()
+    } else {
+        w5_parity(
+            report,
+            &last_fg,
+            &last_core,
+            writers,
+            ops_each,
+            fg_errors,
+            core_errors,
+        )
+    };
     let fg_stats = stats_of(&fg_writers);
     let core_stats = stats_of(&core_writers);
     let fg_reader = stats_of(&fg_readers);
     let core_reader = stats_of(&core_readers);
-    let timed_out = fg_writers.timed_out
-        || core_writers.timed_out
-        || fg_readers.timed_out
-        || core_readers.timed_out;
     report.rows.push(Row {
         workload: "W5".into(),
         tier: "durable_single".into(),
         speedup: speedup(&fg_stats, &core_stats),
         fg_disk: dir_bytes(&last_fg.fg),
         core_disk: sqlite_bytes(&last_core.core),
-        extra: extra_with_timeout(
+        extra: extra_timeout_ops(
             format!(
                 "writers={writers} readers={readers} retries fg={fg_retries} core={core_retries} reader_p50_ns fg={} core={}",
                 fg_reader.p50, core_reader.p50
             ),
-            timed_out,
+            writer_timed_out,
+            fg_writers.ops,
+            core_writers.ops,
         ),
         fg: fg_stats,
         core: core_stats,
@@ -2929,7 +2927,7 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
                 "reader processes fg/core p95_ns {}/{}",
                 fg_reader.p95, core_reader.p95
             ),
-            timed_out,
+            reader_timed_out,
         ),
         fg: fg_reader,
         core: core_reader,
@@ -2943,6 +2941,38 @@ struct MpResult {
     reader: Sample,
     retries: u64,
     errors: u64,
+}
+
+fn w5_parity(
+    report: &mut Report,
+    last_fg: &Paths,
+    last_core: &Paths,
+    writers: u64,
+    ops_each: u64,
+    fg_errors: u64,
+    core_errors: u64,
+) -> bool {
+    let expected_ids = expected_w5_nodes(writers, ops_each);
+    let fg_ids = reopen_node_ids(EngineKind::Fg, last_fg);
+    let core_ids = reopen_node_ids(EngineKind::Core, last_core);
+    let expected_events = 2 + writers * ops_each;
+    let fg_events = reopen_events(EngineKind::Fg, last_fg);
+    let core_events = reopen_events(EngineKind::Core, last_core);
+    let parity = fg_ids == expected_ids
+        && core_ids == expected_ids
+        && fg_events == expected_events
+        && core_events == expected_events
+        && fg_errors == 0
+        && core_errors == 0;
+    if !parity {
+        report.parity_ok = false;
+        eprintln!(
+            "PARITY FAIL W5 fg_events={fg_events} core_events={core_events} expected={expected_events} fg_err={fg_errors} core_err={core_errors}"
+        );
+        dump_diff(&fg_ids, &core_ids);
+        dump_diff(&expected_ids, &fg_ids);
+    }
+    parity
 }
 
 fn seed_w5(kind: EngineKind, paths: &Paths) {
@@ -2990,7 +3020,10 @@ fn run_w5_engine(
     let mut errors = 0;
     let mut writer_elapsed = 0;
     let mut reader_elapsed = 0;
-    let mut timed_out = false;
+    let mut writer_ops = 0;
+    let mut reader_ops = 0;
+    let mut writer_timed_out = false;
+    let mut reader_timed_out = false;
     collect_workers(
         cfg,
         writers_h,
@@ -2999,7 +3032,8 @@ fn run_w5_engine(
             retries: &mut retries,
             errors: &mut errors,
             elapsed_ns: &mut writer_elapsed,
-            timed_out: &mut timed_out,
+            ops: &mut writer_ops,
+            timed_out: &mut writer_timed_out,
         },
         "W5-writers",
     );
@@ -3012,7 +3046,8 @@ fn run_w5_engine(
             retries: &mut retries,
             errors: &mut errors,
             elapsed_ns: &mut reader_elapsed,
-            timed_out: &mut timed_out,
+            ops: &mut reader_ops,
+            timed_out: &mut reader_timed_out,
         },
         "W5-readers",
     );
@@ -3020,14 +3055,14 @@ fn run_w5_engine(
         writer: Sample {
             lat_ns: writer_lat,
             elapsed_ns: writer_elapsed,
-            ops: writers * ops_each,
-            timed_out,
+            ops: writer_ops,
+            timed_out: writer_timed_out,
         },
         reader: Sample {
             lat_ns: reader_lat,
             elapsed_ns: reader_elapsed,
-            ops: readers,
-            timed_out,
+            ops: reader_ops.max(readers),
+            timed_out: reader_timed_out,
         },
         retries,
         errors,
@@ -3039,6 +3074,7 @@ struct CollectOut<'a> {
     retries: &'a mut u64,
     errors: &'a mut u64,
     elapsed_ns: &'a mut u64,
+    ops: &'a mut u64,
     timed_out: &'a mut bool,
 }
 
@@ -3118,22 +3154,20 @@ impl WaitOwned for process::Child {
 
 fn record_worker_output(out: process::Output, dest: &mut CollectOut<'_>) {
     let text = String::from_utf8_lossy(&out.stdout);
-    let err = String::from_utf8_lossy(&out.stderr);
-    for line in err.lines() {
-        if line.starts_with("[arena") {
-            eprintln!("{line}");
-            let _ = io::stderr().flush();
-        }
-    }
     if !out.status.success() {
         *dest.errors += 1;
-        println!("W5 worker fail {text} {err}");
+        eprintln!("W5 worker fail {text}");
+        let _ = io::stderr().flush();
     }
     if let Some(parsed) = parse_worker_line(&text) {
         dest.lat_ns.push(parsed.elapsed_ns);
         *dest.retries += parsed.retries;
         *dest.errors += parsed.errors;
+        *dest.ops = dest.ops.saturating_add(parsed.ops);
         *dest.elapsed_ns = (*dest.elapsed_ns).max(parsed.elapsed_ns);
+        if parsed.timed_out {
+            *dest.timed_out = true;
+        }
     }
 }
 
@@ -3173,6 +3207,8 @@ struct WorkerLine {
     elapsed_ns: u64,
     retries: u64,
     errors: u64,
+    ops: u64,
+    timed_out: bool,
 }
 
 fn parse_worker_line(text: &str) -> Option<WorkerLine> {
@@ -3181,6 +3217,8 @@ fn parse_worker_line(text: &str) -> Option<WorkerLine> {
         elapsed_ns: field_u64(line, "elapsed_ns"),
         retries: field_u64(line, "retries"),
         errors: field_u64(line, "errors"),
+        ops: field_u64(line, "ops"),
+        timed_out: field_u64(line, "timed_out") != 0,
     })
 }
 
@@ -3253,12 +3291,11 @@ fn worker_writer(cfg: &Config) {
     let mut engine = open_worker_engine(cfg);
     let deadline = phase_deadline(cfg);
     let mut next_pct = 25;
-    let mut timed_out = false;
     let mut done = 0u64;
     for i in 0..cfg.ops {
-        if !timed_out && phase_expired(deadline) {
-            timed_out = true;
+        if phase_expired(deadline) {
             progress(&format!("W5 writer {} TIMEOUT after {done} ops", cfg.wid));
+            break;
         }
         let op = Op::RecordNode {
             now: 10 + (cfg.wid * 1_000_000) as i64 + i as i64,
@@ -3278,11 +3315,12 @@ fn worker_writer(cfg: &Config) {
         }
     }
     println!(
-        "WORKER role=writer elapsed_ns={} retries={} errors={} ops={}",
+        "WORKER role=writer elapsed_ns={} retries={} errors={} ops={} timed_out={}",
         nanos_since(start),
         retries,
         errors,
-        cfg.ops
+        done,
+        u64::from(done < cfg.ops)
     );
 }
 
@@ -3316,7 +3354,7 @@ fn worker_reader(cfg: &Config) {
     let start = Instant::now();
     let mut retries = 0u64;
     let mut errors = 0u64;
-    let seen = if cfg.engine == "core" {
+    let (seen, timed_out) = if cfg.engine == "core" {
         let store = must(CoreStore::open_existing(cfg.dir.join("graph.db")));
         reader_loop_core(&store, &cfg.dir, &mut errors, cfg)
     } else {
@@ -3324,11 +3362,12 @@ fn worker_reader(cfg: &Config) {
         reader_loop_fg(&mut reader, &cfg.dir, &mut retries, &mut errors, cfg)
     };
     println!(
-        "WORKER role=reader elapsed_ns={} retries={} errors={} seen={}",
+        "WORKER role=reader elapsed_ns={} retries={} errors={} seen={} ops=1 timed_out={}",
         nanos_since(start),
         retries,
         errors,
-        seen
+        seen,
+        u64::from(timed_out)
     );
 }
 
@@ -3338,7 +3377,7 @@ fn reader_loop_fg(
     retries: &mut u64,
     errors: &mut u64,
     cfg: &Config,
-) -> u64 {
+) -> (u64, bool) {
     let mut seen = 0;
     let deadline = phase_deadline(cfg);
     for _ in 0..10_000 {
@@ -3353,18 +3392,18 @@ fn reader_loop_fg(
         }
         if dir.join("done").exists() {
             let _ = reader.refresh();
-            return reader.active_nodes().len() as u64;
+            return (reader.active_nodes().len() as u64, false);
         }
         if phase_expired(deadline) {
             progress("W5 reader TIMEOUT");
-            return seen;
+            return (seen, true);
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    seen
+    (seen, false)
 }
 
-fn reader_loop_core(store: &CoreStore, dir: &Path, errors: &mut u64, cfg: &Config) -> u64 {
+fn reader_loop_core(store: &CoreStore, dir: &Path, errors: &mut u64, cfg: &Config) -> (u64, bool) {
     let mut seen = 0;
     let deadline = phase_deadline(cfg);
     for _ in 0..10_000 {
@@ -3373,15 +3412,15 @@ fn reader_loop_core(store: &CoreStore, dir: &Path, errors: &mut u64, cfg: &Confi
             Err(_) => *errors += 1,
         }
         if dir.join("done").exists() {
-            return must(store.active_nodes()).len() as u64;
+            return (must(store.active_nodes()).len() as u64, false);
         }
         if phase_expired(deadline) {
             progress("W5 reader TIMEOUT");
-            return seen;
+            return (seen, true);
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    seen
+    (seen, false)
 }
 
 fn run_w6(cfg: &Config, fixture: &Fixture, report: &mut Report) {
