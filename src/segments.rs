@@ -129,6 +129,7 @@ pub fn remove_tmp_files(log_dir: &Path) -> Result<(), LogError> {
         return Ok(());
     }
     let entries = fs::read_dir(log_dir).map_err(io_err)?;
+    let mut removed = false;
     for entry in entries {
         let entry = entry.map_err(io_err)?;
         let path = entry.path();
@@ -138,7 +139,13 @@ pub fn remove_tmp_files(log_dir: &Path) -> Result<(), LogError> {
         };
         if path.is_file() && is_tmp_name(name) {
             fs::remove_file(&path).map_err(io_err)?;
+            removed = true;
         }
+    }
+    if removed {
+        File::open(log_dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io_err)?;
     }
     Ok(())
 }

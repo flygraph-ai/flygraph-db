@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use flygraph_db::{EventId, EventLog, LogError, Snapshot};
+use flygraph_db::{EventId, EventLog, EventLogReader, LogError, Snapshot};
 use oracle::{Event, Input, LogState, step_append_batch};
 use proptest::prelude::*;
 
@@ -243,6 +243,7 @@ fn rust_error(err: LogError) -> String {
         LogError::BadVersion => "error BadVersion".into(),
         LogError::CorruptBody => "error CorruptBody".into(),
         LogError::CorruptSnapshot => "error CorruptSnapshot".into(),
+        LogError::ReopenRequired => "error ReopenRequired".into(),
         other => format!("error {other:?}"),
     }
 }
@@ -1527,14 +1528,25 @@ fn apply_log_iter(log: &EventLog) -> Vec<String> {
 }
 
 fn active_log_path(dir: &std::path::Path) -> PathBuf {
-    let mut seq = 1u64;
-    loop {
-        let next = dir.join("log").join(format!("{:020}.fglog", seq + 1));
-        if !next.exists() {
-            return dir.join("log").join(format!("{seq:020}.fglog"));
+    let mut best = 1u64;
+    let entries = std::fs::read_dir(dir.join("log")).unwrap_or_else(|e| panic!("{e:?}"));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| panic!("{e:?}"));
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.len() != 26 || !name.ends_with(".fglog") {
+            continue;
         }
-        seq += 1;
+        let Ok(seq) = name[..20].parse::<u64>() else {
+            continue;
+        };
+        if seq > best {
+            best = seq;
+        }
     }
+    dir.join("log").join(format!("{best:020}.fglog"))
 }
 
 fn apply_disk_corrupt(dir: &std::path::Path, k: &str) -> String {
@@ -2158,4 +2170,315 @@ proptest! {
         let oracle_lines = run_reader_oracle(&lines);
         prop_assert_eq!(lean_lines, oracle_lines);
     }
+}
+
+fn render_reader_log(reader: &EventLogReader) -> Vec<String> {
+    let events = reader.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    let ts = match reader.last_timestamp() {
+        Some(t) => t.to_string(),
+        None => "none".into(),
+    };
+    let mut lines = vec![format!(
+        "head {} {} {}",
+        reader.last_seq(),
+        ts,
+        events.len()
+    )];
+    for e in events {
+        lines.push(format!(
+            "event {} {} {}",
+            e.id.0,
+            e.timestamp,
+            hex_encode(&e.payload)
+        ));
+    }
+    lines
+}
+
+fn render_disk_reader_store(dir: &std::path::Path) -> Vec<String> {
+    let reader = EventLogReader::open_dir(dir).unwrap_or_else(|e| panic!("{e:?}"));
+    render_reader_log(&reader)
+}
+
+fn apply_disk_reader_open(
+    dir: &std::path::Path,
+    readers: &mut Vec<Option<EventLogReader>>,
+    idx: &str,
+) -> Vec<String> {
+    let i: usize = idx.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    match EventLogReader::open_dir(dir) {
+        Ok(reader) => {
+            if readers.len() <= i {
+                readers.resize_with(i + 1, || None);
+            }
+            let last = reader.last_seq();
+            let n = reader.iter_all().unwrap_or_else(|e| panic!("{e:?}")).len();
+            readers[i] = Some(reader);
+            vec![format!("ok reader {i} {last} {n}")]
+        }
+        Err(err) => vec![rust_error(err)],
+    }
+}
+
+fn apply_disk_reader_refresh(readers: &mut [Option<EventLogReader>], idx: &str) -> Vec<String> {
+    let i: usize = idx.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    let Some(reader) = readers.get_mut(i).and_then(|r| r.as_mut()) else {
+        return vec!["error CorruptHeader".into()];
+    };
+    match reader.refresh() {
+        Ok(_) => {
+            let last = reader.last_seq();
+            let n = reader.iter_all().unwrap_or_else(|e| panic!("{e:?}")).len();
+            vec![format!("ok refresh {i} {last} {n}")]
+        }
+        Err(err) => vec![rust_error(err)],
+    }
+}
+
+fn apply_disk_reader_read(
+    readers: &[Option<EventLogReader>],
+    idx: &str,
+    after: &str,
+    limit: &str,
+) -> Vec<String> {
+    let i: usize = idx.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    match readers.get(i).and_then(|r| r.as_ref()) {
+        None => vec!["error CorruptHeader".into()],
+        Some(reader) => match reader.read_after(
+            after.parse().unwrap_or_else(|e| panic!("{e:?}")),
+            limit.parse().unwrap_or_else(|e| panic!("{e:?}")),
+        ) {
+            Ok(rows) => render_records(&rows),
+            Err(err) => vec![rust_error(err)],
+        },
+    }
+}
+
+fn apply_disk_reader_load(readers: &[Option<EventLogReader>], idx: &str) -> Vec<String> {
+    let i: usize = idx.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    match readers.get(i).and_then(|r| r.as_ref()) {
+        None => vec!["error CorruptHeader".into()],
+        Some(reader) => match reader.load_snapshot() {
+            Ok(None) => {
+                let mut lines = vec!["ok none".into()];
+                let tail = reader
+                    .read_after(0, usize::MAX)
+                    .unwrap_or_else(|e| panic!("{e:?}"));
+                lines.extend(render_records(&tail));
+                lines
+            }
+            Ok(Some(snap)) => {
+                let mut lines = vec![format!(
+                    "snapshot {} {}",
+                    snap.through_seq.0,
+                    hex_encode(&snap.payload)
+                )];
+                let tail = reader
+                    .read_after(snap.through_seq.0, usize::MAX)
+                    .unwrap_or_else(|e| panic!("{e:?}"));
+                lines.extend(render_records(&tail));
+                lines
+            }
+            Err(err) => vec![rust_error(err)],
+        },
+    }
+}
+
+fn apply_disk_reader_repair(dir: &std::path::Path, log: &mut EventLog, k: &str) -> String {
+    let keep: usize = k.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    let path = active_log_path(dir);
+    let mut bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    bytes.truncate(keep);
+    std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    match EventLog::repair(dir) {
+        Ok(_) => {
+            let _ = log.refresh();
+            "ok repair".into()
+        }
+        Err(err) => rust_error(err),
+    }
+}
+
+fn apply_disk_reader_line(
+    dir: &std::path::Path,
+    log: &mut EventLog,
+    readers: &mut Vec<Option<EventLogReader>>,
+    line: &str,
+) -> Vec<String> {
+    let parts: Vec<&str> = line.split(' ').collect();
+    match parts.as_slice() {
+        ["RO", idx] => apply_disk_reader_open(dir, readers, idx),
+        ["RF", idx] => apply_disk_reader_refresh(readers, idx),
+        ["RR", idx, after, limit] => apply_disk_reader_read(readers, idx, after, limit),
+        ["RL", idx] => apply_disk_reader_load(readers, idx),
+        ["TF", name, hex] => {
+            let path = dir.join("log").join(name);
+            std::fs::write(path, parse_hex_payload(hex)).unwrap_or_else(|e| panic!("{e:?}"));
+            vec!["ok extra".into()]
+        }
+        ["M", n] => {
+            log.set_max_segment_bytes(n.parse().unwrap_or_else(|e| panic!("{e:?}")));
+            vec!["ok max".into()]
+        }
+        ["A", ts, hex] => vec![apply_log_append(log, ts, hex)],
+        ["R", after, limit] => apply_log_read(log, after, limit),
+        ["I"] => apply_log_iter(log),
+        ["S", seq, hex] => vec![apply_log_save(log, seq, hex)],
+        ["L"] => apply_log_load(log),
+        ["P", k] => vec![apply_disk_reader_repair(dir, log, k)],
+        _ => panic!("bad script line {line}"),
+    }
+}
+
+fn run_disk_reader_script(script: &[&str]) -> Vec<String> {
+    let dir = tempdir::temp_dir("reader-disk");
+    let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut readers = Vec::new();
+    let mut lines = render_disk_reader_store(&dir);
+    for line in script {
+        lines.extend(apply_disk_reader_line(&dir, &mut log, &mut readers, line));
+        lines.extend(render_disk_reader_store(&dir));
+    }
+    lines.push("end".into());
+    let _ = std::fs::remove_dir_all(&dir);
+    lines
+}
+
+fn apply_memory_reader_open(
+    log: &EventLog,
+    readers: &mut Vec<Option<EventLogReader>>,
+    idx: &str,
+) -> Vec<String> {
+    let i: usize = idx.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    match log.reader() {
+        Ok(reader) => {
+            if readers.len() <= i {
+                readers.resize_with(i + 1, || None);
+            }
+            let last = reader.last_seq();
+            let n = reader.iter_all().unwrap_or_else(|e| panic!("{e:?}")).len();
+            readers[i] = Some(reader);
+            vec![format!("ok reader {i} {last} {n}")]
+        }
+        Err(err) => vec![rust_error(err)],
+    }
+}
+
+fn apply_memory_reader_line(
+    log: &mut EventLog,
+    readers: &mut Vec<Option<EventLogReader>>,
+    line: &str,
+) -> Vec<String> {
+    let parts: Vec<&str> = line.split(' ').collect();
+    match parts.as_slice() {
+        ["RO", idx] => apply_memory_reader_open(log, readers, idx),
+        ["RF", idx] => apply_disk_reader_refresh(readers, idx),
+        ["RR", idx, after, limit] => apply_disk_reader_read(readers, idx, after, limit),
+        ["RL", idx] => apply_disk_reader_load(readers, idx),
+        ["M", n] => {
+            log.set_max_segment_bytes(n.parse().unwrap_or_else(|e| panic!("{e:?}")));
+            vec!["ok max".into()]
+        }
+        ["A", ts, hex] => vec![apply_log_append(log, ts, hex)],
+        ["R", after, limit] => apply_log_read(log, after, limit),
+        ["I"] => apply_log_iter(log),
+        ["S", seq, hex] => vec![apply_log_save(log, seq, hex)],
+        ["L"] => apply_log_load(log),
+        ["P", _] => match log.repair_in_place() {
+            Ok(_) => vec!["ok repair".into()],
+            Err(err) => vec![rust_error(err)],
+        },
+        _ => panic!("bad script line {line}"),
+    }
+}
+
+fn run_memory_reader_script(script: &[&str]) -> Vec<String> {
+    let mut log = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+    let mut readers = Vec::new();
+    let mut lines = render_log_state(&log);
+    for line in script {
+        lines.extend(apply_memory_reader_line(&mut log, &mut readers, line));
+        let _ = log.refresh();
+        lines.extend(render_log_state(&log));
+    }
+    lines.push("end".into());
+    lines
+}
+
+#[test]
+fn reader_eventlog_lean_oracle_refresh_rotate_snapshot() {
+    let script = [
+        "A 1 61",
+        "RO 0",
+        "A 2 62",
+        "RF 0",
+        "RR 0 0 8",
+        "S 1 61",
+        "RL 0",
+        "M 40",
+        "A 3 63",
+        "A 4 64",
+        "RF 0",
+        "RR 0 1 8",
+        "TF 00000000000000000001.fglog.tmp 00",
+        "RF 0",
+        "P 32",
+        "RF 0",
+    ];
+    let lean_lines = run_lean(&lean_script(&script));
+    let oracle_lines = run_reader_oracle(&script);
+    let disk_lines = run_disk_reader_script(&script);
+    assert_eq!(lean_lines, oracle_lines);
+    assert_eq!(disk_lines, lean_lines);
+}
+
+#[test]
+fn reader_memory_refresh_rotate_snapshot() {
+    let script = [
+        "A 1 61", "RO 0", "A 2 62", "RF 0", "RR 0 0 8", "S 1 61", "RL 0", "M 40", "A 3 63",
+        "A 4 64", "RF 0", "RR 0 1 8",
+    ];
+    let lean_lines = run_lean(&lean_script(&script));
+    let memory_lines = run_memory_reader_script(&script);
+    assert_eq!(memory_lines, lean_lines);
+}
+
+#[test]
+fn reader_refresh_matches_fresh_open() {
+    let dir = tempdir::temp_dir("reader-match");
+    let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut reader = EventLogReader::open_dir(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    log.append(2, b"b").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(reader.refresh().unwrap_or_else(|e| panic!("{e:?}")));
+    let fresh = EventLogReader::open_dir(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        reader.iter_all().unwrap_or_else(|e| panic!("{e:?}")),
+        fresh.iter_all().unwrap_or_else(|e| panic!("{e:?}"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reader_never_creates_lock_or_mutates() {
+    let dir = tempdir::temp_dir("reader-ro");
+    {
+        let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let before = std::fs::read(dir.join("log").join("00000000000000000001.fglog"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mut reader = EventLogReader::open_dir(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let _ = reader.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
+    let _ = reader.refresh().unwrap_or_else(|e| panic!("{e:?}"));
+    let _ = reader.load_snapshot().unwrap_or_else(|e| panic!("{e:?}"));
+    let after = std::fs::read(dir.join("log").join("00000000000000000001.fglog"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(before, after);
+    let missing = tempdir::temp_dir("reader-missing");
+    let err = EventLogReader::open_dir(&missing);
+    assert!(matches!(err, Err(LogError::NotFound)));
+    assert!(!missing.join("LOCK").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&missing);
 }
