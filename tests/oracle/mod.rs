@@ -1,3 +1,11 @@
+#[allow(dead_code)]
+pub mod graph;
+#[allow(unused_imports)]
+pub use graph::{
+    GraphState, VocabAction, WriteOp, apply_payload, decode_graph_op, decode_graph_state,
+    encode_graph_op, encode_graph_state, implicit_genesis, project_graph_state, replay_core,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogError {
     EmptyBatch,
