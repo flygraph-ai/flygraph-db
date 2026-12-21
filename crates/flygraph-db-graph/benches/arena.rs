@@ -5,15 +5,15 @@ use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use flygraph_core::{
     Change as CoreChange, ClaimRow as CoreClaim, EdgeRow as CoreEdge, EventId as CoreEventId,
-    GraphStore as CoreStore, NodeRow as CoreNode, Recorded as CoreRecorded,
+    GraphStore as CoreStore, NodeRow as CoreNode,
 };
 use flygraph_db_graph::{
-    Change, ClaimRow, EdgeRow, EventId, GraphReader, GraphStore, NodeRow, Recorded, WriteOp,
-    encode_graph_op,
+    Change, ClaimRow, EdgeRow, EventId, GraphReader, GraphStore, NodeRow, WriteOp, encode_graph_op,
 };
 
 const DEFAULT_EVENTS: u64 = 10_000;
@@ -81,17 +81,21 @@ enum Op {
         holder: String,
         expires_at: i64,
         claim_id: String,
+        claim_uuid: flygraph_core::Uuid,
     },
     TransferClaim {
         now: i64,
         old_claim_id: String,
+        old_claim_uuid: flygraph_core::Uuid,
         new_holder: String,
         new_expires_at: i64,
         new_claim_id: String,
+        new_claim_uuid: flygraph_core::Uuid,
     },
     RetireClaim {
         now: i64,
         claim_id: String,
+        claim_uuid: flygraph_core::Uuid,
     },
     RetireNode {
         now: i64,
@@ -155,7 +159,38 @@ struct Paths {
     core: PathBuf,
 }
 
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+        cleanup_arena_root();
+    }
+}
+
+fn arena_root() -> &'static Mutex<Option<PathBuf>> {
+    static ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    ROOT.get_or_init(|| Mutex::new(None))
+}
+
+fn set_arena_root(path: PathBuf) {
+    if let Ok(mut slot) = arena_root().lock() {
+        *slot = Some(path);
+    }
+}
+
+fn cleanup_arena_root() {
+    if let Ok(mut slot) = arena_root().lock()
+        && let Some(path) = slot.take()
+    {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 fn die(msg: &str) -> ! {
+    cleanup_arena_root();
     eprintln!("{msg}");
     process::exit(1);
 }
@@ -179,6 +214,8 @@ fn main() {
         parity_ok: true,
     };
     let root = fresh_root("arena");
+    set_arena_root(root.clone());
+    let _guard = TempDirGuard { path: root.clone() };
     run_w1(&cfg, &root, &mut report);
     run_w2(&cfg, &root, &mut report);
     run_w3(&cfg, &root, &mut report);
@@ -189,7 +226,7 @@ fn main() {
     if let Some(path) = &cfg.json {
         write_json(path, &cfg, &report);
     }
-    let _ = fs::remove_dir_all(&root);
+    cleanup_arena_root();
     if report.parity_ok {
         println!("parity PASS");
     } else {
@@ -271,7 +308,7 @@ fn sync_disclosure() -> String {
         "Durability disclosure ({os}): flygraph-db EventLog Durability::Full calls File::sync_data() \
          (POSIX fdatasync/fsync). SQLite PRAGMA synchronous=FULL uses fsync on Linux and F_FULLFSYNC \
          on macOS APFS, which flushes the drive cache. Rust File::sync_data()/sync_all() on macOS \
-         issue fsync and do not issue F_FULLFSYNC, so Tier 1/2 disk numbers are not apples-to-oranges \
+         issue fsync and do not issue F_FULLFSYNC, so Tier 1/2 disk numbers are not apples-to-apples \
          with macOS SQLite FULL unless that gap is disclosed. Tier 1 is production defaults: \
          flygraph-db-graph Durability::Full vs flygraph-core 1.1.0 WAL+synchronous=FULL. Tier 2 \
          compares flygraph-db-graph buffered writes plus a final sync against the same SQLite FULL \
@@ -329,6 +366,12 @@ fn kind_name(i: usize) -> String {
 
 fn claim_id_at(n: u64) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+fn parsed_claim(n: u64) -> (String, flygraph_core::Uuid) {
+    let claim_id = claim_id_at(n);
+    let claim_uuid = parse_uuid(&claim_id);
+    (claim_id, claim_uuid)
 }
 
 fn parse_uuid(text: &str) -> flygraph_core::Uuid {
@@ -483,7 +526,7 @@ fn op_acquire(rng: &mut Rng, world: &mut World) -> Op {
     }
     let now = world.tick();
     let node_id = free[rng.usize(free.len())].clone();
-    let claim_id = claim_id_at(world.next_claim);
+    let (claim_id, claim_uuid) = parsed_claim(world.next_claim);
     world.next_claim += 1;
     world.claims.push((claim_id.clone(), node_id.clone()));
     Op::AcquireClaim {
@@ -492,6 +535,7 @@ fn op_acquire(rng: &mut Rng, world: &mut World) -> Op {
         holder: format!("h{}", rng.usize(8)),
         expires_at: now + CLAIM_HORIZON,
         claim_id,
+        claim_uuid,
     }
 }
 
@@ -502,15 +546,18 @@ fn op_transfer(rng: &mut Rng, world: &mut World) -> Op {
     let now = world.tick();
     let idx = rng.usize(world.claims.len());
     let old = world.claims[idx].0.clone();
-    let new_claim_id = claim_id_at(world.next_claim);
+    let old_claim_uuid = parse_uuid(&old);
+    let (new_claim_id, new_claim_uuid) = parsed_claim(world.next_claim);
     world.next_claim += 1;
     world.claims[idx].0 = new_claim_id.clone();
     Op::TransferClaim {
         now,
         old_claim_id: old,
+        old_claim_uuid,
         new_holder: format!("h{}", rng.usize(8)),
         new_expires_at: now + CLAIM_HORIZON,
         new_claim_id,
+        new_claim_uuid,
     }
 }
 
@@ -530,7 +577,12 @@ fn op_retire(rng: &mut Rng, world: &mut World) -> Op {
 fn retire_claim(world: &mut World) -> Op {
     let now = world.tick();
     let (claim_id, _) = world.claims.remove(0);
-    Op::RetireClaim { now, claim_id }
+    let claim_uuid = parse_uuid(&claim_id);
+    Op::RetireClaim {
+        now,
+        claim_id,
+        claim_uuid,
+    }
 }
 
 fn retire_node(rng: &mut Rng, world: &mut World) -> Op {
@@ -688,6 +740,7 @@ fn apply_fg(store: &mut GraphStore, op: &Op) -> Result<i64, String> {
             holder,
             expires_at,
             claim_id,
+            ..
         } => store.acquire_claim(*now, node_id, holder, *expires_at, claim_id),
         Op::TransferClaim {
             now,
@@ -695,6 +748,7 @@ fn apply_fg(store: &mut GraphStore, op: &Op) -> Result<i64, String> {
             new_holder,
             new_expires_at,
             new_claim_id,
+            ..
         } => store.transfer_claim(
             *now,
             old_claim_id,
@@ -702,7 +756,7 @@ fn apply_fg(store: &mut GraphStore, op: &Op) -> Result<i64, String> {
             *new_expires_at,
             new_claim_id,
         ),
-        Op::RetireClaim { now, claim_id } => store.retire_claim(*now, claim_id),
+        Op::RetireClaim { now, claim_id, .. } => store.retire_claim(*now, claim_id),
         Op::RetireNode { now, node_id } => store.retire_node(*now, node_id),
     };
     result.map(|id| id.0).map_err(|err| err.to_string())
@@ -729,22 +783,26 @@ fn apply_core(store: &mut CoreStore, op: &Op) -> Result<i64, String> {
             node_id,
             holder,
             expires_at,
-            claim_id,
-        } => store.acquire_claim(*now, node_id, holder, *expires_at, parse_uuid(claim_id)),
+            claim_uuid,
+            ..
+        } => store.acquire_claim(*now, node_id, holder, *expires_at, *claim_uuid),
         Op::TransferClaim {
             now,
-            old_claim_id,
+            old_claim_uuid,
             new_holder,
             new_expires_at,
-            new_claim_id,
+            new_claim_uuid,
+            ..
         } => store.transfer_claim(
             *now,
-            parse_uuid(old_claim_id),
+            *old_claim_uuid,
             new_holder,
             *new_expires_at,
-            parse_uuid(new_claim_id),
+            *new_claim_uuid,
         ),
-        Op::RetireClaim { now, claim_id } => store.retire_claim(*now, parse_uuid(claim_id)),
+        Op::RetireClaim {
+            now, claim_uuid, ..
+        } => store.retire_claim(*now, *claim_uuid),
         Op::RetireNode { now, node_id } => store.retire_node(*now, node_id),
     };
     result.map(|id| id.0).map_err(|err| err.to_string())
@@ -823,14 +881,18 @@ fn percentile(sorted: &[u64], p: f64) -> u64 {
     sorted[idx]
 }
 
+fn finite_f64(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
 fn speedup(fg: &Stats, core: &Stats) -> f64 {
-    if fg.ops_per_s > 0.0 {
-        fg.ops_per_s / core.ops_per_s.max(f64::MIN_POSITIVE)
-    } else if core.p50 > 0 {
-        (core.p50 as f64) / (fg.p50.max(1) as f64)
-    } else {
-        0.0
+    if fg.ops_per_s > 0.0 && core.ops_per_s > 0.0 {
+        return finite_f64(fg.ops_per_s / core.ops_per_s);
     }
+    if fg.p50 > 0 && core.p50 > 0 {
+        return finite_f64((core.p50 as f64) / (fg.p50 as f64));
+    }
+    0.0
 }
 
 fn empty_stats() -> Stats {
@@ -894,7 +956,6 @@ fn observe_fg(store: &mut GraphStore, now: i64) -> Vec<String> {
     push_fg_edges(&mut lines, &must(store.active_edges()));
     push_fg_claims(&mut lines, &must(store.active_claims(now)));
     push_fg_queries(store, now, &mut lines);
-    lines.sort();
     lines
 }
 
@@ -907,66 +968,110 @@ fn observe_core(store: &CoreStore, now: i64) -> Vec<String> {
     push_core_edges(&mut lines, &must(store.active_edges()));
     push_core_claims(&mut lines, &must(store.active_claims(now)));
     push_core_queries(store, now, &mut lines);
-    lines.sort();
     lines
+}
+
+fn node_line(event_id: i64, node_id: &str, kind: &str, value: &Option<String>) -> String {
+    format!("node {event_id} {node_id} {kind} {value:?}")
+}
+
+fn edge_line(event_id: i64, edge_id: &str, src: &str, dst: &str, kind: &str) -> String {
+    format!("edge {event_id} {edge_id} {src} {dst} {kind}")
+}
+
+fn claim_line(
+    event_id: i64,
+    claim_id: &str,
+    node_id: &str,
+    holder: &str,
+    kind: &str,
+    expires_at: i64,
+) -> String {
+    format!("claim {event_id} {claim_id} {node_id} {holder} {kind} {expires_at}")
 }
 
 fn push_fg_nodes(lines: &mut Vec<String>, rows: &[NodeRow]) {
     lines.push(format!("active_nodes {}", rows.len()));
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         lines.push(format!(
-            "node {} {} {} {:?}",
-            row.event_id.0, row.node_id, row.kind, row.value
+            "[{i}] {}",
+            node_line(row.event_id.0, &row.node_id, &row.kind, &row.value)
         ));
     }
 }
 
 fn push_core_nodes(lines: &mut Vec<String>, rows: &[CoreNode]) {
     lines.push(format!("active_nodes {}", rows.len()));
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         lines.push(format!(
-            "node {} {} {} {:?}",
-            row.event_id.0, row.node_id, row.kind, row.value
+            "[{i}] {}",
+            node_line(row.event_id.0, &row.node_id, &row.kind, &row.value)
         ));
     }
 }
 
 fn push_fg_edges(lines: &mut Vec<String>, rows: &[EdgeRow]) {
     lines.push(format!("active_edges {}", rows.len()));
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         lines.push(format!(
-            "edge {} {} {} {} {}",
-            row.event_id.0, row.edge_id, row.src_node_id, row.dst_node_id, row.kind
+            "[{i}] {}",
+            edge_line(
+                row.event_id.0,
+                &row.edge_id,
+                &row.src_node_id,
+                &row.dst_node_id,
+                &row.kind
+            )
         ));
     }
 }
 
 fn push_core_edges(lines: &mut Vec<String>, rows: &[CoreEdge]) {
     lines.push(format!("active_edges {}", rows.len()));
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         lines.push(format!(
-            "edge {} {} {} {} {}",
-            row.event_id.0, row.edge_id, row.src_node_id, row.dst_node_id, row.kind
+            "[{i}] {}",
+            edge_line(
+                row.event_id.0,
+                &row.edge_id,
+                &row.src_node_id,
+                &row.dst_node_id,
+                &row.kind
+            )
         ));
     }
 }
 
 fn push_fg_claims(lines: &mut Vec<String>, rows: &[ClaimRow]) {
     lines.push(format!("active_claims {}", rows.len()));
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         lines.push(format!(
-            "claim {} {} {} {} {} {}",
-            row.event_id.0, row.claim_id, row.node_id, row.holder, row.kind, row.expires_at
+            "[{i}] {}",
+            claim_line(
+                row.event_id.0,
+                &row.claim_id,
+                &row.node_id,
+                &row.holder,
+                &row.kind,
+                row.expires_at
+            )
         ));
     }
 }
 
 fn push_core_claims(lines: &mut Vec<String>, rows: &[CoreClaim]) {
     lines.push(format!("active_claims {}", rows.len()));
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         lines.push(format!(
-            "claim {} {} {} {} {} {}",
-            row.event_id.0, row.claim_id, row.node_id, row.holder, row.kind, row.expires_at
+            "[{i}] {}",
+            claim_line(
+                row.event_id.0,
+                &row.claim_id.to_string(),
+                &row.node_id,
+                &row.holder,
+                &row.kind,
+                row.expires_at
+            )
         ));
     }
 }
@@ -1019,14 +1124,29 @@ fn push_fg_queries(store: &mut GraphStore, now: i64, lines: &mut Vec<String>) {
     }
     for eid in &eids {
         match must(store.active_edge(eid)) {
-            Some(row) => lines.push(format!("active_edge {eid} {}", row.event_id.0)),
+            Some(row) => lines.push(format!(
+                "active_edge {eid} {}",
+                edge_line(
+                    row.event_id.0,
+                    &row.edge_id,
+                    &row.src_node_id,
+                    &row.dst_node_id,
+                    &row.kind
+                )
+            )),
             None => lines.push(format!("active_edge {eid} none")),
         }
     }
-    let filtered = must(store.nodes_by_kinds(&[NODE_KIND], &[], u32::MAX));
-    lines.push(format!("nodes_by_kinds {}", filtered.len()));
-    let unclaimed = must(store.unclaimed_nodes(&[], &[], now, u32::MAX));
-    lines.push(format!("unclaimed_nodes {}", unclaimed.len()));
+    push_fg_nodes_named(
+        lines,
+        "nodes_by_kinds",
+        &must(store.nodes_by_kinds(&[NODE_KIND], &[], u32::MAX)),
+    );
+    push_fg_nodes_named(
+        lines,
+        "unclaimed_nodes",
+        &must(store.unclaimed_nodes(&[], &[], now, u32::MAX)),
+    );
     push_fg_events(store, lines);
 }
 
@@ -1041,93 +1161,198 @@ fn push_core_queries(store: &CoreStore, now: i64, lines: &mut Vec<String>) {
     }
     for eid in &eids {
         match must(store.active_edge(eid)) {
-            Some(row) => lines.push(format!("active_edge {eid} {}", row.event_id.0)),
+            Some(row) => lines.push(format!(
+                "active_edge {eid} {}",
+                edge_line(
+                    row.event_id.0,
+                    &row.edge_id,
+                    &row.src_node_id,
+                    &row.dst_node_id,
+                    &row.kind
+                )
+            )),
             None => lines.push(format!("active_edge {eid} none")),
         }
     }
-    let filtered = must(store.nodes_by_kinds(&[NODE_KIND], &[], u32::MAX));
-    lines.push(format!("nodes_by_kinds {}", filtered.len()));
-    let unclaimed = must(store.unclaimed_nodes(&[], &[], now, u32::MAX));
-    lines.push(format!("unclaimed_nodes {}", unclaimed.len()));
+    push_core_nodes_named(
+        lines,
+        "nodes_by_kinds",
+        &must(store.nodes_by_kinds(&[NODE_KIND], &[], u32::MAX)),
+    );
+    push_core_nodes_named(
+        lines,
+        "unclaimed_nodes",
+        &must(store.unclaimed_nodes(&[], &[], now, u32::MAX)),
+    );
     push_core_events(store, lines);
 }
 
+fn push_fg_nodes_named(lines: &mut Vec<String>, label: &str, rows: &[NodeRow]) {
+    lines.push(format!("{label} {}", rows.len()));
+    for (i, row) in rows.iter().enumerate() {
+        lines.push(format!(
+            "{label}[{i}] {}",
+            node_line(row.event_id.0, &row.node_id, &row.kind, &row.value)
+        ));
+    }
+}
+
+fn push_core_nodes_named(lines: &mut Vec<String>, label: &str, rows: &[CoreNode]) {
+    lines.push(format!("{label} {}", rows.len()));
+    for (i, row) in rows.iter().enumerate() {
+        lines.push(format!(
+            "{label}[{i}] {}",
+            node_line(row.event_id.0, &row.node_id, &row.kind, &row.value)
+        ));
+    }
+}
+
+fn push_fg_edges_named(lines: &mut Vec<String>, label: &str, rows: &[EdgeRow]) {
+    lines.push(format!("{label} {}", rows.len()));
+    for (i, row) in rows.iter().enumerate() {
+        lines.push(format!(
+            "{label}[{i}] {}",
+            edge_line(
+                row.event_id.0,
+                &row.edge_id,
+                &row.src_node_id,
+                &row.dst_node_id,
+                &row.kind
+            )
+        ));
+    }
+}
+
+fn push_core_edges_named(lines: &mut Vec<String>, label: &str, rows: &[CoreEdge]) {
+    lines.push(format!("{label} {}", rows.len()));
+    for (i, row) in rows.iter().enumerate() {
+        lines.push(format!(
+            "{label}[{i}] {}",
+            edge_line(
+                row.event_id.0,
+                &row.edge_id,
+                &row.src_node_id,
+                &row.dst_node_id,
+                &row.kind
+            )
+        ));
+    }
+}
+
 fn push_fg_node_queries(store: &mut GraphStore, nid: &str, now: i64, lines: &mut Vec<String>) {
-    lines.push(format!(
-        "active_node {nid} {}",
-        must(store.active_node(nid)).len()
-    ));
-    lines.push(format!(
-        "edges_from {nid} {}",
-        must(store.edges_from(nid)).len()
-    ));
-    lines.push(format!(
-        "edges_to {nid} {}",
-        must(store.edges_to(nid)).len()
-    ));
+    push_fg_nodes_named(
+        lines,
+        &format!("active_node {nid}"),
+        &must(store.active_node(nid)),
+    );
+    push_fg_edges_named(
+        lines,
+        &format!("edges_from {nid}"),
+        &must(store.edges_from(nid)),
+    );
+    push_fg_edges_named(
+        lines,
+        &format!("edges_to {nid}"),
+        &must(store.edges_to(nid)),
+    );
     match must(store.active_lease(nid, now)) {
-        Some(row) => lines.push(format!("lease {nid} {}", row.claim_id)),
+        Some(row) => lines.push(format!(
+            "lease {nid} {}",
+            claim_line(
+                row.event_id.0,
+                &row.claim_id,
+                &row.node_id,
+                &row.holder,
+                &row.kind,
+                row.expires_at
+            )
+        )),
         None => lines.push(format!("lease {nid} none")),
     }
-    for rec in must(store.node_history(nid)) {
-        lines.push(fg_hist_node(&rec));
+    for (i, rec) in must(store.node_history(nid)).iter().enumerate() {
+        lines.push(format!(
+            "nhist[{i}] {} {}",
+            rec.recorded_at,
+            node_line(
+                rec.event_id.0,
+                &rec.row.node_id,
+                &rec.row.kind,
+                &rec.row.value
+            )
+        ));
     }
-    for rec in must(store.claim_history(nid)) {
-        lines.push(fg_hist_claim(&rec));
+    for (i, rec) in must(store.claim_history(nid)).iter().enumerate() {
+        lines.push(format!(
+            "chist[{i}] {} {}",
+            rec.recorded_at,
+            claim_line(
+                rec.event_id.0,
+                &rec.row.claim_id,
+                &rec.row.node_id,
+                &rec.row.holder,
+                &rec.row.kind,
+                rec.row.expires_at
+            )
+        ));
     }
 }
 
 fn push_core_node_queries(store: &CoreStore, nid: &str, now: i64, lines: &mut Vec<String>) {
-    lines.push(format!(
-        "active_node {nid} {}",
-        must(store.active_node(nid)).len()
-    ));
-    lines.push(format!(
-        "edges_from {nid} {}",
-        must(store.edges_from(nid)).len()
-    ));
-    lines.push(format!(
-        "edges_to {nid} {}",
-        must(store.edges_to(nid)).len()
-    ));
+    push_core_nodes_named(
+        lines,
+        &format!("active_node {nid}"),
+        &must(store.active_node(nid)),
+    );
+    push_core_edges_named(
+        lines,
+        &format!("edges_from {nid}"),
+        &must(store.edges_from(nid)),
+    );
+    push_core_edges_named(
+        lines,
+        &format!("edges_to {nid}"),
+        &must(store.edges_to(nid)),
+    );
     match must(store.active_lease(nid, now)) {
-        Some(row) => lines.push(format!("lease {nid} {}", row.claim_id)),
+        Some(row) => lines.push(format!(
+            "lease {nid} {}",
+            claim_line(
+                row.event_id.0,
+                &row.claim_id.to_string(),
+                &row.node_id,
+                &row.holder,
+                &row.kind,
+                row.expires_at
+            )
+        )),
         None => lines.push(format!("lease {nid} none")),
     }
-    for rec in must(store.node_history(nid)) {
-        lines.push(core_hist_node(&rec));
+    for (i, rec) in must(store.node_history(nid)).iter().enumerate() {
+        lines.push(format!(
+            "nhist[{i}] {} {}",
+            rec.recorded_at,
+            node_line(
+                rec.event_id.0,
+                &rec.row.node_id,
+                &rec.row.kind,
+                &rec.row.value
+            )
+        ));
     }
-    for rec in must(store.claim_history(nid)) {
-        lines.push(core_hist_claim(&rec));
+    for (i, rec) in must(store.claim_history(nid)).iter().enumerate() {
+        lines.push(format!(
+            "chist[{i}] {} {}",
+            rec.recorded_at,
+            claim_line(
+                rec.event_id.0,
+                &rec.row.claim_id.to_string(),
+                &rec.row.node_id,
+                &rec.row.holder,
+                &rec.row.kind,
+                rec.row.expires_at
+            )
+        ));
     }
-}
-
-fn fg_hist_node(rec: &Recorded<NodeRow>) -> String {
-    format!(
-        "nhist {} {} {} {} {:?}",
-        rec.event_id.0, rec.recorded_at, rec.row.node_id, rec.row.kind, rec.row.value
-    )
-}
-
-fn core_hist_node(rec: &CoreRecorded<CoreNode>) -> String {
-    format!(
-        "nhist {} {} {} {} {:?}",
-        rec.event_id.0, rec.recorded_at, rec.row.node_id, rec.row.kind, rec.row.value
-    )
-}
-
-fn fg_hist_claim(rec: &Recorded<ClaimRow>) -> String {
-    format!(
-        "chist {} {} {} {} {}",
-        rec.event_id.0, rec.recorded_at, rec.row.claim_id, rec.row.node_id, rec.row.kind
-    )
-}
-
-fn core_hist_claim(rec: &CoreRecorded<CoreClaim>) -> String {
-    format!(
-        "chist {} {} {} {} {}",
-        rec.event_id.0, rec.recorded_at, rec.row.claim_id, rec.row.node_id, rec.row.kind
-    )
 }
 
 fn push_fg_events(store: &mut GraphStore, lines: &mut Vec<String>) {
@@ -1156,8 +1381,21 @@ fn fg_change(change: &Change) -> String {
     match change {
         Change::Kind(row) => format!("k {} {} {}", row.kind, row.version, row.retired),
         Change::Node(row) => format!("n {} {} {:?}", row.node_id, row.kind, row.value),
-        Change::Edge(row) => format!("e {} {}", row.edge_id, row.kind),
-        Change::Claim(row) => format!("c {} {}", row.claim_id, row.kind),
+        Change::Edge(row) => edge_line(
+            row.event_id.0,
+            &row.edge_id,
+            &row.src_node_id,
+            &row.dst_node_id,
+            &row.kind,
+        ),
+        Change::Claim(row) => claim_line(
+            row.event_id.0,
+            &row.claim_id,
+            &row.node_id,
+            &row.holder,
+            &row.kind,
+            row.expires_at,
+        ),
         _ => "other".into(),
     }
 }
@@ -1166,8 +1404,21 @@ fn core_change(change: &CoreChange) -> String {
     match change {
         CoreChange::Kind(row) => format!("k {} {} {}", row.kind, row.version, row.retired),
         CoreChange::Node(row) => format!("n {} {} {:?}", row.node_id, row.kind, row.value),
-        CoreChange::Edge(row) => format!("e {} {}", row.edge_id, row.kind),
-        CoreChange::Claim(row) => format!("c {} {}", row.claim_id, row.kind),
+        CoreChange::Edge(row) => edge_line(
+            row.event_id.0,
+            &row.edge_id,
+            &row.src_node_id,
+            &row.dst_node_id,
+            &row.kind,
+        ),
+        CoreChange::Claim(row) => claim_line(
+            row.event_id.0,
+            &row.claim_id.to_string(),
+            &row.node_id,
+            &row.holder,
+            &row.kind,
+            row.expires_at,
+        ),
         _ => "other".into(),
     }
 }
@@ -1245,20 +1496,29 @@ fn file_len(path: &Path) -> u64 {
 }
 
 fn rss_bytes() -> u64 {
-    let Ok(text) = fs::read_to_string("/proc/self/status") else {
-        return 0;
-    };
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: u64 = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            return kb * 1024;
+    if let Ok(text) = fs::read_to_string("/proc/self/status") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                return kb * 1024;
+            }
         }
     }
-    0
+    rss_from_ps()
+}
+
+fn rss_from_ps() -> u64 {
+    let pid = process::id().to_string();
+    let Ok(output) = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output() else {
+        return 0;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let kb: u64 = text.trim().parse().unwrap_or(0);
+    kb * 1024
 }
 
 fn populate(kind: EngineKind, tier: Tier, paths: &Paths, ops: &[Op]) -> Engine {
@@ -1386,8 +1646,7 @@ fn run_w2_tier(cfg: &Config, root: &Path, report: &mut Report, ops: &[Op], tier:
     let mut core = populate(EngineKind::Core, tier, &core_paths, ops);
     warmup_reads(&mut fg, cfg);
     warmup_reads(&mut core, cfg);
-    let fg_sample = time_reads(&mut fg, cfg);
-    let core_sample = time_reads(&mut core, cfg);
+    let (fg_sample, core_sample) = abba_reads(&mut fg, &mut core, cfg);
     let parity = check_parity(&mut fg, &mut core, report);
     let fg_stats = stats_of(&fg_sample);
     let core_stats = stats_of(&core_sample);
@@ -1402,6 +1661,23 @@ fn run_w2_tier(cfg: &Config, root: &Path, report: &mut Report, ops: &[Op], tier:
         core: core_stats,
         parity,
     });
+}
+
+fn abba_reads(fg: &mut Engine, core: &mut Engine, cfg: &Config) -> (Sample, Sample) {
+    let mut fg_parts = Vec::new();
+    let mut core_parts = Vec::new();
+    for kind in [
+        EngineKind::Fg,
+        EngineKind::Core,
+        EngineKind::Core,
+        EngineKind::Fg,
+    ] {
+        match kind {
+            EngineKind::Fg => fg_parts.push(time_reads(fg, cfg)),
+            EngineKind::Core => core_parts.push(time_reads(core, cfg)),
+        }
+    }
+    (merge_samples(&fg_parts), merge_samples(&core_parts))
 }
 
 fn warmup_reads(engine: &mut Engine, cfg: &Config) {
@@ -1491,29 +1767,76 @@ fn run_w3(cfg: &Config, root: &Path, report: &mut Report) {
 }
 
 fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], tier: Tier) {
-    let fg_paths = pair_paths(root, &format!("w3-fg-{}", tier_name(tier)));
-    let core_paths = pair_paths(root, &format!("w3-core-{}", tier_name(tier)));
-    let mut fg = populate(EngineKind::Fg, tier, &fg_paths, seed_ops);
-    let mut core = populate(EngineKind::Core, tier, &core_paths, seed_ops);
     let loops = cfg.events.clamp(8, 128);
-    warmup_loops(&mut fg, 4, cfg.seed, 0);
-    warmup_loops(&mut core, 4, cfg.seed, 0);
-    let fg_sample = time_loops(&mut fg, loops, cfg.seed, 4);
-    let core_sample = time_loops(&mut core, loops, cfg.seed, 4);
+    let mut fg_parts = Vec::new();
+    let mut core_parts = Vec::new();
+    let mut last_fg = pair_paths(root, &format!("w3-fg-last-{}", tier_name(tier)));
+    let mut last_core = pair_paths(root, &format!("w3-core-last-{}", tier_name(tier)));
+    for (round, kind) in [
+        EngineKind::Fg,
+        EngineKind::Core,
+        EngineKind::Core,
+        EngineKind::Fg,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let paths = pair_paths(root, &format!("w3-{}-r{round}", tier_name(tier)));
+        let mut engine = populate(kind, tier, &paths, seed_ops);
+        warmup_loops(&mut engine, 4, cfg.seed, 0);
+        let sample = time_loops(&mut engine, loops, cfg.seed, 4);
+        match kind {
+            EngineKind::Fg => {
+                fg_parts.push(sample);
+                last_fg = paths;
+            }
+            EngineKind::Core => {
+                core_parts.push(sample);
+                last_core = paths;
+            }
+        }
+    }
+    let mut fg = reopen_w3(EngineKind::Fg, tier, &last_fg, seed_ops, loops, cfg.seed);
+    let mut core = reopen_w3(
+        EngineKind::Core,
+        tier,
+        &last_core,
+        seed_ops,
+        loops,
+        cfg.seed,
+    );
     let parity = check_parity(&mut fg, &mut core, report);
-    let fg_stats = stats_of(&fg_sample);
-    let core_stats = stats_of(&core_sample);
+    let fg_stats = stats_of(&merge_samples(&fg_parts));
+    let core_stats = stats_of(&merge_samples(&core_parts));
     report.rows.push(Row {
         workload: "W3".into(),
         tier: tier_name(tier).into(),
         speedup: speedup(&fg_stats, &core_stats),
-        fg_disk: disk_for(tier, &fg_paths, EngineKind::Fg),
-        core_disk: disk_for(tier, &core_paths, EngineKind::Core),
+        fg_disk: disk_for(tier, &last_fg, EngineKind::Fg),
+        core_disk: disk_for(tier, &last_core, EngineKind::Core),
         extra: "loops/s".into(),
         fg: fg_stats,
         core: core_stats,
         parity,
     });
+}
+
+fn reopen_w3(
+    kind: EngineKind,
+    tier: Tier,
+    paths: &Paths,
+    seed_ops: &[Op],
+    loops: u64,
+    seed: u64,
+) -> Engine {
+    if tier == Tier::InMemory {
+        let mut engine = populate(kind, tier, paths, seed_ops);
+        warmup_loops(&mut engine, 4, seed, 0);
+        let _ = time_loops(&mut engine, loops, seed, 4);
+        engine
+    } else {
+        Engine::open_existing(kind, paths)
+    }
 }
 
 fn warmup_loops(engine: &mut Engine, n: u64, seed: u64, base: u64) {
@@ -1541,13 +1864,14 @@ fn agent_loop(engine: &mut Engine, seed: u64, i: u64) {
     let Some(node_id) = node_id else {
         return;
     };
-    let claim = claim_id_at(1_000_000 + seed % 1000 + i);
+    let (claim_id, claim_uuid) = parsed_claim(1_000_000 + seed % 1000 + i);
     engine.apply_ok(&Op::AcquireClaim {
         now: now + 1,
         node_id: node_id.clone(),
         holder: "agent".into(),
         expires_at: now + CLAIM_HORIZON,
-        claim_id: claim.clone(),
+        claim_id: claim_id.clone(),
+        claim_uuid,
     });
     engine.apply_ok(&Op::RecordNode {
         now: now + 2,
@@ -1558,7 +1882,8 @@ fn agent_loop(engine: &mut Engine, seed: u64, i: u64) {
     maybe_loop_edge(engine, &node_id, now + 3, i);
     engine.apply_ok(&Op::RetireClaim {
         now: now + 4,
-        claim_id: claim,
+        claim_id,
+        claim_uuid,
     });
 }
 
@@ -1623,23 +1948,63 @@ fn run_w4(cfg: &Config, root: &Path, report: &mut Report) {
     let warm_paths = pair_paths(root, "w4-warm-fg");
     let snap = write_warm_store(&warm_paths, &ops, cut);
     let iters = cfg.events.clamp(3, 8);
-    let core_sample = time_opens(EngineKind::Core, &cold_paths_core, iters);
-    let cold_sample = time_opens(EngineKind::Fg, &cold_paths_fg, iters);
-    let warm_sample = time_opens(EngineKind::Fg, &warm_paths, iters);
+    warmup_opens(EngineKind::Fg, &cold_paths_fg);
+    warmup_opens(EngineKind::Core, &cold_paths_core);
+    warmup_opens(EngineKind::Fg, &warm_paths);
+    let (cold_sample, core_sample) = abba_opens(&cold_paths_fg, &cold_paths_core, iters);
+    let (warm_sample, _) = abba_opens(&warm_paths, &cold_paths_core, iters);
     let mut fg_cold = Engine::open_existing(EngineKind::Fg, &cold_paths_fg);
     let mut core = Engine::open_existing(EngineKind::Core, &cold_paths_core);
     let mut fg_warm = Engine::open_existing(EngineKind::Fg, &warm_paths);
     let p1 = check_parity(&mut fg_cold, &mut core, report);
     let p2 = check_parity(&mut fg_warm, &mut core, report);
-    push_w4_row(report, "W4-cold", &cold_sample, &core_sample, p1, "");
     push_w4_row(
         report,
-        "W4-warm",
-        &warm_sample,
-        &core_sample,
-        p2,
-        &format!("save_snapshot_ns={} snapshot_bytes={}", snap.0, snap.1),
+        W4Row {
+            name: "W4-cold",
+            fg: &cold_sample,
+            core: &core_sample,
+            parity: p1,
+            extra: "",
+            fg_disk: dir_bytes(&cold_paths_fg.fg),
+            core_disk: sqlite_bytes(&cold_paths_core.core),
+        },
     );
+    let warm_extra = format!("save_snapshot_ns={} snapshot_bytes={}", snap.0, snap.1);
+    push_w4_row(
+        report,
+        W4Row {
+            name: "W4-warm",
+            fg: &warm_sample,
+            core: &core_sample,
+            parity: p2,
+            extra: &warm_extra,
+            fg_disk: dir_bytes(&warm_paths.fg),
+            core_disk: sqlite_bytes(&cold_paths_core.core),
+        },
+    );
+}
+
+fn warmup_opens(kind: EngineKind, paths: &Paths) {
+    let mut engine = Engine::open_existing(kind, paths);
+    first_active_node(&mut engine);
+}
+
+fn abba_opens(fg_paths: &Paths, core_paths: &Paths, iters: u64) -> (Sample, Sample) {
+    let mut fg_parts = Vec::new();
+    let mut core_parts = Vec::new();
+    for kind in [
+        EngineKind::Fg,
+        EngineKind::Core,
+        EngineKind::Core,
+        EngineKind::Fg,
+    ] {
+        match kind {
+            EngineKind::Fg => fg_parts.push(time_opens(EngineKind::Fg, fg_paths, iters)),
+            EngineKind::Core => core_parts.push(time_opens(EngineKind::Core, core_paths, iters)),
+        }
+    }
+    (merge_samples(&fg_parts), merge_samples(&core_parts))
 }
 
 fn write_warm_store(paths: &Paths, ops: &[Op], cut: usize) -> (u64, u64) {
@@ -1681,84 +2046,138 @@ fn first_active_node(engine: &mut Engine) {
     }
 }
 
-fn push_w4_row(
-    report: &mut Report,
-    name: &str,
-    fg: &Sample,
-    core: &Sample,
+struct W4Row<'a> {
+    name: &'a str,
+    fg: &'a Sample,
+    core: &'a Sample,
     parity: bool,
-    extra: &str,
-) {
-    let fg_stats = stats_of(fg);
-    let core_stats = stats_of(core);
+    extra: &'a str,
+    fg_disk: u64,
+    core_disk: u64,
+}
+
+fn push_w4_row(report: &mut Report, row: W4Row<'_>) {
+    let fg_stats = stats_of(row.fg);
+    let core_stats = stats_of(row.core);
     report.rows.push(Row {
-        workload: name.into(),
+        workload: row.name.into(),
         tier: "durable_single".into(),
         speedup: speedup(&fg_stats, &core_stats),
-        fg_disk: 0,
-        core_disk: 0,
-        extra: extra.into(),
+        fg_disk: row.fg_disk,
+        core_disk: row.core_disk,
+        extra: row.extra.into(),
+        fg: fg_stats,
+        core: core_stats,
+        parity: row.parity,
+    });
+}
+
+fn w5_counts(workers: u64) -> (u64, u64) {
+    let workers = workers.max(2);
+    let writers = (workers / 2).max(1);
+    let readers = workers.saturating_sub(writers).max(1);
+    (writers, readers)
+}
+
+fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
+    let (writers, readers) = w5_counts(cfg.workers);
+    let ops_each = (cfg.events / writers).max(8);
+    let mut fg_writer_parts = Vec::new();
+    let mut core_writer_parts = Vec::new();
+    let mut fg_reader_parts = Vec::new();
+    let mut core_reader_parts = Vec::new();
+    let mut last_fg = pair_paths(root, "w5-fg-last");
+    let mut last_core = pair_paths(root, "w5-core-last");
+    let mut fg_retries = 0;
+    let mut core_retries = 0;
+    let mut fg_errors = 0;
+    let mut core_errors = 0;
+    for (round, kind) in [
+        EngineKind::Fg,
+        EngineKind::Core,
+        EngineKind::Core,
+        EngineKind::Fg,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let paths = pair_paths(root, &format!("w5-r{round}"));
+        seed_w5(kind, &paths);
+        let result = run_w5_engine(kind, &paths, writers, readers, ops_each, cfg.seed);
+        match kind {
+            EngineKind::Fg => {
+                fg_writer_parts.push(result.writer);
+                fg_reader_parts.push(result.reader);
+                fg_retries += result.retries;
+                fg_errors += result.errors;
+                last_fg = paths;
+            }
+            EngineKind::Core => {
+                core_writer_parts.push(result.writer);
+                core_reader_parts.push(result.reader);
+                core_retries += result.retries;
+                core_errors += result.errors;
+                last_core = paths;
+            }
+        }
+    }
+    let expected_ids = expected_w5_nodes(writers, ops_each);
+    let fg_ids = reopen_node_ids(EngineKind::Fg, &last_fg);
+    let core_ids = reopen_node_ids(EngineKind::Core, &last_core);
+    let expected_events = 2 + writers * ops_each;
+    let fg_events = reopen_events(EngineKind::Fg, &last_fg);
+    let core_events = reopen_events(EngineKind::Core, &last_core);
+    let parity = fg_ids == expected_ids
+        && core_ids == expected_ids
+        && fg_events == expected_events
+        && core_events == expected_events
+        && fg_errors == 0
+        && core_errors == 0;
+    if !parity {
+        report.parity_ok = false;
+        println!(
+            "PARITY FAIL W5 fg_events={fg_events} core_events={core_events} expected={expected_events} fg_err={fg_errors} core_err={core_errors}"
+        );
+        dump_diff(&fg_ids, &core_ids);
+        dump_diff(&expected_ids, &fg_ids);
+    }
+    let fg_stats = stats_of(&merge_samples(&fg_writer_parts));
+    let core_stats = stats_of(&merge_samples(&core_writer_parts));
+    let fg_reader = stats_of(&merge_samples(&fg_reader_parts));
+    let core_reader = stats_of(&merge_samples(&core_reader_parts));
+    report.rows.push(Row {
+        workload: "W5".into(),
+        tier: "durable_single".into(),
+        speedup: speedup(&fg_stats, &core_stats),
+        fg_disk: dir_bytes(&last_fg.fg),
+        core_disk: sqlite_bytes(&last_core.core),
+        extra: format!(
+            "writers={writers} readers={readers} retries fg={fg_retries} core={core_retries} reader_p50_ns fg={} core={}",
+            fg_reader.p50, core_reader.p50
+        ),
         fg: fg_stats,
         core: core_stats,
         parity,
     });
-}
-
-fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
-    let writers = 2u64;
-    let readers = cfg.workers.saturating_sub(writers).max(2);
-    let ops_each = (cfg.events / writers).max(8);
-    let fg_paths = pair_paths(root, "w5-fg");
-    let core_paths = pair_paths(root, "w5-core");
-    seed_w5(EngineKind::Fg, &fg_paths);
-    seed_w5(EngineKind::Core, &core_paths);
-    let fg = run_w5_engine(
-        EngineKind::Fg,
-        &fg_paths,
-        writers,
-        readers,
-        ops_each,
-        cfg.seed,
-    );
-    let core = run_w5_engine(
-        EngineKind::Core,
-        &core_paths,
-        writers,
-        readers,
-        ops_each,
-        cfg.seed,
-    );
-    let expected = 2 + writers * ops_each;
-    let fg_ok = fg.events == expected && fg.errors == 0;
-    let core_ok = core.events == expected && core.errors == 0;
-    let parity = fg_ok && core_ok && fg.nodes == core.nodes;
-    if !parity {
-        report.parity_ok = false;
-        println!(
-            "PARITY FAIL W5 fg_events={} core_events={} expected={} fg_err={} core_err={} fg_nodes={} core_nodes={}",
-            fg.events, core.events, expected, fg.errors, core.errors, fg.nodes, core.nodes
-        );
-    }
     report.rows.push(Row {
-        workload: "W5".into(),
+        workload: "W5-readers".into(),
         tier: "durable_single".into(),
-        speedup: speedup(&fg.stats, &core.stats),
-        fg_disk: dir_bytes(&fg_paths.fg),
-        core_disk: sqlite_bytes(&core_paths.core),
+        speedup: speedup(&fg_reader, &core_reader),
+        fg_disk: dir_bytes(&last_fg.fg),
+        core_disk: sqlite_bytes(&last_core.core),
         extra: format!(
-            "retries fg={} core={} readers={}",
-            fg.retries, core.retries, readers
+            "reader processes fg/core p95_ns {}/{}",
+            fg_reader.p95, core_reader.p95
         ),
-        fg: fg.stats,
-        core: core.stats,
+        fg: fg_reader,
+        core: core_reader,
         parity,
     });
 }
 
 struct MpResult {
-    stats: Stats,
-    events: u64,
-    nodes: u64,
+    writer: Sample,
+    reader: Sample,
     retries: u64,
     errors: u64,
 }
@@ -1802,36 +2221,38 @@ fn run_w5_engine(
             writers + rid,
         ));
     }
-    let mut lat_ns = Vec::new();
+    let mut writer_lat = Vec::new();
+    let mut reader_lat = Vec::new();
     let mut retries = 0;
     let mut errors = 0;
-    let mut elapsed_ns = 0;
+    let mut writer_elapsed = 0;
+    let mut reader_elapsed = 0;
     collect_workers(
         writers_h,
-        &mut lat_ns,
+        &mut writer_lat,
         &mut retries,
         &mut errors,
-        &mut elapsed_ns,
+        &mut writer_elapsed,
     );
     let _ = fs::write(dir.join("done"), b"1");
     collect_workers(
         readers_h,
-        &mut lat_ns,
+        &mut reader_lat,
         &mut retries,
         &mut errors,
-        &mut elapsed_ns,
+        &mut reader_elapsed,
     );
-    let (events, nodes) = reopen_counts(kind, paths);
-    let ops = writers * ops_each;
-    let stats = stats_of(&Sample {
-        lat_ns,
-        elapsed_ns,
-        ops,
-    });
     MpResult {
-        stats,
-        events,
-        nodes,
+        writer: Sample {
+            lat_ns: writer_lat,
+            elapsed_ns: writer_elapsed,
+            ops: writers * ops_each,
+        },
+        reader: Sample {
+            lat_ns: reader_lat,
+            elapsed_ns: reader_elapsed,
+            ops: readers,
+        },
         retries,
         errors,
     }
@@ -1925,17 +2346,40 @@ fn core_last_event(store: &CoreStore) -> u64 {
         .unwrap_or(0)
 }
 
-fn reopen_counts(kind: EngineKind, paths: &Paths) -> (u64, u64) {
+fn reopen_events(kind: EngineKind, paths: &Paths) -> u64 {
     let mut engine = Engine::open_existing(kind, paths);
-    let events = match &mut engine {
+    match &mut engine {
         Engine::Fg(store) => store.graph_state().last_event_id(),
         Engine::Core(store) => core_last_event(store),
+    }
+}
+
+fn reopen_node_ids(kind: EngineKind, paths: &Paths) -> Vec<String> {
+    let mut engine = Engine::open_existing(kind, paths);
+    let mut ids = match &mut engine {
+        Engine::Fg(store) => must(store.active_nodes())
+            .into_iter()
+            .map(|row| row.node_id)
+            .collect::<Vec<_>>(),
+        Engine::Core(store) => must(store.active_nodes())
+            .into_iter()
+            .map(|row| row.node_id)
+            .collect::<Vec<_>>(),
     };
-    let nodes = match &mut engine {
-        Engine::Fg(store) => must(store.active_nodes()).len() as u64,
-        Engine::Core(store) => must(store.active_nodes()).len() as u64,
-    };
-    (events, nodes)
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn expected_w5_nodes(writers: u64, ops_each: u64) -> Vec<String> {
+    let mut ids = Vec::new();
+    for wid in 0..writers {
+        for i in 0..ops_each {
+            ids.push(format!("w{wid}-n{i}"));
+        }
+    }
+    ids.sort();
+    ids
 }
 
 fn run_worker(cfg: &Config) {
@@ -2068,23 +2512,27 @@ fn run_w6(cfg: &Config, root: &Path, report: &mut Report) {
         &core_paths,
         &ops,
     ));
+    let mut fg = Engine::open_existing(EngineKind::Fg, &fg_paths);
+    let mut core = Engine::open_existing(EngineKind::Core, &core_paths);
+    let parity = check_parity(&mut fg, &mut core, report);
     let fg_disk = dir_bytes(&fg_paths.fg);
     let core_disk = sqlite_bytes(&core_paths.core);
     let logical = logical_bytes(&ops);
     let events = ops.len() as u64;
+    let disk_ratio = if fg_disk > 0 {
+        finite_f64((core_disk as f64) / (fg_disk as f64))
+    } else {
+        0.0
+    };
     report.rows.push(Row {
         workload: "W6".into(),
         tier: "durable_single".into(),
         fg: empty_stats(),
         core: empty_stats(),
-        speedup: if fg_disk > 0 {
-            (core_disk as f64) / (fg_disk as f64)
-        } else {
-            0.0
-        },
+        speedup: disk_ratio,
         fg_disk,
         core_disk,
-        parity: true,
+        parity,
         extra: format!(
             "logical_bytes={logical} fg_bpe={:.2} core_bpe={:.2} rss={}",
             fg_disk as f64 / events.max(1) as f64,
@@ -2109,7 +2557,7 @@ fn print_scorecard(report: &Report) {
         "c_p99us",
         "c_ops/s",
         "speedup",
-        "diskMB",
+        "fg/coreMB",
         "parity"
     );
     for row in &report.rows {
@@ -2118,10 +2566,14 @@ fn print_scorecard(report: &Report) {
 }
 
 fn print_row(row: &Row) {
-    let disk = (row.fg_disk + row.core_disk) as f64 / 1_048_576.0;
+    let disk = format!(
+        "{:.3}/{:.3}",
+        row.fg_disk as f64 / 1_048_576.0,
+        row.core_disk as f64 / 1_048_576.0
+    );
     let parity = if row.parity { "PASS" } else { "FAIL" };
     println!(
-        "{:<10} {:<16} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>8.2} {:>8.3} {:>6}",
+        "{:<10} {:<16} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>8.2} {:>12} {:>6}",
         row.workload,
         row.tier,
         us(row.fg.p50),
@@ -2132,7 +2584,7 @@ fn print_row(row: &Row) {
         us(row.core.p95),
         us(row.core.p99),
         row.core.ops_per_s,
-        row.speedup,
+        finite_f64(row.speedup),
         disk,
         parity
     );
@@ -2199,7 +2651,10 @@ fn push_result_row(out: &mut String, row: &Row, engine: &str, stats: &Stats, dis
     out.push_str(&format!("      \"p95_ns\": {},\n", stats.p95));
     out.push_str(&format!("      \"p99_ns\": {},\n", stats.p99));
     out.push_str(&format!("      \"p999_ns\": {},\n", stats.p999));
-    out.push_str(&format!("      \"ops_per_s\": {:.6},\n", stats.ops_per_s));
+    out.push_str(&format!(
+        "      \"ops_per_s\": {:.6},\n",
+        finite_f64(stats.ops_per_s)
+    ));
     out.push_str(&format!("      \"disk_bytes\": {disk},\n"));
     out.push_str(&format!("      \"parity\": {},\n", json_str(parity)));
     out.push_str(&format!("      \"extra\": {}\n", json_str(&row.extra)));
@@ -2214,7 +2669,10 @@ fn push_speedups(out: &mut String, report: &Report) {
             json_str(&row.workload)
         ));
         out.push_str(&format!("      \"tier\": {},\n", json_str(&row.tier)));
-        out.push_str(&format!("      \"speedup\": {:.6}\n", row.speedup));
+        out.push_str(&format!(
+            "      \"speedup\": {:.6}\n",
+            finite_f64(row.speedup)
+        ));
         out.push_str("    }");
         if i + 1 != report.rows.len() {
             out.push_str(",\n");
