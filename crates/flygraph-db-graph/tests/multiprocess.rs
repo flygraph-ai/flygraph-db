@@ -72,7 +72,7 @@ fn snapshot_tail_fast_startup() {
     }
     let store = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(store.graph_state().last_event_id(), 4);
-    assert_eq!(store.graph_state().nodes.len(), 2);
+    assert_eq!(store.graph_state().nodes().len(), 2);
     let reader = GraphReader::open_dir(&dir).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(reader.graph_state(), store.graph_state());
     let _ = fs::remove_dir_all(&dir);
@@ -155,7 +155,7 @@ fn multiprocess_writer_and_reader_refresh() {
     wait_ok(writer);
     wait_ok(reader);
     let store = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(store.graph_state().nodes.len(), 8);
+    assert_eq!(store.graph_state().nodes().len(), 8);
     let _ = fs::remove_dir_all(&dir);
 }
 

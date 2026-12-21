@@ -386,14 +386,6 @@ fn decode_claim_row(bs: &[u8]) -> Option<(ClaimRec, &[u8])> {
     ))
 }
 
-fn encode_list<T>(rows: &[T], enc: fn(&T) -> Vec<u8>) -> Vec<u8> {
-    let mut out = encode_u32(rows.len() as u32);
-    for row in rows {
-        out.extend(enc(row));
-    }
-    out
-}
-
 type RowDecoder<T> = fn(&[u8]) -> Option<(T, &[u8])>;
 
 fn decode_list<T>(bs: &[u8], dec: RowDecoder<T>) -> Option<(Vec<T>, &[u8])> {
@@ -407,13 +399,30 @@ fn decode_list<T>(bs: &[u8], dec: RowDecoder<T>) -> Option<(Vec<T>, &[u8])> {
     Some((rows, rest))
 }
 
-pub fn encode_graph_state(s: &GraphState) -> Vec<u8> {
-    let mut out = encode_list(&s.events, encode_event_row);
-    out.extend(encode_list(&s.vocab, encode_vocab_row));
-    out.extend(encode_list(&s.nodes, encode_node_row));
-    out.extend(encode_list(&s.edges, encode_edge_row));
-    out.extend(encode_list(&s.claims, encode_claim_row));
+fn encode_rev<T>(rows: &[T], enc: fn(&T) -> Vec<u8>) -> Vec<u8> {
+    let mut out = encode_u32(rows.len() as u32);
+    for row in rows.iter().rev() {
+        out.extend(enc(row));
+    }
     out
+}
+
+pub fn encode_graph_state(s: &GraphState) -> Vec<u8> {
+    let vocab = crate::index::vocab_wire(&s.vocab);
+    let mut out = encode_rev(&s.events, encode_event_row);
+    out.extend(encode_u32(vocab.len() as u32));
+    for row in vocab {
+        out.extend(encode_vocab_row(row));
+    }
+    out.extend(encode_rev(&s.nodes, encode_node_row));
+    out.extend(encode_rev(&s.edges, encode_edge_row));
+    out.extend(encode_rev(&s.claims, encode_claim_row));
+    out
+}
+
+fn chrono_from_wire<T>(mut rows: Vec<T>) -> Vec<T> {
+    rows.reverse();
+    rows
 }
 
 pub fn decode_graph_state(bs: &[u8]) -> Option<GraphState> {
@@ -423,13 +432,13 @@ pub fn decode_graph_state(bs: &[u8]) -> Option<GraphState> {
     let (edges, r4) = decode_list(r3, decode_edge_row)?;
     let (claims, r5) = decode_list(r4, decode_claim_row)?;
     if r5.is_empty() {
-        Some(GraphState {
-            events,
-            vocab,
-            nodes,
-            edges,
-            claims,
-        })
+        Some(GraphState::assemble(
+            chrono_from_wire(events),
+            crate::index::vocab_chrono(vocab),
+            chrono_from_wire(nodes),
+            chrono_from_wire(edges),
+            chrono_from_wire(claims),
+        ))
     } else {
         None
     }

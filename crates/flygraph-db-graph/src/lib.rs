@@ -3,6 +3,7 @@
 mod apply;
 mod codec;
 mod error;
+mod index;
 mod model;
 mod query;
 mod reader;

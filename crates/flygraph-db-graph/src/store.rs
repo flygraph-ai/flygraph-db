@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use flygraph_db::{EventId as LogEventId, EventLog};
 
-use crate::apply::step;
+use crate::apply::{apply_checked, check_op};
 use crate::codec::encode_graph_op;
 use crate::error::{StoreError, map_log};
 use crate::model::{
@@ -186,11 +186,12 @@ impl GraphStore {
     fn apply_write_locked(&mut self, now: i64, op: WriteOp) -> Result<EventId, StoreError> {
         self.catch_up()?;
         let prev = self.applied_seq;
-        let (id, next) = step(&self.state, now, &op)?;
+        let ev = check_op(&self.state, now, &op)?;
+        let id = ev.event_id;
         let payload = encode_graph_op(&op);
         let ts = monotonic_ts(self.log.last_timestamp(), now);
         let rec = self.log.append(ts, &payload).map_err(map_log)?;
-        self.commit_write(prev, rec.id.0, next)?;
+        self.commit_write(prev, rec.id.0, ev, &op)?;
         Ok(EventId(id as i64))
     }
 
@@ -198,10 +199,11 @@ impl GraphStore {
         &mut self,
         prev: u64,
         written: u64,
-        next: GraphState,
+        ev: crate::model::EventRow,
+        op: &WriteOp,
     ) -> Result<(), StoreError> {
         if written == prev.saturating_add(1) {
-            self.state = next;
+            apply_checked(&mut self.state, ev, op);
             self.applied_seq = written;
             return Ok(());
         }

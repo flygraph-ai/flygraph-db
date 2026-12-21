@@ -108,14 +108,49 @@ pub struct VocabState {
     pub kinds: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct GraphState {
-    pub events: Vec<EventRow>,
-    pub vocab: Vec<VocabRow>,
-    pub nodes: Vec<NodeRec>,
-    pub edges: Vec<EdgeRec>,
-    pub claims: Vec<ClaimRec>,
+    pub(crate) events: Vec<EventRow>,
+    pub(crate) vocab: Vec<VocabRow>,
+    pub(crate) nodes: Vec<NodeRec>,
+    pub(crate) edges: Vec<EdgeRec>,
+    pub(crate) claims: Vec<ClaimRec>,
+    pub(crate) index: Box<crate::index::GraphIndex>,
 }
+
+impl GraphState {
+    pub fn events(&self) -> &[EventRow] {
+        &self.events
+    }
+
+    pub fn vocab(&self) -> &[VocabRow] {
+        &self.vocab
+    }
+
+    pub fn nodes(&self) -> &[NodeRec] {
+        &self.nodes
+    }
+
+    pub fn edges(&self) -> &[EdgeRec] {
+        &self.edges
+    }
+
+    pub fn claims(&self) -> &[ClaimRec] {
+        &self.claims
+    }
+}
+
+impl PartialEq for GraphState {
+    fn eq(&self, other: &Self) -> bool {
+        self.events == other.events
+            && self.vocab == other.vocab
+            && self.nodes == other.nodes
+            && self.edges == other.edges
+            && self.claims == other.claims
+    }
+}
+
+impl Eq for GraphState {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOp {
@@ -154,12 +189,12 @@ pub enum WriteOp {
 }
 
 pub fn implicit_genesis(t0: i64) -> GraphState {
-    GraphState {
-        events: vec![EventRow {
+    GraphState::assemble(
+        vec![EventRow {
             event_id: 1,
             recorded_at: t0,
         }],
-        vocab: vec![
+        vec![
             VocabRow {
                 event_id: 1,
                 kind: K_LEASE.into(),
@@ -173,10 +208,10 @@ pub fn implicit_genesis(t0: i64) -> GraphState {
                 version: 1,
             },
         ],
-        nodes: Vec::new(),
-        edges: Vec::new(),
-        claims: Vec::new(),
-    }
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 pub fn to_event_id(n: u64) -> EventId {

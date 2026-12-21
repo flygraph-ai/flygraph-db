@@ -24,49 +24,74 @@ fn next_event(s: &GraphState, now: i64) -> EventRow {
     }
 }
 
-fn push_event(s: &GraphState, ev: EventRow) -> GraphState {
-    let mut events = vec![ev];
-    events.extend(s.events.clone());
-    GraphState {
-        events,
-        vocab: s.vocab.clone(),
-        nodes: s.nodes.clone(),
-        edges: s.edges.clone(),
-        claims: s.claims.clone(),
-    }
-}
-
-pub fn step(s: &GraphState, now: i64, op: &WriteOp) -> Result<(u64, GraphState), StoreError> {
+pub fn check_op(s: &GraphState, now: i64, op: &WriteOp) -> Result<EventRow, StoreError> {
     let ev = next_event(s, now);
     match op {
-        WriteOp::AddKind { kind } => step_add_kind(s, ev, kind),
-        WriteOp::RetireKind { kind } => step_retire_kind(s, ev, kind),
+        WriteOp::AddKind { kind } => check_add_kind(s, kind)?,
+        WriteOp::RetireKind { kind } => check_retire_kind(s, kind)?,
         WriteOp::RecordNode {
             node_id,
             kind,
             value,
-        } => step_record_node(s, ev, node_id, kind, value),
+        } => check_node_write(s, node_id, kind, value)?,
         WriteOp::RecordEdge {
             edge_id,
             src,
             dst,
             kind,
-        } => step_record_edge(s, ev, edge_id, src, dst, kind),
+        } => check_edge_write(s, edge_id, src, dst, kind)?,
+        WriteOp::AcquireClaim {
+            node_id,
+            expires_at,
+            claim_id,
+            ..
+        } => check_acquire(s, &ev, node_id, *expires_at, claim_id)?,
+        WriteOp::RetireClaim { claim_id } => {
+            check_retire_claim(s, claim_id)?;
+        }
+        WriteOp::TransferClaim {
+            old_claim_id,
+            new_expires_at,
+            new_claim_id,
+            ..
+        } => {
+            check_transfer(s, &ev, old_claim_id, *new_expires_at, new_claim_id)?;
+        }
+    }
+    Ok(ev)
+}
+
+pub fn apply_checked(s: &mut GraphState, ev: EventRow, op: &WriteOp) {
+    s.push_event_row(ev.clone());
+    match op {
+        WriteOp::AddKind { kind } => apply_add_kind(s, &ev, kind),
+        WriteOp::RetireKind { kind } => apply_retire_kind(s, &ev, kind),
+        WriteOp::RecordNode {
+            node_id,
+            kind,
+            value,
+        } => apply_record_node(s, &ev, node_id, kind, value),
+        WriteOp::RecordEdge {
+            edge_id,
+            src,
+            dst,
+            kind,
+        } => apply_record_edge(s, &ev, edge_id, src, dst, kind),
         WriteOp::AcquireClaim {
             node_id,
             holder,
             expires_at,
             claim_id,
-        } => step_acquire_claim(s, ev, node_id, holder, *expires_at, claim_id),
-        WriteOp::RetireClaim { claim_id } => step_retire_claim(s, ev, claim_id),
+        } => apply_acquire_claim(s, &ev, node_id, holder, *expires_at, claim_id),
+        WriteOp::RetireClaim { claim_id } => apply_retire_claim(s, &ev, claim_id),
         WriteOp::TransferClaim {
             old_claim_id,
             new_holder,
             new_expires_at,
             new_claim_id,
-        } => step_transfer_claim(
+        } => apply_transfer_claim(
             s,
-            ev,
+            &ev,
             old_claim_id,
             new_holder,
             *new_expires_at,
@@ -75,11 +100,14 @@ pub fn step(s: &GraphState, now: i64, op: &WriteOp) -> Result<(u64, GraphState),
     }
 }
 
-fn step_add_kind(
-    s: &GraphState,
-    ev: EventRow,
-    kind: &str,
-) -> Result<(u64, GraphState), StoreError> {
+pub fn step_in_place(s: &mut GraphState, now: i64, op: &WriteOp) -> Result<u64, StoreError> {
+    let ev = check_op(s, now, op)?;
+    let id = ev.event_id;
+    apply_checked(s, ev, op);
+    Ok(id)
+}
+
+fn check_add_kind(s: &GraphState, kind: &str) -> Result<(), StoreError> {
     if is_reserved(kind) {
         return Err(StoreError::InvariantViolation(
             "INVARIANT: kind name is reserved".into(),
@@ -95,24 +123,19 @@ fn step_add_kind(
             "INVARIANT: kind already exists".into(),
         ));
     }
-    let mut next = push_event(s, ev.clone());
-    next.vocab.insert(
-        0,
-        VocabRow {
-            event_id: ev.event_id,
-            kind: kind.into(),
-            action: VocabAction::Add,
-            version: s.vocab_version() + 1,
-        },
-    );
-    Ok((ev.event_id, next))
+    Ok(())
 }
 
-fn step_retire_kind(
-    s: &GraphState,
-    ev: EventRow,
-    kind: &str,
-) -> Result<(u64, GraphState), StoreError> {
+fn apply_add_kind(s: &mut GraphState, ev: &EventRow, kind: &str) {
+    s.push_vocab_row(VocabRow {
+        event_id: ev.event_id,
+        kind: kind.into(),
+        action: VocabAction::Add,
+        version: s.vocab_version() + 1,
+    });
+}
+
+fn check_retire_kind(s: &GraphState, kind: &str) -> Result<(), StoreError> {
     if is_seed_kind(kind) {
         return Err(StoreError::InvariantViolation(
             "INVARIANT: seed kind is permanently locked".into(),
@@ -126,38 +149,31 @@ fn step_retire_kind(
             "INVARIANT: kind already retired".into(),
         ));
     }
-    let mut next = push_event(s, ev.clone());
-    next.vocab.insert(
-        0,
-        VocabRow {
-            event_id: ev.event_id,
-            kind: kind.into(),
-            action: VocabAction::Retire,
-            version: s.vocab_version() + 1,
-        },
-    );
-    Ok((ev.event_id, next))
+    Ok(())
 }
 
-fn step_record_node(
-    s: &GraphState,
-    ev: EventRow,
+fn apply_retire_kind(s: &mut GraphState, ev: &EventRow, kind: &str) {
+    s.push_vocab_row(VocabRow {
+        event_id: ev.event_id,
+        kind: kind.into(),
+        action: VocabAction::Retire,
+        version: s.vocab_version() + 1,
+    });
+}
+
+fn apply_record_node(
+    s: &mut GraphState,
+    ev: &EventRow,
     nid: &str,
     kind: &str,
     value: &Option<String>,
-) -> Result<(u64, GraphState), StoreError> {
-    check_node_write(s, nid, kind, value)?;
-    let mut next = push_event(s, ev.clone());
-    next.nodes.insert(
-        0,
-        NodeRec {
-            event_id: ev.event_id,
-            node_id: nid.into(),
-            kind: kind.into(),
-            value: value.clone(),
-        },
-    );
-    Ok((ev.event_id, next))
+) {
+    s.push_node_row(NodeRec {
+        event_id: ev.event_id,
+        node_id: nid.into(),
+        kind: kind.into(),
+        value: value.clone(),
+    });
 }
 
 fn check_node_write(
@@ -194,27 +210,21 @@ fn check_node_write(
     Ok(())
 }
 
-fn step_record_edge(
-    s: &GraphState,
-    ev: EventRow,
+fn apply_record_edge(
+    s: &mut GraphState,
+    ev: &EventRow,
     eid: &str,
     src: &str,
     dst: &str,
     kind: &str,
-) -> Result<(u64, GraphState), StoreError> {
-    check_edge_write(s, eid, src, dst, kind)?;
-    let mut next = push_event(s, ev.clone());
-    next.edges.insert(
-        0,
-        EdgeRec {
-            event_id: ev.event_id,
-            edge_id: eid.into(),
-            src_node_id: src.into(),
-            dst_node_id: dst.into(),
-            kind: kind.into(),
-        },
-    );
-    Ok((ev.event_id, next))
+) {
+    s.push_edge_row(EdgeRec {
+        event_id: ev.event_id,
+        edge_id: eid.into(),
+        src_node_id: src.into(),
+        dst_node_id: dst.into(),
+        kind: kind.into(),
+    });
 }
 
 fn check_edge_write(
@@ -272,28 +282,22 @@ fn check_edge_endpoints(
     Ok(())
 }
 
-fn step_acquire_claim(
-    s: &GraphState,
-    ev: EventRow,
+fn apply_acquire_claim(
+    s: &mut GraphState,
+    ev: &EventRow,
     nid: &str,
     holder: &str,
     exp: i64,
     cid: &str,
-) -> Result<(u64, GraphState), StoreError> {
-    check_acquire(s, &ev, nid, exp, cid)?;
-    let mut next = push_event(s, ev.clone());
-    next.claims.insert(
-        0,
-        ClaimRec {
-            event_id: ev.event_id,
-            claim_id: cid.into(),
-            node_id: nid.into(),
-            holder: holder.into(),
-            kind: K_LEASE.into(),
-            expires_at: exp,
-        },
-    );
-    Ok((ev.event_id, next))
+) {
+    s.push_claim_row(ClaimRec {
+        event_id: ev.event_id,
+        claim_id: cid.into(),
+        node_id: nid.into(),
+        holder: holder.into(),
+        kind: K_LEASE.into(),
+        expires_at: exp,
+    });
 }
 
 fn check_acquire(
@@ -331,22 +335,23 @@ fn check_acquire(
     Ok(())
 }
 
-fn step_retire_claim(
-    s: &GraphState,
-    ev: EventRow,
-    cid: &str,
-) -> Result<(u64, GraphState), StoreError> {
-    let Some(old) = s.claim_lease(cid) else {
+fn check_retire_claim(s: &GraphState, cid: &str) -> Result<(), StoreError> {
+    if s.claim_lease(cid).is_none() {
         return Err(StoreError::NotFound("NOT_FOUND: unknown claim_id".into()));
-    };
+    }
     if s.claim_retired(cid) {
         return Err(StoreError::InvariantViolation(
             "INVARIANT: claim already retired".into(),
         ));
     }
-    let mut next = push_event(s, ev.clone());
-    next.claims.insert(0, retired_claim(&ev, cid, old));
-    Ok((ev.event_id, next))
+    Ok(())
+}
+
+fn apply_retire_claim(s: &mut GraphState, ev: &EventRow, cid: &str) {
+    let Some(old) = s.claim_lease(cid).cloned() else {
+        return;
+    };
+    s.push_claim_row(retired_claim(ev, cid, &old));
 }
 
 fn retired_claim(ev: &EventRow, cid: &str, old: &ClaimRec) -> ClaimRec {
@@ -360,29 +365,26 @@ fn retired_claim(ev: &EventRow, cid: &str, old: &ClaimRec) -> ClaimRec {
     }
 }
 
-fn step_transfer_claim(
-    s: &GraphState,
-    ev: EventRow,
+fn apply_transfer_claim(
+    s: &mut GraphState,
+    ev: &EventRow,
     old_cid: &str,
     new_holder: &str,
     new_exp: i64,
     new_cid: &str,
-) -> Result<(u64, GraphState), StoreError> {
-    let old = check_transfer(s, &ev, old_cid, new_exp, new_cid)?;
-    let mut next = push_event(s, ev.clone());
-    next.claims.insert(0, retired_claim(&ev, old_cid, &old));
-    next.claims.insert(
-        0,
-        ClaimRec {
-            event_id: ev.event_id,
-            claim_id: new_cid.into(),
-            node_id: old.node_id,
-            holder: new_holder.into(),
-            kind: K_LEASE.into(),
-            expires_at: new_exp,
-        },
-    );
-    Ok((ev.event_id, next))
+) {
+    let Some(old) = s.claim_lease(old_cid).cloned() else {
+        return;
+    };
+    s.push_claim_row(retired_claim(ev, old_cid, &old));
+    s.push_claim_row(ClaimRec {
+        event_id: ev.event_id,
+        claim_id: new_cid.into(),
+        node_id: old.node_id,
+        holder: new_holder.into(),
+        kind: K_LEASE.into(),
+        expires_at: new_exp,
+    });
 }
 
 fn check_transfer(
@@ -391,7 +393,7 @@ fn check_transfer(
     old_cid: &str,
     new_exp: i64,
     new_cid: &str,
-) -> Result<ClaimRec, StoreError> {
+) -> Result<(), StoreError> {
     let Some(old) = s.claim_lease(old_cid) else {
         return Err(StoreError::NotFound("NOT_FOUND: unknown claim_id".into()));
     };
@@ -420,15 +422,12 @@ fn check_transfer(
             "INVARIANT: new_expires_at must be > recorded_at".into(),
         ));
     }
-    Ok(old.clone())
+    Ok(())
 }
 
-pub fn apply_payload(s: &GraphState, timestamp: i64, payload: &[u8]) -> GraphState {
-    match decode_graph_op(payload) {
-        None => s.clone(),
-        Some(op) => match step(s, timestamp, &op) {
-            Ok((_, next)) => next,
-            Err(_) => s.clone(),
-        },
-    }
+pub fn apply_payload_in_place(s: &mut GraphState, timestamp: i64, payload: &[u8]) {
+    let Some(op) = decode_graph_op(payload) else {
+        return;
+    };
+    let _ = step_in_place(s, timestamp, &op);
 }
