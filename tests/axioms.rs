@@ -78,16 +78,20 @@ fn compile_modules(dir: &Path) {
     }
 }
 
-fn run_lean(source: String) -> Vec<String> {
+fn lean_build_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("flygraph-db-lean-axioms");
     let _ = fs::create_dir_all(&dir);
     compile_modules(&dir);
+    dir
+}
+
+fn run_lean(dir: &Path, source: String) -> Vec<String> {
     let check = dir.join("Check.lean");
     fs::write(&check, source).unwrap_or_else(|e| panic!("{e:?}"));
     let output = Command::new("lean")
-        .env("LEAN_PATH", &dir)
+        .env("LEAN_PATH", dir)
         .arg("--root")
-        .arg(&dir)
+        .arg(dir)
         .arg(&check)
         .output()
         .unwrap_or_else(|e| panic!("{e:?}"));
@@ -299,12 +303,12 @@ fn theorem_names(source: &str) -> Vec<String> {
     names
 }
 
-fn assert_standard_axioms(import: &str, namespace: &str, names: &[String]) {
+fn assert_standard_axioms(dir: &Path, import: &str, namespace: &str, names: &[String]) {
     let mut source = format!("import {import}\n");
     for name in names {
         source.push_str(&format!("#print axioms {namespace}.{name}\n"));
     }
-    let reports = run_lean(source);
+    let reports = run_lean(dir, source);
     assert_eq!(reports.len(), names.len(), "{reports:#?}");
     for report in &reports {
         for axiom in axioms_of(report) {
@@ -335,9 +339,20 @@ fn lean_toolchain_and_axioms() {
         event_names.extend(column0_theorems(source));
     }
     assert!(!event_names.is_empty());
-    assert_standard_axioms("Reader", "EventLogSpec", &event_names);
-    assert_standard_axioms("FlygraphCore", "GraphStoreSpec", &theorem_names(SOURCES[6]));
-    assert_standard_axioms("GraphBridge", "GraphBridge", &theorem_names(SOURCES[7]));
+    let dir = lean_build_dir();
+    assert_standard_axioms(&dir, "Reader", "EventLogSpec", &event_names);
+    assert_standard_axioms(
+        &dir,
+        "FlygraphCore",
+        "GraphStoreSpec",
+        &theorem_names(SOURCES[6]),
+    );
+    assert_standard_axioms(
+        &dir,
+        "GraphBridge",
+        "GraphBridge",
+        &theorem_names(SOURCES[7]),
+    );
 }
 
 #[test]

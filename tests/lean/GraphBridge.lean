@@ -4,7 +4,6 @@ import FlygraphCore
 set_option maxRecDepth 100000
 set_option maxHeartbeats 800000
 set_option linter.unusedSimpArgs false
-set_option linter.unusedVariables false
 
 namespace GraphBridge
 
@@ -1334,6 +1333,126 @@ theorem snapshot_codec_roundtrip (s : GraphState) (h : graphStateFits s = true) 
     (fun x hx r => decodeClaimRow_encode x hx r)]
   simp
 
+theorem decodeGraphState_sound (bs : Bytes) (s : GraphState)
+    (h : decodeGraphState bs = some s) :
+    bs = encodeGraphState s ∧ graphStateFits s = true := by
+  unfold decodeGraphState at h
+  cases he : decodeList decodeEventRow bs with
+  | none =>
+    simp [he] at h
+  | some pe =>
+    rcases pe with ⟨events, r1⟩
+    simp [he] at h
+    cases hv : decodeList decodeVocabRow r1 with
+    | none =>
+      simp [hv] at h
+    | some pv =>
+      rcases pv with ⟨vocab, r2⟩
+      simp [hv] at h
+      cases hn : decodeList decodeNodeRow r2 with
+      | none =>
+        simp [hn] at h
+      | some pn =>
+        rcases pn with ⟨nodes, r3⟩
+        simp [hn] at h
+        cases hg : decodeList decodeEdgeRow r3 with
+        | none =>
+          simp [hg] at h
+        | some pg =>
+          rcases pg with ⟨edges, r4⟩
+          simp [hg] at h
+          cases hc : decodeList decodeClaimRow r4 with
+          | none =>
+            simp [hc] at h
+          | some pc =>
+            rcases pc with ⟨claims, r5⟩
+            simp [hc] at h
+            cases h
+            rename_i hempty hs
+            subst hs
+            have hnil : r5 = [] := by
+              simpa [List.isEmpty_iff] using hempty
+            subst hnil
+            have se := decodeList_sound encodeEventRow decodeEventRow eventRowFits bs events r1
+              (fun b x r hx => decodeEventRow_sound b x r hx) he
+            have sv := decodeList_sound encodeVocabRow decodeVocabRow vocabRowFits r1 vocab r2
+              (fun b x r hx => decodeVocabRow_sound b x r hx) hv
+            have sn := decodeList_sound encodeNodeRow decodeNodeRow nodeRowFits r2 nodes r3
+              (fun b x r hx => decodeNodeRow_sound b x r hx) hn
+            have sg := decodeList_sound encodeEdgeRow decodeEdgeRow edgeRowFits r3 edges r4
+              (fun b x r hx => decodeEdgeRow_sound b x r hx) hg
+            have sc := decodeList_sound encodeClaimRow decodeClaimRow claimRowFits r4 claims []
+              (fun b x r hx => decodeClaimRow_sound b x r hx) hc
+            refine ⟨?_, ?_⟩
+            · simp [encodeGraphState, se.1, sv.1, sn.1, sg.1, sc.1, List.append_assoc]
+            · simp [graphStateFits, se.2, sv.2, sn.2, sg.2, sc.2]
+
+theorem decodeGraphState_encode_append (s : GraphState) (extra : Bytes)
+    (h : graphStateFits s = true) :
+    decodeGraphState (encodeGraphState s ++ extra) =
+      if extra.isEmpty then some s else none := by
+  simp [graphStateFits, Bool.and_eq_true] at h
+  unfold decodeGraphState encodeGraphState
+  simp [List.append_assoc]
+  rw [decodeList_encode encodeEventRow decodeEventRow eventRowFits s.events _ h.1.1.1.1
+    (fun x hx r => decodeEventRow_encode x hx r)]
+  simp
+  rw [decodeList_encode encodeVocabRow decodeVocabRow vocabRowFits s.vocab _ h.1.1.1.2
+    (fun x hx r => decodeVocabRow_encode x hx r)]
+  simp
+  rw [decodeList_encode encodeNodeRow decodeNodeRow nodeRowFits s.nodes _ h.1.1.2
+    (fun x hx r => decodeNodeRow_encode x hx r)]
+  simp
+  rw [decodeList_encode encodeEdgeRow decodeEdgeRow edgeRowFits s.edges _ h.1.2
+    (fun x hx r => decodeEdgeRow_encode x hx r)]
+  simp
+  rw [decodeList_encode encodeClaimRow decodeClaimRow claimRowFits s.claims extra h.2
+    (fun x hx r => decodeClaimRow_encode x hx r)]
+
+theorem snapshot_codec_rejects_malformed (s : GraphState) (h : graphStateFits s = true) :
+    decodeGraphState [] = none ∧
+      (∀ extra, extra ≠ [] → decodeGraphState (encodeGraphState s ++ extra) = none) ∧
+        (∀ k, k < (encodeGraphState s).length →
+          decodeGraphState ((encodeGraphState s).take k) = none) := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp [decodeGraphState, decodeList, decodeU32]
+  · intro extra hextra
+    have hempty : extra.isEmpty = false := by
+      cases extra with
+      | nil =>
+        cases hextra rfl
+      | cons _ _ =>
+        rfl
+    simp [decodeGraphState_encode_append s extra h, hempty]
+  · intro k hk
+    cases hdec : decodeGraphState ((encodeGraphState s).take k) with
+    | none =>
+      rfl
+    | some s' =>
+      have hs := decodeGraphState_sound _ s' hdec
+      have hdrop : (encodeGraphState s).drop k ≠ [] := by
+        have hpos : 0 < ((encodeGraphState s).drop k).length := by
+          simp [List.length_drop]
+          omega
+        exact List.ne_nil_of_length_pos hpos
+      have heq :
+          encodeGraphState s =
+            encodeGraphState s' ++ (encodeGraphState s).drop k := by
+        have happ := List.take_append_drop k (encodeGraphState s)
+        simpa [hs.1] using happ.symm
+      have hnone :
+          decodeGraphState (encodeGraphState s' ++ (encodeGraphState s).drop k) = none := by
+        have hempty : ((encodeGraphState s).drop k).isEmpty = false := by
+          cases hdrop' : (encodeGraphState s).drop k with
+          | nil =>
+            cases hdrop hdrop'
+          | cons _ _ =>
+            rfl
+        simp [decodeGraphState_encode_append s' ((encodeGraphState s).drop k) hs.2, hempty]
+      have hrt := snapshot_codec_roundtrip s h
+      rw [heq, hnone] at hrt
+      cases hrt
+
 def implicitGenesis (t0 : Int64) : GraphState :=
   GraphState.init t0.toInt
 
@@ -1371,9 +1490,6 @@ def opsSucceed : GraphState → List TimedOp → Bool
       match step s t.timestamp.toInt t.op with
       | .ok (_, s') => opsSucceed s' rest
       | .error _ => false
-
-def timedInputs (ops : List TimedOp) : List Input :=
-  ops.map fun t => { timestamp := t.timestamp, payload := encodeGraphOp t.op }
 
 def appendOps : LogState → List TimedOp → Except LogError LogState
   | s, [] => .ok s
@@ -1424,23 +1540,6 @@ theorem fold_encoded_events (s : GraphState) (events : List Event) (ops : List T
       | ok p =>
         simpa [replayCore, hs] using ih'
 
-def eventsOfOps (next : UInt64) : List TimedOp → List Event
-  | [] => []
-  | t :: rest =>
-    { seq := next, timestamp := t.timestamp, payload := encodeGraphOp t.op } ::
-      match succSeq next with
-      | none => eventsOfOps next rest
-      | some n => eventsOfOps n rest
-
-theorem payloadsMatch_eventsOfOps (next : UInt64) (ops : List TimedOp) :
-    payloadsMatch (eventsOfOps next ops) ops = true := by
-  induction ops generalizing next with
-  | nil =>
-    simp [eventsOfOps, payloadsMatch]
-  | cons t rest ih =>
-    simp [eventsOfOps, payloadsMatch]
-    cases succSeq next <;> simp [ih]
-
 theorem assignSeqs_singleton (next : UInt64) (inp : Input) :
     assignSeqs next [inp] = [{ seq := next, timestamp := inp.timestamp, payload := inp.payload }] := by
   simp [assignSeqs]
@@ -1471,10 +1570,117 @@ theorem appendOps_payloads (s s' : LogState) (ops : List TimedOp)
       · simp [hev1, hevents, List.append_assoc]
       · simp [assignSeqs_singleton, payloadsMatch, hm1]
 
+theorem appendOps_wellFormed (s s' : LogState) (ops : List TimedOp)
+    (hw : wellFormed s = true)
+    (h : appendOps s ops = .ok s') :
+    wellFormed s' = true := by
+  induction ops generalizing s s' with
+  | nil =>
+    simp [appendOps] at h
+    cases h
+    exact hw
+  | cons t rest ih =>
+    simp [appendOps] at h
+    cases hs : stepAppendBatch s [{ timestamp := t.timestamp, payload := encodeGraphOp t.op }] with
+    | error err =>
+      simp [hs] at h
+    | ok s1 =>
+      simp [hs] at h
+      exact ih s1 s' (stepAppendBatch_preserves_wellFormed s s1 _ hw hs) h
+
+theorem wellFormed_timestamps (s : LogState) (hw : wellFormed s = true) :
+    timestampsNondec none s.events = true := by
+  simp [wellFormed] at hw
+  exact hw.2
+
+theorem appendOps_lastSeq (s s' : LogState) (ops : List TimedOp)
+    (hw : wellFormed s = true)
+    (h : appendOps s ops = .ok s') :
+    s'.lastSeq.toNat = s.lastSeq.toNat + ops.length := by
+  induction ops generalizing s s' with
+  | nil =>
+    simp [appendOps] at h
+    cases h
+    simp
+  | cons t rest ih =>
+    simp [appendOps] at h
+    cases hs : stepAppendBatch s [{ timestamp := t.timestamp, payload := encodeGraphOp t.op }] with
+    | error err =>
+      simp [hs] at h
+    | ok s1 =>
+      simp [hs] at h
+      have happ := stepAppendBatch_append_only s s1
+        [{ timestamp := t.timestamp, payload := encodeGraphOp t.op }] hs
+      rcases happ with ⟨_, next, hnext, hevents⟩
+      have hseq : s1.lastSeq = next := by
+        simp [LogState.lastSeq, hevents, assignSeqs_singleton]
+      have hstep : next.toNat = s.lastSeq.toNat + 1 := by
+        cases hlast : s.events.getLast? with
+        | none =>
+          simp [LogState.nextSeq, hlast] at hnext
+          cases hnext
+          simp [LogState.lastSeq, hlast]
+          have hnz : s.firstSeq ≠ 0 := by
+            simp [wellFormed] at hw
+            exact hw.1.1.1
+          have hpred : s.firstSeq - 1 ≠ seqMax := by
+            intro heq
+            have hsum : s.firstSeq - 1 + 1 = seqMax + 1 := congrArg (fun x => x + 1) heq
+            have hzero : seqMax + 1 = 0 := by
+              decide
+            have : s.firstSeq = 0 := by
+              simpa [u64_sub_one_add_one, hzero] using hsum
+            exact hnz this
+          have hlt : (s.firstSeq - 1).toNat + 1 < 18446744073709551616 := by
+            have hneq : (s.firstSeq - 1).toNat ≠ 18446744073709551615 := by
+              intro heq
+              apply hpred
+              exact UInt64.toNat_inj.mp (by simpa [seqMax] using heq)
+            have := (s.firstSeq - 1).toNat_lt
+            omega
+          have hsum := congrArg UInt64.toNat (u64_sub_one_add_one s.firstSeq)
+          rw [UInt64.toNat_add] at hsum
+          have hmod : ((s.firstSeq - 1).toNat + UInt64.toNat 1) % (2 ^ 64) =
+              (s.firstSeq - 1).toNat + 1 := by
+            have hone : UInt64.toNat 1 = 1 := by decide
+            rw [hone, Nat.mod_eq_of_lt hlt]
+          rw [hmod] at hsum
+          exact hsum.symm
+        | some e =>
+          simp [LogState.nextSeq, hlast] at hnext
+          simp [LogState.lastSeq, hlast]
+          have hsucc : succSeq e.seq = some next := by
+            simpa [LogState.nextSeq, hlast] using hnext
+          have hne : e.seq ≠ seqMax := by
+            intro heq
+            simp [succSeq, heq] at hsucc
+          have hn : next = e.seq + 1 := by
+            simp [succSeq] at hsucc
+            cases hsucc
+            rename_i _ heq
+            exact heq.symm
+          have hlt : e.seq.toNat + 1 < 18446744073709551616 := by
+            have := e.seq.toNat_lt
+            have hneq : e.seq.toNat ≠ 18446744073709551615 := by
+              intro heq
+              apply hne
+              exact UInt64.toNat_inj.mp (by simpa [seqMax] using heq)
+            omega
+          rw [hn, UInt64.toNat_add]
+          have hone : UInt64.toNat 1 = 1 := by decide
+          rw [hone, Nat.mod_eq_of_lt hlt]
+      have hw1 := stepAppendBatch_preserves_wellFormed s s1 _ hw hs
+      have ih' := ih s1 s' hw1 h
+      calc
+        s'.lastSeq.toNat = s1.lastSeq.toNat + rest.length := ih'
+        _ = next.toNat + rest.length := by rw [hseq]
+        _ = (s.lastSeq.toNat + 1) + rest.length := by rw [hstep]
+        _ = s.lastSeq.toNat + (rest.length + 1) := by
+          rw [Nat.add_assoc, Nat.add_comm 1 rest.length]
+
 theorem log_replay_refines_core (t0 : Int64) (ops : List TimedOp) (flat : LogState)
     (hok : opsSucceed (implicitGenesis t0) ops = true)
-    (happ : appendOps emptyState ops = .ok flat)
-    (hdec : decodeSegment (encodeSegment flat) = .ok flat) :
+    (happ : appendOps emptyState ops = .ok flat) :
     projectGraphState t0 flat.events = replayCore (implicitGenesis t0) ops ∧
       projectGraphQueries (projectGraphState t0 flat.events) (flat.lastTimestamp.getD t0).toInt =
         projectGraphQueries (replayCore (implicitGenesis t0) ops)
@@ -1537,15 +1743,14 @@ theorem replayCore_lastEventId (s : GraphState) (ops : List TimedOp)
 
 theorem clock_and_seq_alignment (t0 : Int64) (ops : List TimedOp) (flat : LogState)
     (hok : opsSucceed (implicitGenesis t0) ops = true)
-    (happ : appendOps emptyState ops = .ok flat)
-    (hdec : decodeSegment (encodeSegment flat) = .ok flat)
-    (hts : timestampsNondec none flat.events = true) :
+    (happ : appendOps emptyState ops = .ok flat) :
     projectGraphState t0 flat.events = replayCore (implicitGenesis t0) ops ∧
       flat.events.length = ops.length ∧
         (replayCore (implicitGenesis t0) ops).lastEventId = ops.length + 1 ∧
           timestampsNondec none flat.events = true ∧
-            (ops = [] → emptyState.lastSeq = 0) := by
-  have hfold := log_replay_refines_core t0 ops flat hok happ hdec
+            flat.lastSeq.toNat = ops.length ∧
+              (ops = [] → flat.lastSeq = 0) := by
+  have hfold := log_replay_refines_core t0 ops flat hok happ
   have hp := appendOps_payloads emptyState flat ops happ
   rcases hp with ⟨extra, hevents, hm⟩
   have hlen : extra.length = ops.length := payloadsMatch_length extra ops hm
@@ -1553,16 +1758,22 @@ theorem clock_and_seq_alignment (t0 : Int64) (ops : List TimedOp) (flat : LogSta
     simp [emptyState, LogState.events]
   have hinit : (implicitGenesis t0).lastEventId = 1 := by
     simp [implicitGenesis, GraphState.init, GraphState.lastEventId]
-  refine ⟨hfold.1, ?_, ?_, hts, ?_⟩
+  have hwf := appendOps_wellFormed emptyState flat ops empty_wellFormed happ
+  have hseq := appendOps_lastSeq emptyState flat ops empty_wellFormed happ
+  have hemptySeq : emptyState.lastSeq.toNat = 0 := by
+    decide
+  refine ⟨hfold.1, ?_, ?_, wellFormed_timestamps flat hwf, ?_, ?_⟩
   · simp [hevents, hempty, hlen]
   · have hlast := replayCore_lastEventId (implicitGenesis t0) ops hok
     simpa [hinit, Nat.add_comm] using hlast
-  · intro _
-    decide
+  · simpa [hemptySeq] using hseq
+  · intro hemptyOps
+    have : flat.lastSeq.toNat = 0 := by
+      simpa [hemptyOps, hemptySeq] using hseq
+    exact UInt64.toNat_inj.mp (by simp [this])
 
 theorem snapshot_plus_tail_refines_core (states : List LogState) (throughSeq : UInt64)
     (t0 : Int64)
-    (hcodec : ∀ s, decodeGraphState (encodeGraphState s) = some s)
     (hne : states ≠ [])
     (hsort : sortSegments (states.map encodedFile) = states.map encodedFile)
     (hseq : ∀ s ∈ states, s.firstSeq ≠ 0)
@@ -1570,6 +1781,11 @@ theorem snapshot_plus_tail_refines_core (states : List LogState) (throughSeq : U
     (hw : ∀ s ∈ states, wellFormed s = true)
     (hchain : chainOk states = true)
     (hle : throughSeq.toNat ≤ (flattenStates states).lastSeq.toNat)
+    (hstateFits :
+      graphStateFits
+          (List.foldl applyPayload (implicitGenesis t0)
+            (prefixThrough (flattenStates states).events throughSeq)) =
+        true)
     (hfit :
       (encodeGraphState
           (List.foldl applyPayload (implicitGenesis t0)
@@ -1585,18 +1801,17 @@ theorem snapshot_plus_tail_refines_core (states : List LogState) (throughSeq : U
             List.foldl applyPayload folded tail =
               projectGraphState t0 flat.events
           | .error _ => False) := by
-  have href :=
-    parametric_fold_refinement states throughSeq (implicitGenesis t0) applyPayload encodeGraphState
-      decodeGraphState hcodec hne hsort hseq hok hw hchain hle hfit
-  refine ⟨href.1, href.2.1, ?_⟩
-  cases hread : readAfterSegments (states.map encodedFile) throughSeq
-      (unboundedLimit (flattenStates states)) with
-  | error err =>
-    simpa [hread] using href.2.2
-  | ok tail =>
-    have := href.2.2
-    simp [hread] at this
-    simpa [projectGraphState] using this
+  let flat := flattenStates states
+  let folded := List.foldl applyPayload (implicitGenesis t0) (prefixThrough flat.events throughSeq)
+  let snap : Snapshot := { throughSeq, payload := encodeGraphState folded }
+  have hpart := snapshot_tail_partition states throughSeq hne hsort hseq hok hw hchain hle
+  have hround := snapshot_roundtrip snap hfit
+  have hdec := snapshot_codec_roundtrip folded hstateFits
+  refine ⟨hround, hdec, ?_⟩
+  have hread := hpart.2.2
+  simp [flat, hread]
+  have hfold := foldl_prefix_tail applyPayload (implicitGenesis t0) flat.events throughSeq hpart.1
+  simpa [projectGraphState, folded] using hfold.symm
 
 theorem reader_graph_projection_consistent (maxSegmentBytes : Nat) (ops : List HandleOp)
     (t0 : Int64) :
