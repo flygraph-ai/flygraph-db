@@ -167,3 +167,32 @@ fn buffered_appends_stay_near_linear() {
     assert!(elapsed.as_millis() < 1500, "{elapsed:?}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn same_length_shrink_regrow_is_detected() {
+    for _ in 0..50 {
+        let dir = temp_dir("rev-same-len");
+        let mut writer_a = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        writer_a
+            .append(1, b"AAAA")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let mut reader = EventLogReader::open_dir(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let path = active_path(&dir);
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+        fs::write(&path, &bytes[..32]).unwrap_or_else(|e| panic!("{e:?}"));
+        {
+            let mut writer_b = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+            writer_b
+                .append(1, b"ZZZZ")
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        }
+        let reader_err = reader.refresh();
+        assert!(matches!(
+            reader_err,
+            Err(LogError::CorruptBody) | Err(LogError::ReopenRequired)
+        ));
+        let writer_err = writer_a.refresh();
+        assert!(matches!(writer_err, Err(LogError::ReopenRequired)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
