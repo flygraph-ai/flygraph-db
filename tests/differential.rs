@@ -2015,6 +2015,23 @@ fn reader_oracle_open_refresh_and_tmp() {
 }
 
 #[test]
+fn writer_oracle_refresh_fails_on_shrink() {
+    let mut store = oracle::empty_snapshot_store(oracle::DEFAULT_MAX_SEGMENT_BYTES);
+    store.log = oracle::append_segments(
+        &store.log,
+        &[Input {
+            timestamp: 1,
+            payload: b"a".to_vec(),
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let writer = oracle::open_writer(&store);
+    store.log.active.bytes.truncate(32);
+    let err = oracle::refresh_writer(&writer, &store);
+    assert!(matches!(err, Err(oracle::ReaderError::ReopenRequired)));
+}
+
+#[test]
 fn reader_oracle_refresh_fails_on_shrink() {
     let mut store = oracle::empty_snapshot_store(oracle::DEFAULT_MAX_SEGMENT_BYTES);
     store.log = oracle::append_segments(
@@ -2109,5 +2126,36 @@ proptest! {
                 .map(|s| s.file.clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn reader_proptest_lean_oracle_scripts(seed in 1u64..200) {
+        let mut rng = XorShift64::new(seed);
+        let mut script = Vec::new();
+        let n = 4 + (rng.next() % 5) as usize;
+        script.push("RO 0".to_string());
+        script.push("RO 1".to_string());
+        let mut ts = 1i64;
+        for _ in 0..n {
+            match rng.next() % 8 {
+                0 => {
+                    script.push(format!("A {ts} {:02x}", rng.next() as u8));
+                    ts += 1;
+                }
+                1 => script.push("RF 0".into()),
+                2 => script.push("RF 1".into()),
+                3 => script.push("RR 0 0 8".into()),
+                4 => script.push("RL 0".into()),
+                5 => script.push("S 0 -".into()),
+                6 => script.push("TF 00000000000000000001.fglog.tmp 00".into()),
+                _ => script.push("M 40".into()),
+            }
+        }
+        script.push("RF 0".into());
+        script.push("RR 1 0 8".into());
+        let lines: Vec<&str> = script.iter().map(String::as_str).collect();
+        let lean_lines = run_lean(&lean_script(&lines));
+        let oracle_lines = run_reader_oracle(&lines);
+        prop_assert_eq!(lean_lines, oracle_lines);
     }
 }

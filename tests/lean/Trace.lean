@@ -97,7 +97,7 @@ def renderStore (store : SnapshotStore) : List String :=
   renderLog store.log
 
 def worldOf (store : SnapshotStore) : HandleWorld :=
-  { store, extras := [], readers := [] }
+  { store, extras := [], readers := [], writer := some (openWriter store) }
 
 def applyStoreOp (store : SnapshotStore) : TraceOp → List String × SnapshotStore
   | .append ts payload =>

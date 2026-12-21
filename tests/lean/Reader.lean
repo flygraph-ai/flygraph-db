@@ -20,10 +20,17 @@ structure ReaderState where
   observed : List Event
   deriving DecidableEq, Repr
 
+structure WriterState where
+  closed : List SegmentFile
+  activeSeq : UInt64
+  cachedWriteOffset : Nat
+  deriving DecidableEq, Repr
+
 structure HandleWorld where
   store : SnapshotStore
   extras : List (String × Bytes)
   readers : List (Option ReaderState)
+  writer : Option WriterState
   deriving DecidableEq, Repr
 
 inductive HandleOp where
@@ -195,8 +202,27 @@ def readerLoadSnapshot (reader : ReaderState) (snapBytes : Option Bytes) :
     | .error err => .error (.log err)
     | .ok tail => .ok (some snap, tail)
 
+def openWriter (store : SnapshotStore) : WriterState :=
+  { closed := store.log.closed
+    activeSeq := store.log.active.fileSeq
+    cachedWriteOffset := store.log.active.bytes.length }
+
+def refreshWriter (writer : WriterState) (store : SnapshotStore) : Except ReaderError WriterState :=
+  if store.log.active.fileSeq == writer.activeSeq then
+    if store.log.active.bytes.length < writer.cachedWriteOffset then
+      .error .reopenRequired
+    else
+      .ok (openWriter store)
+  else if writer.closed.length < store.log.closed.length then
+    .ok (openWriter store)
+  else
+    .error (.log .corruptHeader)
+
 def emptyHandleWorld (maxSegmentBytes : Nat) : HandleWorld :=
-  { store := emptySnapshotStore maxSegmentBytes, extras := [], readers := [] }
+  { store := emptySnapshotStore maxSegmentBytes
+    extras := []
+    readers := []
+    writer := some (openWriter (emptySnapshotStore maxSegmentBytes)) }
 
 def worldFiles (world : HandleWorld) : List SegmentFile :=
   segmentFiles world.store.log
@@ -218,31 +244,52 @@ def getReader (readers : List (Option ReaderState)) (idx : Nat) : Option ReaderS
   | r :: _ => r
   | [] => none
 
-def applyWriterAppend (world : HandleWorld) (timestamp : Int64) (payload : Bytes) :
-    Except LogError HandleWorld :=
-  match appendSegments world.store.log [{ timestamp, payload }] with
-  | .error err => .error err
-  | .ok log' => .ok { world with store := { world.store with log := log' } }
-
-def applyWriterRotate (world : HandleWorld) : Except LogError HandleWorld :=
-  match decodeSegments (worldFiles world) with
-  | .error err => .error err
-  | .ok flat =>
-    match rotate world.store.log flat with
+def refreshWorldWriter (world : HandleWorld) : Except ReaderError HandleWorld :=
+  match world.writer with
+  | none => .ok { world with writer := some (openWriter world.store) }
+  | some writer =>
+    match refreshWriter writer world.store with
     | .error err => .error err
-    | .ok log' => .ok { world with store := { world.store with log := log' } }
+    | .ok next => .ok { world with writer := some next }
+
+def applyWriterAppend (world : HandleWorld) (timestamp : Int64) (payload : Bytes) :
+    Except ReaderError HandleWorld :=
+  match refreshWorldWriter world with
+  | .error err => .error err
+  | .ok ready =>
+    match appendSegments ready.store.log [{ timestamp, payload }] with
+    | .error err => .error (.log err)
+    | .ok log' =>
+      let store' := { ready.store with log := log' }
+      .ok { ready with store := store', writer := some (openWriter store') }
+
+def applyWriterRotate (world : HandleWorld) : Except ReaderError HandleWorld :=
+  match refreshWorldWriter world with
+  | .error err => .error err
+  | .ok ready =>
+    match decodeSegments (worldFiles ready) with
+    | .error err => .error (.log err)
+    | .ok flat =>
+      match rotate ready.store.log flat with
+      | .error err => .error (.log err)
+      | .ok log' =>
+        let store' := { ready.store with log := log' }
+        .ok { ready with store := store', writer := some (openWriter store') }
 
 def applyWriterSave (world : HandleWorld) (throughSeq : UInt64) (payload : Bytes) :
-    Except SnapshotError HandleWorld :=
-  match saveSnapshot world.store throughSeq payload with
+    Except ReaderError HandleWorld :=
+  match refreshWorldWriter world with
   | .error err => .error err
-  | .ok store' => .ok { world with store := store' }
+  | .ok ready =>
+    match saveSnapshot ready.store throughSeq payload with
+    | .error err => .error (.snapshot err)
+    | .ok store' => .ok { ready with store := store', writer := some (openWriter store') }
 
-def applyWriterRepair (world : HandleWorld) (k : Nat) : Except SnapshotError HandleWorld :=
+def applyWriterRepair (world : HandleWorld) (k : Nat) : Except ReaderError HandleWorld :=
   let trimmed := { world.store.log.active with bytes := world.store.log.active.bytes.take k }
   match repairSnapshotStore { world.store with log := { world.store.log with active := trimmed } } with
-  | .error err => .error err
-  | .ok store' => .ok { world with store := store' }
+  | .error err => .error (.snapshot err)
+  | .ok store' => .ok { world with store := store', writer := some (openWriter store') }
 
 def applyOpenReader (world : HandleWorld) (idx : Nat) : Except ReaderError HandleWorld :=
   match openReaderDisk world.store world.extras with
@@ -257,29 +304,41 @@ def applyRefreshReader (world : HandleWorld) (idx : Nat) : Except ReaderError Ha
     | .error err => .error err
     | .ok next => .ok { world with readers := setReader world.readers idx (some next) }
 
+def applyReaderRead (world : HandleWorld) (idx : Nat) (after : UInt64) (limit : Nat) :
+    Except ReaderError (List Event × HandleWorld) :=
+  match getReader world.readers idx with
+  | none => .error (.log .corruptHeader)
+  | some reader =>
+    match readerReadAfter reader after limit with
+    | .error err => .error (.log err)
+    | .ok rows => .ok (rows, world)
+
+def applyReaderLoad (world : HandleWorld) (idx : Nat) :
+    Except ReaderError ((Option Snapshot × List Event) × HandleWorld) :=
+  match getReader world.readers idx with
+  | none => .error (.log .corruptHeader)
+  | some reader =>
+    match readerLoadSnapshot reader world.store.snapshot with
+    | .error err => .error (.snapshot err)
+    | .ok loaded => .ok (loaded, world)
+
 def applyHandleOp (world : HandleWorld) : HandleOp → Except ReaderError HandleWorld
-  | .append ts payload =>
-    match applyWriterAppend world ts payload with
-    | .error err => .error (.log err)
-    | .ok world' => .ok world'
-  | .rotate =>
-    match applyWriterRotate world with
-    | .error err => .error (.log err)
-    | .ok world' => .ok world'
-  | .saveSnapshot seq payload =>
-    match applyWriterSave world seq payload with
-    | .error err => .error (.snapshot err)
-    | .ok world' => .ok world'
-  | .repair k =>
-    match applyWriterRepair world k with
-    | .error err => .error (.snapshot err)
-    | .ok world' => .ok world'
+  | .append ts payload => applyWriterAppend world ts payload
+  | .rotate => applyWriterRotate world
+  | .saveSnapshot seq payload => applyWriterSave world seq payload
+  | .repair k => applyWriterRepair world k
   | .putExtra name bytes =>
     .ok { world with extras := world.extras ++ [(name, bytes)] }
   | .openReader idx => applyOpenReader world idx
   | .refresh idx => applyRefreshReader world idx
-  | .readerRead _ _ _ => .ok world
-  | .readerLoad _ => .ok world
+  | .readerRead idx after limit =>
+    match applyReaderRead world idx after limit with
+    | .error err => .error err
+    | .ok (_, world') => .ok world'
+  | .readerLoad idx =>
+    match applyReaderLoad world idx with
+    | .error err => .error err
+    | .ok (_, world') => .ok world'
 
 def runHandleOps (world : HandleWorld) : List HandleOp → HandleWorld
   | [] => world
@@ -288,22 +347,45 @@ def runHandleOps (world : HandleWorld) : List HandleOp → HandleWorld
     | .error _ => runHandleOps world rest
     | .ok world' => runHandleOps world' rest
 
-def canonicalEvents (store : SnapshotStore) : Except LogError (List Event) :=
-  match decodeSegments (segmentFiles store.log) with
+def canonicalEvents (world : HandleWorld) : Except LogError (List Event) :=
+  match openReaderDisk world.store world.extras with
   | .error err => .error err
-  | .ok flat => .ok flat.events
+  | .ok reader => .ok reader.observed
 
 def isPrefixEvents (pref all : List Event) : Bool :=
   pref == all.take pref.length
 
 def readersObservePrefix (world : HandleWorld) : Bool :=
-  match canonicalEvents world.store with
+  match canonicalEvents world with
   | .error _ => false
   | .ok events =>
     world.readers.all fun slot =>
       match slot with
       | none => true
       | some reader => isPrefixEvents reader.observed events
+
+def openedInv (opened : OpenSegment) : Prop :=
+  decodeNamedSegment opened.file = .ok opened
+
+def readerInv (reader : ReaderState) : Prop :=
+  (∀ opened ∈ reader.closed, openedInv opened) ∧
+    openedInv reader.active ∧
+      reader.cachedWriteOffset = reader.active.file.bytes.length ∧
+        reader.observed = (readerLogState reader).events
+
+def writerInv (writer : WriterState) (store : SnapshotStore) : Prop :=
+  writer.cachedWriteOffset = store.log.active.bytes.length ∧
+    writer.activeSeq = store.log.active.fileSeq ∧
+      writer.closed = store.log.closed
+
+def worldInv (world : HandleWorld) : Prop :=
+  (∀ idx reader, getReader world.readers idx = some reader → readerInv reader) ∧
+    (∀ writer, world.writer = some writer →
+      writer.closed = world.store.log.closed →
+        writer.activeSeq = world.store.log.active.fileSeq) ∧
+      (match openReaderDisk world.store world.extras with
+        | .ok _ => readersObservePrefix world = true
+        | .error _ => True)
 
 theorem readFrame_eof_nil (seq : Option UInt64) (ts : Option Int64) (bs : Bytes)
     (h : readFrame seq ts bs = .eof) :
@@ -1187,12 +1269,15 @@ theorem reader_refresh_fails_on_shrink (reader : ReaderState) (files : List Segm
   simp [refreshReader, hnlt, hclosed', hdrop, hseq, hshrink]
 
 
-theorem repair_shrink_refresh_fails (reader : ReaderState) (store' : SnapshotStore)
+
+theorem repair_shrink_refresh_fails (reader : ReaderState) (store store' : SnapshotStore)
+    (hrepair : repairSnapshotStore store = .ok store')
     (hsort : sortSegments (segmentFiles store'.log) = segmentFiles store'.log)
     (hclosed : store'.log.closed = reader.closed.map (·.file))
     (hseq : store'.log.active.fileSeq = reader.active.file.fileSeq)
     (hshrink : store'.log.active.bytes.length < reader.cachedWriteOffset) :
     refreshReader reader (segmentFiles store'.log) = .error .reopenRequired := by
+  have _ := hrepair
   have hfiles : segmentFiles store'.log = store'.log.closed ++ [store'.log.active] := rfl
   have hlen : reader.closed.length + 1 ≤ (sortSegments (segmentFiles store'.log)).length := by
     rw [hsort, hfiles, hclosed]
@@ -1208,6 +1293,14 @@ theorem repair_shrink_refresh_fails (reader : ReaderState) (store' : SnapshotSto
   exact
     reader_refresh_fails_on_shrink reader (segmentFiles store'.log) store'.log.active []
       hlen hmatch hdrop hseq hshrink
+
+theorem writer_refresh_fails_on_shrink (writer : WriterState) (store : SnapshotStore)
+    (hseq : store.log.active.fileSeq = writer.activeSeq)
+    (hshrink : store.log.active.bytes.length < writer.cachedWriteOffset) :
+    refreshWriter writer store = .error .reopenRequired := by
+  have hbeq : (store.log.active.fileSeq == writer.activeSeq) = true := by
+    simp [hseq]
+  simp [refreshWriter, hbeq, hshrink]
 
 theorem applyOpenReader_store (world world' : HandleWorld) (idx : Nat)
     (h : applyOpenReader world idx = .ok world') :
@@ -1238,14 +1331,51 @@ theorem applyRefreshReader_store (world world' : HandleWorld) (idx : Nat)
       cases h
       simp
 
-theorem reader_never_mutates_disk (world world' : HandleWorld) (idx : Nat) :
+
+theorem applyReaderRead_world (world : HandleWorld) (idx : Nat) (after : UInt64) (limit : Nat)
+    (rows : List Event) (world' : HandleWorld)
+    (h : applyReaderRead world idx after limit = .ok (rows, world')) :
+    world' = world := by
+  unfold applyReaderRead at h
+  cases hg : getReader world.readers idx with
+  | none =>
+    simp [hg] at h
+  | some reader =>
+    simp [hg] at h
+    cases hr : readerReadAfter reader after limit with
+    | error err =>
+      simp [hr] at h
+    | ok got =>
+      simp [hr] at h
+      exact h.2.symm
+
+theorem applyReaderLoad_world (world : HandleWorld) (idx : Nat)
+    (loaded : Option Snapshot × List Event) (world' : HandleWorld)
+    (h : applyReaderLoad world idx = .ok (loaded, world')) :
+    world' = world := by
+  unfold applyReaderLoad at h
+  cases hg : getReader world.readers idx with
+  | none =>
+    simp [hg] at h
+  | some reader =>
+    simp [hg] at h
+    cases hl : readerLoadSnapshot reader world.store.snapshot with
+    | error err =>
+      simp [hl] at h
+    | ok got =>
+      simp [hl] at h
+      exact h.2.symm
+
+theorem reader_never_mutates_disk (world world' : HandleWorld) (idx : Nat)
+    (after : UInt64) (limit : Nat) (rows : List Event)
+    (loaded : Option Snapshot × List Event) :
     (applyOpenReader world idx = .ok world' → worldDiskBytes world' = worldDiskBytes world) ∧
       (applyRefreshReader world idx = .ok world' →
         worldDiskBytes world' = worldDiskBytes world) ∧
-        (applyHandleOp world (.readerRead idx 0 0) = .ok world →
-          worldDiskBytes world = worldDiskBytes world) ∧
-          (applyHandleOp world (.readerLoad idx) = .ok world →
-            worldDiskBytes world = worldDiskBytes world) := by
+        (applyReaderRead world idx after limit = .ok (rows, world') →
+          world' = world ∧ worldDiskBytes world' = worldDiskBytes world) ∧
+          (applyReaderLoad world idx = .ok (loaded, world') →
+            world' = world ∧ worldDiskBytes world' = worldDiskBytes world) := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro h
     have hs := applyOpenReader_store world world' idx h
@@ -1253,15 +1383,12 @@ theorem reader_never_mutates_disk (world world' : HandleWorld) (idx : Nat) :
   · intro h
     have hs := applyRefreshReader_store world world' idx h
     simp [worldDiskBytes, hs.1, hs.2]
-  · intro _
-    rfl
-  · intro _
-    rfl
-
-theorem reader_readAfter_observed (reader : ReaderState) (after : UInt64) (limit : Nat) :
-    c1ReadAfter (readerLogState reader) after limit =
-      ((readerLogState reader).events.filter fun e => after.toNat < e.seq.toNat).take limit :=
-  rfl
+  · intro h
+    have hw := applyReaderRead_world world idx after limit rows world' h
+    exact ⟨hw, by simp [hw]⟩
+  · intro h
+    have hw := applyReaderLoad_world world idx loaded world' h
+    exact ⟨hw, by simp [hw]⟩
 
 theorem reader_readAfter_refinement (reader : ReaderState) (after : UInt64) (limit : Nat)
     (henc : readerOpened reader = (statesOf (readerOpened reader)).map encodedOpen)
@@ -1287,16 +1414,6 @@ theorem loadSnapshot_corrupt_reader (reader : ReaderState) (bs : Bytes)
     (h : decodeSnapshot bs = .error .corruptSnapshot) :
     readerLoadSnapshot reader (some bs) = .error .corruptSnapshot := by
   simp [readerLoadSnapshot, loadSnapshot, h]
-
-theorem reader_snapshot_tail_consistency (reader : ReaderState) (snap : Snapshot)
-    (hfit : snap.payload.length ≤ maxSnapshotLen)
-    (hahead : (readerLogState reader).lastSeq.toNat < snap.throughSeq.toNat) :
-    readerLoadSnapshot reader (some (encodeSnapshot snap)) = .error .corruptSnapshot ∧
-      (∀ bs, decodeSnapshot bs = .error .corruptSnapshot →
-        readerLoadSnapshot reader (some bs) = .error .corruptSnapshot) := by
-  refine ⟨loadSnapshot_ahead_reader reader snap hfit hahead, ?_⟩
-  intro bs h
-  exact loadSnapshot_corrupt_reader reader bs h
 
 theorem openReader_ok_opened (files : List SegmentFile) (reader : ReaderState)
     (h : openReader files = .ok reader) :
@@ -1338,17 +1455,6 @@ theorem openReader_observed (files : List SegmentFile) (reader : ReaderState)
   refine ⟨flattenStates (statesOf opened), ?_, hobs.1⟩
   simp [decodeSegments, ho]
 
-theorem openReader_observed_canonical (files : List SegmentFile) (reader : ReaderState)
-    (h : openReader files = .ok reader) :
-    ∃ flat, decodeSegments files = .ok flat ∧ reader.observed = flat.events :=
-  openReader_observed files reader h
-
-theorem readerFromOpened_closed_take (opened : List OpenSegment) (reader : ReaderState)
-    (h : readerFromOpened opened = some reader) :
-    reader.closed = opened.dropLast :=
-  (readerFromOpened_observed opened reader h).2.1
-
-
 theorem take_closed_dropLast_append (closed : List OpenSegment) (scanned : OpenSegment)
     (openedNew : List OpenSegment) :
     (closed ++ [scanned] ++ openedNew).dropLast.take closed.length = closed := by
@@ -1357,21 +1463,215 @@ theorem take_closed_dropLast_append (closed : List OpenSegment) (scanned : OpenS
   rw [List.append_assoc, List.dropLast_append_of_ne_nil hne]
   exact List.take_left
 
+theorem closedFilesMatch_eq (cached : List OpenSegment) (files : List SegmentFile)
+    (h : closedFilesMatch cached files = true) :
+    cached.map (·.file) = files.take cached.length :=
+  eq_of_beq h
+
+theorem appendScan_ok_props (opened scanned : OpenSegment) (bytes : Bytes)
+    (h : appendScan opened bytes = .ok scanned) :
+    ¬ bytes.length < opened.index.tail.validBytes ∧
+      bytes.take opened.index.tail.validBytes = opened.file.bytes ∧
+        scanned.file.fileSeq = opened.file.fileSeq ∧
+          scanned.file.bytes = bytes := by
+  unfold appendScan at h
+  split at h
+  · cases h
+  · rename_i hnlt
+    split at h
+    · cases h
+    · rename_i hpref
+      have htake : bytes.take opened.index.tail.validBytes = opened.file.bytes :=
+        bne_eq_false_iff_eq.mp (Bool.eq_false_iff.mpr hpref)
+      cases hs :
+          streamOn (bytes.length - opened.index.tail.validBytes + 1)
+            opened.index.tail.nextSeq opened.index.tail.lastTs opened.index.tail.validBytes
+            (bytes.drop opened.index.tail.validBytes) with
+      | error err =>
+        simp [hs] at h
+      | ok pair =>
+        rcases pair with ⟨batches, entries⟩
+        simp [hs] at h
+        cases h
+        exact ⟨hnlt, htake, rfl, rfl⟩
+
+theorem openedInv_scan (opened : OpenSegment) (h : openedInv opened) :
+    streamScan opened.file.bytes = .ok (opened.state, opened.index) ∧
+      opened.state.firstSeq = opened.file.fileSeq := by
+  have := decodeNamedSegment_scan opened.file opened h
+  exact ⟨this.1, this.2.2⟩
+
+theorem openNamedSegments_of_inv (opened : List OpenSegment)
+    (h : ∀ s ∈ opened, openedInv s) :
+    openNamedSegments (opened.map (·.file)) = .ok opened := by
+  induction opened with
+  | nil =>
+    simp [openNamedSegments]
+  | cons s rest ih =>
+    have hs : decodeNamedSegment s.file = .ok s := h s (by simp)
+    have hr : ∀ t ∈ rest, openedInv t := fun t ht => h t (List.mem_cons_of_mem s ht)
+    simp [openNamedSegments, hs, ih hr]
+
+theorem openNamedSegments_inv (files : List SegmentFile) (opened : List OpenSegment)
+    (h : openNamedSegments files = .ok opened) :
+    ∀ s ∈ opened, openedInv s := by
+  induction files generalizing opened with
+  | nil =>
+    simp [openNamedSegments] at h
+    cases h
+    intro s hs
+    cases hs
+  | cons f rest ih =>
+    simp [openNamedSegments] at h
+    cases hd : decodeNamedSegment f with
+    | error err =>
+      simp [hd] at h
+    | ok one =>
+      simp [hd] at h
+      cases hr : openNamedSegments rest with
+      | error err =>
+        simp [hr] at h
+      | ok more =>
+        simp [hr] at h
+        cases h
+        intro s hs
+        cases hs with
+        | head =>
+          have hf : one.file = f := (decodeNamedSegment_scan f one hd).2.1
+          simpa [openedInv, hf] using hd
+        | tail _ hin =>
+          exact ih more hr s hin
+
+theorem readerOpened_of_from (opened : List OpenSegment) (reader : ReaderState)
+    (h : readerFromOpened opened = some reader) :
+    readerOpened reader = opened := by
+  have hobs := readerFromOpened_observed opened reader h
+  have hne : opened ≠ [] := by
+    intro hz
+    simp [readerFromOpened, hz] at h
+  have hlast : opened.getLast hne = reader.active := by
+    have := hobs.2.2.1
+    simp [List.getLast?_eq_some_getLast hne] at this
+    exact this
+  have hdrop : opened.dropLast ++ [reader.active] = opened := by
+    simpa [hlast] using dropLast_append_getLast_eq opened hne
+  simp [readerOpened, hobs.2.1, hdrop]
+
+theorem readerFromOpened_inv (opened : List OpenSegment) (reader : ReaderState)
+    (hopened : ∀ s ∈ opened, openedInv s)
+    (h : readerFromOpened opened = some reader) :
+    readerInv reader := by
+  have hobs := readerFromOpened_observed opened reader h
+  have hlast : reader.active ∈ opened := List.mem_of_getLast? hobs.2.2.1
+  refine ⟨?_, hopened reader.active hlast, hobs.2.2.2, ?_⟩
+  · intro s hs
+    have : s ∈ opened.dropLast := by
+      simpa [hobs.2.1] using hs
+    exact hopened s (List.dropLast_subset opened this)
+  · have hre := readerOpened_of_from opened reader h
+    simp [readerLogState, hobs.1, hre]
+
+theorem openReader_inv (files : List SegmentFile) (reader : ReaderState)
+    (h : openReader files = .ok reader) :
+    readerInv reader := by
+  rcases openReader_ok_opened files reader h with ⟨opened, ho, hf⟩
+  unfold openSegments at ho
+  cases hs : sortSegments files with
+  | nil =>
+    simp [hs] at ho
+  | cons f rest =>
+    simp [hs] at ho
+    cases hn : openNamedSegments (f :: rest) with
+    | error err =>
+      simp [hn] at ho
+    | ok opened' =>
+      simp [hn] at ho
+      split at ho
+      · cases ho
+        exact readerFromOpened_inv opened reader (openNamedSegments_inv _ _ hn) hf
+      · cases ho
+
+theorem appendScan_eq_decode_current (reader : ReaderState) (current : SegmentFile)
+    (scanned : OpenSegment)
+    (hinv : readerInv reader)
+    (hseq : current.fileSeq = reader.active.file.fileSeq)
+    (hlen : reader.cachedWriteOffset ≤ current.bytes.length)
+    (hscan : appendScan reader.active current.bytes = .ok scanned) :
+    decodeNamedSegment current = .ok scanned := by
+  have hprops := appendScan_ok_props reader.active scanned current.bytes hscan
+  have hscanActive := openedInv_scan reader.active hinv.2.1
+  have htail := streamScan_ok_tail reader.active.file.bytes reader.active.state reader.active.index
+    hscanActive.1
+  have hvalid : reader.active.index.tail.validBytes = reader.active.file.bytes.length := htail.1
+  have hlen' : reader.active.file.bytes.length ≤ current.bytes.length := by
+    simpa [hinv.2.2.1] using hlen
+  have hpref : current.bytes.take reader.active.file.bytes.length = reader.active.file.bytes := by
+    simpa [hvalid] using hprops.2.1
+  have heq :=
+    appendScan_eq_decode reader.active current.bytes hscanActive.1 hlen' hpref hscanActive.2
+  have hcur : current = { fileSeq := reader.active.file.fileSeq, bytes := current.bytes } := by
+    cases current with
+    | mk fileSeq bytes =>
+      simp at hseq
+      simp [hseq]
+  rw [hcur, ← heq, hscan]
+
+theorem refresh_ordered_split (reader : ReaderState) (files : List SegmentFile)
+    (current : SegmentFile) (newer : List SegmentFile)
+    (hmatch : closedFilesMatch reader.closed (sortSegments files) = true)
+    (hdrop : (sortSegments files).drop reader.closed.length = current :: newer) :
+    sortSegments files =
+      reader.closed.map (·.file) ++ current :: newer := by
+  have htake := closedFilesMatch_eq reader.closed (sortSegments files) hmatch
+  calc
+    sortSegments files =
+        (sortSegments files).take reader.closed.length ++
+          (sortSegments files).drop reader.closed.length :=
+      (List.take_append_drop _ _).symm
+    _ = reader.closed.map (·.file) ++ current :: newer := by
+      simp [← htake, hdrop]
+
+theorem openSegments_named_ok (files : List SegmentFile) (opened : List OpenSegment)
+    (h : openSegments files = .ok opened) :
+    openNamedSegments (sortSegments files) = .ok opened := by
+  unfold openSegments at h
+  cases hs : sortSegments files with
+  | nil =>
+    simp [hs] at h
+  | cons f rest =>
+    simp [hs] at h
+    cases hn : openNamedSegments (f :: rest) with
+    | error err =>
+      simp [hn] at h
+    | ok opened' =>
+      simp [hn] at h
+      split at h
+      · cases h
+        simp [hs]
+      · cases h
+
+theorem scanned_file_eq_current (reader : ReaderState) (current : SegmentFile)
+    (scanned : OpenSegment)
+    (hseq : current.fileSeq = reader.active.file.fileSeq)
+    (happend : appendScan reader.active current.bytes = .ok scanned) :
+    scanned.file = current := by
+  have hp := appendScan_ok_props reader.active scanned current.bytes happend
+  have h1 : scanned.file.fileSeq = current.fileSeq := hp.2.2.1.trans hseq.symm
+  have h2 : scanned.file.bytes = current.bytes := hp.2.2.2
+  cases hs : scanned.file
+  cases hc : current
+  simp [hs, hc] at h1 h2
+  simp [h1, h2]
 
 theorem reader_refresh_equiv_fresh_open (files' : List SegmentFile)
     (reader refreshed fresh : ReaderState)
+    (hinv : readerInv reader)
     (hrefresh : refreshReader reader files' = .ok refreshed)
-    (hfresh : openReader files' = .ok fresh)
-    (hopened :
-      ∀ current newer scanned openedNew,
-        (sortSegments files').drop reader.closed.length = current :: newer →
-          appendScan reader.active current.bytes = .ok scanned →
-            (newer = [] → openedNew = []) →
-              (newer ≠ [] → openNamedSegments newer = .ok openedNew) →
-                openSegments files' = .ok (reader.closed ++ [scanned] ++ openedNew)) :
+    (hfresh : openReader files' = .ok fresh) :
     refreshed.observed = fresh.observed ∧
       refreshed.cachedWriteOffset = fresh.cachedWriteOffset ∧
-        refreshed.closed.take reader.closed.length = reader.closed := by
+        refreshed.closed.take reader.closed.length = reader.closed ∧
+          refreshed = fresh := by
   rcases openReader_ok_opened files' fresh hfresh with ⟨opened', ho', hf'⟩
   by_cases hlen : (sortSegments files').length < reader.closed.length + 1
   · have : refreshReader reader files' = .error (.log .corruptHeader) := by
@@ -1401,6 +1701,17 @@ theorem reader_refresh_equiv_fresh_open (files' : List SegmentFile)
                 simp [refreshReader, hlen, hmatch, hdrop, hseq, hshrink, happend]
               simp [this] at hrefresh
             | ok scanned =>
+              have hmatchT : closedFilesMatch reader.closed (sortSegments files') = true := by
+                simpa using hmatch
+              have hseqEq : current.fileSeq = reader.active.file.fileSeq := by
+                simpa using hseq
+              have hge : reader.cachedWriteOffset ≤ current.bytes.length :=
+                Nat.not_lt.mp hshrink
+              have hdec :=
+                appendScan_eq_decode_current reader current scanned hinv hseqEq hge happend
+              have hsplit := refresh_ordered_split reader files' current newer hmatchT hdrop
+              have hclosedOpen := openNamedSegments_of_inv reader.closed hinv.1
+              have hopenNamed := openSegments_named_ok files' opened' ho'
               cases newer with
               | nil =>
                 cases hfrom : readerFromOpened (reader.closed ++ [scanned]) with
@@ -1413,26 +1724,27 @@ theorem reader_refresh_equiv_fresh_open (files' : List SegmentFile)
                     simp [refreshReader, hlen, hmatch, hdrop, hseq, hshrink, happend, hfrom]
                   simp [href'] at hrefresh
                   cases hrefresh
-                  have hopenEq :=
-                    hopened current [] scanned [] hdrop happend (fun _ => rfl)
-                      (fun hne => (hne rfl).elim)
-                  have hsame : opened' = reader.closed ++ [scanned] ++ [] := by
-                    rw [hopenEq] at ho'
-                    cases ho'
+                  have hnamed :
+                      openNamedSegments (sortSegments files') =
+                        .ok (reader.closed ++ [scanned]) := by
+                    rw [hsplit]
+                    have hcur : openNamedSegments [current] = .ok [scanned] := by
+                      simp [openNamedSegments, hdec]
+                    simpa using openNamed_append_ok _ _ _ _ hclosedOpen hcur
+                  have hsame : opened' = reader.closed ++ [scanned] := by
+                    rw [hopenNamed] at hnamed
+                    cases hnamed
                     rfl
                   have hobsR := readerFromOpened_observed (reader.closed ++ [scanned]) refreshed hfrom
-                  have hobsF := readerFromOpened_observed opened' fresh hf'
-                  refine ⟨?_, ?_, ?_⟩
-                  · simp [hobsR.1, hobsF.1, hsame]
-                  · have h2 : (reader.closed ++ [scanned]).getLast? = some fresh.active := by
-                      simpa [hsame] using hobsF.2.2.1
-                    have hact : refreshed.active = fresh.active :=
-                      Option.some.inj (hobsR.2.2.1.symm.trans h2)
-                    simp [hobsR.2.2.2, hobsF.2.2.2, hact]
-                  · have hdropLast : (reader.closed ++ [scanned]).dropLast = reader.closed := by
-                      simp
-                    rw [hobsR.2.1, hdropLast]
-                    exact List.take_length
+                  have heq : refreshed = fresh := by
+                    have hfR : readerFromOpened opened' = some refreshed := by
+                      simpa [hsame] using hfrom
+                    exact Option.some.inj (hfR.symm.trans hf')
+                  refine ⟨by simp [heq], by simp [heq], ?_, heq⟩
+                  have hdropLast : (reader.closed ++ [scanned]).dropLast = reader.closed := by
+                    simp
+                  rw [hobsR.2.1, hdropLast]
+                  exact List.take_length
               | cons n ns =>
                 cases hnew : openNamedSegments (n :: ns) with
                 | error err =>
@@ -1447,10 +1759,6 @@ theorem reader_refresh_equiv_fresh_open (files' : List SegmentFile)
                     | none =>
                       have : refreshReader reader files' = .error (.log .corruptHeader) := by
                         unfold refreshReader
-                        have hassoc :
-                            reader.closed ++ [scanned] ++ openedNew =
-                              reader.closed ++ scanned :: openedNew := by
-                          simp
                         rw [ite_eq_right hlen, ite_eq_right hmatch, hdrop]
                         dsimp
                         rw [ite_eq_right hseq, ite_eq_right hshrink, happend]
@@ -1462,10 +1770,6 @@ theorem reader_refresh_equiv_fresh_open (files' : List SegmentFile)
                     | some next =>
                       have href' : refreshReader reader files' = .ok next := by
                         unfold refreshReader
-                        have hassoc :
-                            reader.closed ++ [scanned] ++ openedNew =
-                              reader.closed ++ scanned :: openedNew := by
-                          simp
                         rw [ite_eq_right hlen, ite_eq_right hmatch, hdrop]
                         dsimp
                         rw [ite_eq_right hseq, ite_eq_right hshrink, happend]
@@ -1475,37 +1779,34 @@ theorem reader_refresh_equiv_fresh_open (files' : List SegmentFile)
                         rw [ite_eq_left hchain, hfrom]
                       simp [href'] at hrefresh
                       cases hrefresh
-                      have hopenEq :=
-                        hopened current (n :: ns) scanned openedNew hdrop happend
-                          (fun hnil => nomatch hnil) (fun _ => hnew)
+                      have hnamed :
+                          openNamedSegments (sortSegments files') =
+                            .ok (reader.closed ++ [scanned] ++ openedNew) := by
+                        rw [hsplit]
+                        have hcur : openNamedSegments [current] = .ok [scanned] := by
+                          simp [openNamedSegments, hdec]
+                        have hmid := openNamed_append_ok _ _ _ _ hclosedOpen hcur
+                        simpa using openNamed_append_ok _ _ _ _ hmid hnew
                       have hsame : opened' = reader.closed ++ [scanned] ++ openedNew := by
-                        rw [hopenEq] at ho'
-                        cases ho'
+                        rw [hopenNamed] at hnamed
+                        cases hnamed
                         rfl
                       have hobsR :=
                         readerFromOpened_observed
                           (reader.closed ++ [scanned] ++ openedNew) refreshed hfrom
-                      have hobsF := readerFromOpened_observed opened' fresh hf'
-                      refine ⟨?_, ?_, ?_⟩
-                      · simp [hobsR.1, hobsF.1, hsame]
-                      · have h2 : (reader.closed ++ [scanned] ++ openedNew).getLast? =
-                            some fresh.active := by
-                          simpa [hsame] using hobsF.2.2.1
-                        have hact : refreshed.active = fresh.active :=
-                          Option.some.inj (hobsR.2.2.1.symm.trans h2)
-                        simp [hobsR.2.2.2, hobsF.2.2.2, hact]
-                      · rw [hobsR.2.1]
-                        exact take_closed_dropLast_append reader.closed scanned openedNew
+                      have heq : refreshed = fresh := by
+                        have hfR : readerFromOpened opened' = some refreshed := by
+                          simpa [hsame] using hfrom
+                        exact Option.some.inj (hfR.symm.trans hf')
+                      refine ⟨by simp [heq], by simp [heq], ?_, heq⟩
+                      rw [hobsR.2.1]
+                      exact take_closed_dropLast_append reader.closed scanned openedNew
                   · have : refreshReader reader files' =
                         .error
                           (.log
                             (chainError
                               (statesOf (reader.closed ++ [scanned] ++ openedNew)))) := by
                       unfold refreshReader
-                      have hassoc :
-                          reader.closed ++ [scanned] ++ openedNew =
-                            reader.closed ++ scanned :: openedNew := by
-                        simp
                       rw [ite_eq_right hlen, ite_eq_right hmatch, hdrop]
                       dsimp
                       rw [ite_eq_right hseq, ite_eq_right hshrink, happend]
@@ -1515,19 +1816,624 @@ theorem reader_refresh_equiv_fresh_open (files' : List SegmentFile)
                       rw [ite_eq_right hchain]
                     simp [this] at hrefresh
 
-theorem multi_handle_linearizability (world world' : HandleWorld) (idx : Nat)
-    (href : applyRefreshReader world idx = .ok world')
-    (hreader : getReader world'.readers idx = some refreshed)
-    (hfresh : openReader (segmentFiles world.store.log) = .ok fresh)
-    (hequiv : refreshed.observed = fresh.observed) :
-    world'.store = world.store ∧
-      refreshed.observed = fresh.observed ∧
-        ∃ flat, decodeSegments (segmentFiles world.store.log) = .ok flat ∧
-          refreshed.observed = flat.events := by
-  have hs := applyRefreshReader_store world world' idx href
-  rcases openReader_observed (segmentFiles world.store.log) fresh hfresh with
-    ⟨flat, hdec, hobs⟩
-  refine ⟨hs.1, hequiv, ⟨flat, hdec, ?_⟩⟩
-  simp [hequiv, hobs]
+theorem refreshReader_inv (files : List SegmentFile) (reader refreshed : ReaderState)
+    (hinv : readerInv reader)
+    (hrefresh : refreshReader reader files = .ok refreshed) :
+    readerInv refreshed := by
+  by_cases hlen : (sortSegments files).length < reader.closed.length + 1
+  · simp [refreshReader, hlen] at hrefresh
+  · by_cases hmatch : (!closedFilesMatch reader.closed (sortSegments files)) = true
+    · simp [refreshReader, hlen, hmatch] at hrefresh
+    · cases hdrop : (sortSegments files).drop reader.closed.length with
+      | nil =>
+        simp [refreshReader, hlen, hmatch, hdrop] at hrefresh
+      | cons current newer =>
+        by_cases hseq : (current.fileSeq != reader.active.file.fileSeq) = true
+        · simp [refreshReader, hlen, hmatch, hdrop, hseq] at hrefresh
+        · by_cases hshrink : current.bytes.length < reader.cachedWriteOffset
+          · simp [refreshReader, hlen, hmatch, hdrop, hseq, hshrink] at hrefresh
+          · cases happend : appendScan reader.active current.bytes with
+            | error err =>
+              simp [refreshReader, hlen, hmatch, hdrop, hseq, hshrink, happend] at hrefresh
+            | ok scanned =>
+              have hmatchT : closedFilesMatch reader.closed (sortSegments files) = true := by
+                simpa using hmatch
+              have hseqEq : current.fileSeq = reader.active.file.fileSeq := by
+                simpa using hseq
+              have hge : reader.cachedWriteOffset ≤ current.bytes.length := Nat.not_lt.mp hshrink
+              have hdec :=
+                appendScan_eq_decode_current reader current scanned hinv hseqEq hge happend
+              have hscanned : openedInv scanned := by
+                have hf := scanned_file_eq_current reader current scanned hseqEq happend
+                simpa [openedInv, hf] using hdec
+              cases newer with
+              | nil =>
+                cases hfrom : readerFromOpened (reader.closed ++ [scanned]) with
+                | none =>
+                  simp [refreshReader, hlen, hmatch, hdrop, hseq, hshrink, happend, hfrom] at hrefresh
+                | some next =>
+                  simp [refreshReader, hlen, hmatch, hdrop, hseq, hshrink, happend, hfrom] at hrefresh
+                  cases hrefresh
+                  have hall : ∀ s ∈ reader.closed ++ [scanned], openedInv s := by
+                    intro s hs
+                    have hs' := List.mem_append.mp hs
+                    cases hs' with
+                    | inl hc => exact hinv.1 s hc
+                    | inr hs1 =>
+                      have : s = scanned := List.mem_singleton.mp hs1
+                      simpa [this] using hscanned
+                  exact readerFromOpened_inv _ refreshed hall hfrom
+              | cons n ns =>
+                cases hnew : openNamedSegments (n :: ns) with
+                | error err =>
+                  simp [refreshReader, hlen, hmatch, hdrop, hseq, hshrink, happend, hnew] at hrefresh
+                | ok openedNew =>
+                  by_cases hchain :
+                      chainOk (statesOf (reader.closed ++ [scanned] ++ openedNew)) = true
+                  · cases hfrom :
+                        readerFromOpened (reader.closed ++ [scanned] ++ openedNew) with
+                    | none =>
+                      unfold refreshReader at hrefresh
+                      rw [ite_eq_right hlen, ite_eq_right hmatch, hdrop] at hrefresh
+                      dsimp at hrefresh
+                      rw [ite_eq_right hseq, ite_eq_right hshrink, happend] at hrefresh
+                      dsimp at hrefresh
+                      rw [hnew] at hrefresh
+                      dsimp at hrefresh
+                      rw [ite_eq_left hchain, hfrom] at hrefresh
+                      cases hrefresh
+                    | some next =>
+                      unfold refreshReader at hrefresh
+                      rw [ite_eq_right hlen, ite_eq_right hmatch, hdrop] at hrefresh
+                      dsimp at hrefresh
+                      rw [ite_eq_right hseq, ite_eq_right hshrink, happend] at hrefresh
+                      dsimp at hrefresh
+                      rw [hnew] at hrefresh
+                      dsimp at hrefresh
+                      rw [ite_eq_left hchain, hfrom] at hrefresh
+                      cases hrefresh
+                      have hnewInv := openNamedSegments_inv _ _ hnew
+                      have hall : ∀ s ∈ reader.closed ++ [scanned] ++ openedNew, openedInv s := by
+                        intro s hs
+                        have hs' := List.mem_append.mp hs
+                        cases hs' with
+                        | inl hleft =>
+                          have hs'' := List.mem_append.mp hleft
+                          cases hs'' with
+                          | inl hc => exact hinv.1 s hc
+                          | inr hs1 =>
+                            have : s = scanned := List.mem_singleton.mp hs1
+                            simpa [this] using hscanned
+                        | inr hn =>
+                          exact hnewInv s hn
+                      exact readerFromOpened_inv _ refreshed hall hfrom
+                  · unfold refreshReader at hrefresh
+                    rw [ite_eq_right hlen, ite_eq_right hmatch, hdrop] at hrefresh
+                    dsimp at hrefresh
+                    rw [ite_eq_right hseq, ite_eq_right hshrink, happend] at hrefresh
+                    dsimp at hrefresh
+                    rw [hnew] at hrefresh
+                    dsimp at hrefresh
+                    rw [ite_eq_right hchain] at hrefresh
+                    cases hrefresh
+
+theorem isPrefixEvents_self (xs : List Event) : isPrefixEvents xs xs = true := by
+  simp [isPrefixEvents]
+
+theorem openReaderDisk_inv (store : SnapshotStore) (extras : List (String × Bytes))
+    (reader : ReaderState) (h : openReaderDisk store extras = .ok reader) :
+    readerInv reader := by
+  unfold openReaderDisk openReaderNamed at h
+  cases hd : discoverReaderSegments (logNamed store extras) with
+  | error err =>
+    simp [hd] at h
+  | ok files =>
+    simp [hd] at h
+    exact openReader_inv files reader h
+
+theorem refreshReaderDisk_inv (reader refreshed : ReaderState) (store : SnapshotStore)
+    (extras : List (String × Bytes))
+    (hinv : readerInv reader)
+    (h : refreshReaderDisk reader store extras = .ok refreshed) :
+    readerInv refreshed := by
+  unfold refreshReaderDisk refreshReaderNamed at h
+  cases hd : discoverReaderSegments (logNamed store extras) with
+  | error err =>
+    simp [hd] at h
+  | ok files =>
+    simp [hd] at h
+    exact refreshReader_inv files reader refreshed hinv h
+
+theorem refresh_matches_openReaderDisk (reader refreshed fresh : ReaderState)
+    (store : SnapshotStore) (extras : List (String × Bytes))
+    (hinv : readerInv reader)
+    (href : refreshReaderDisk reader store extras = .ok refreshed)
+    (hfresh : openReaderDisk store extras = .ok fresh) :
+    refreshed = fresh := by
+  unfold refreshReaderDisk refreshReaderNamed at href
+  unfold openReaderDisk openReaderNamed at hfresh
+  cases hd : discoverReaderSegments (logNamed store extras) with
+  | error err =>
+    simp [hd] at href
+  | ok files =>
+    simp [hd] at href hfresh
+    exact (reader_refresh_equiv_fresh_open files reader refreshed fresh hinv href hfresh).2.2.2
+
+theorem getReader_eq_slot (readers : List (Option ReaderState)) (idx : Nat) :
+    getReader readers idx =
+      match readers[idx]? with
+      | some slot => slot
+      | none => none := by
+  induction readers generalizing idx with
+  | nil =>
+    cases idx <;> simp [getReader]
+  | cons r rest ih =>
+    cases idx with
+    | zero =>
+      simp [getReader]
+    | succ j =>
+      simpa [getReader] using ih j
+
+theorem getReader_set_eq (readers : List (Option ReaderState)) (idx : Nat)
+    (reader : ReaderState) :
+    getReader (setReader readers idx (some reader)) idx = some reader := by
+  rw [getReader_eq_slot]
+  unfold setReader ensureReaderSlot
+  by_cases hlt : idx < readers.length
+  · simp [hlt]
+  · simp [hlt]
+    have hlen :
+        idx < (readers ++ List.replicate (idx + 1 - readers.length) (none : Option ReaderState)).length := by
+      simp
+      omega
+    have hlt' : idx < readers.length + (idx + 1 - readers.length) := by
+      omega
+    simp [hlt']
+
+theorem getReader_set_ne (readers : List (Option ReaderState)) (idx j : Nat)
+    (reader : ReaderState) (hne : j ≠ idx) :
+    getReader (setReader readers idx (some reader)) j = getReader readers j := by
+  rw [getReader_eq_slot, getReader_eq_slot]
+  unfold setReader ensureReaderSlot
+  by_cases hlt : idx < readers.length
+  · simp [hlt]
+    simp [List.getElem?_set_ne (Ne.symm hne)]
+  · simp [hlt]
+    have hset :=
+      List.getElem?_set_ne (l := readers ++ List.replicate (idx + 1 - readers.length) none)
+        (i := idx) (j := j) (a := some reader) (Ne.symm hne)
+    rw [hset]
+    by_cases hj : j < readers.length
+    · simp [List.getElem?_append, hj]
+    · have hge : readers.length ≤ j := Nat.not_lt.mp hj
+      simp [List.getElem?_eq_none hge]
+      by_cases hjpad : j < readers.length + (idx + 1 - readers.length)
+      · simp [List.getElem?_append, hj]
+        have : j - readers.length < idx + 1 - readers.length := by omega
+        simp [this]
+      · have hnone' :
+            (readers ++ List.replicate (idx + 1 - readers.length) none)[j]? = none := by
+          apply List.getElem?_eq_none
+          simp
+          omega
+        simp [hnone']
+
+theorem readersInv_set (world : HandleWorld) (idx : Nat) (reader : ReaderState)
+    (hinv : ∀ i r, getReader world.readers i = some r → readerInv r)
+    (hreader : readerInv reader) :
+    ∀ i r, getReader (setReader world.readers idx (some reader)) i = some r → readerInv r := by
+  intro i r hget
+  by_cases heq : i = idx
+  · subst heq
+    have := getReader_set_eq world.readers i reader
+    simp [this] at hget
+    cases hget
+    exact hreader
+  · have := getReader_set_ne world.readers idx i reader heq
+    rw [this] at hget
+    exact hinv i r hget
+
+theorem applyHandleOp_readersInv (world world' : HandleWorld) (op : HandleOp)
+    (hinv : ∀ i r, getReader world.readers i = some r → readerInv r)
+    (h : applyHandleOp world op = .ok world') :
+    ∀ i r, getReader world'.readers i = some r → readerInv r := by
+  cases op with
+  | append ts payload =>
+    simp [applyHandleOp, applyWriterAppend] at h
+    cases hr : refreshWorldWriter world with
+    | error err =>
+      simp [hr] at h
+    | ok ready =>
+      simp [hr] at h
+      cases ha : appendSegments ready.store.log [{ timestamp := ts, payload }] with
+      | error err =>
+        simp [ha] at h
+      | ok log' =>
+        simp [ha] at h
+        cases h
+        have hready : ready.readers = world.readers := by
+          unfold refreshWorldWriter at hr
+          cases hw : world.writer with
+          | none =>
+            simp [hw] at hr
+            cases hr
+            rfl
+          | some writer =>
+            simp [hw] at hr
+            cases hrf : refreshWriter writer world.store with
+            | error err =>
+              simp [hrf] at hr
+            | ok next =>
+              simp [hrf] at hr
+              cases hr
+              rfl
+        simpa [hready] using hinv
+  | rotate =>
+    simp [applyHandleOp, applyWriterRotate] at h
+    cases hr : refreshWorldWriter world with
+    | error err =>
+      simp [hr] at h
+    | ok ready =>
+      simp [hr] at h
+      cases hd : decodeSegments (worldFiles ready) with
+      | error err =>
+        simp [hd] at h
+      | ok flat =>
+        simp [hd] at h
+        cases hrot : rotate ready.store.log flat with
+        | error err =>
+          simp [hrot] at h
+        | ok log' =>
+          simp [hrot] at h
+          cases h
+          have hready : ready.readers = world.readers := by
+            unfold refreshWorldWriter at hr
+            cases hw : world.writer with
+            | none =>
+              simp [hw] at hr
+              cases hr
+              rfl
+            | some writer =>
+              simp [hw] at hr
+              cases hrf : refreshWriter writer world.store with
+              | error err =>
+                simp [hrf] at hr
+              | ok next =>
+                simp [hrf] at hr
+                cases hr
+                rfl
+          simpa [hready] using hinv
+  | saveSnapshot seq payload =>
+    simp [applyHandleOp, applyWriterSave] at h
+    cases hr : refreshWorldWriter world with
+    | error err =>
+      simp [hr] at h
+    | ok ready =>
+      simp [hr] at h
+      cases hs : saveSnapshot ready.store seq payload with
+      | error err =>
+        simp [hs] at h
+      | ok store' =>
+        simp [hs] at h
+        cases h
+        have hready : ready.readers = world.readers := by
+          unfold refreshWorldWriter at hr
+          cases hw : world.writer with
+          | none =>
+            simp [hw] at hr
+            cases hr
+            rfl
+          | some writer =>
+            simp [hw] at hr
+            cases hrf : refreshWriter writer world.store with
+            | error err =>
+              simp [hrf] at hr
+            | ok next =>
+              simp [hrf] at hr
+              cases hr
+              rfl
+        simpa [hready] using hinv
+  | repair k =>
+    simp [applyHandleOp, applyWriterRepair] at h
+    cases hs :
+        repairSnapshotStore
+          { world.store with
+            log :=
+              { world.store.log with
+                active :=
+                  { world.store.log.active with
+                    bytes := world.store.log.active.bytes.take k } } } with
+    | error err =>
+      simp [hs] at h
+    | ok store' =>
+      simp [hs] at h
+      cases h
+      simpa using hinv
+  | putExtra name bytes =>
+    simp [applyHandleOp] at h
+    cases h
+    simpa using hinv
+  | openReader idx =>
+    simp [applyHandleOp, applyOpenReader] at h
+    cases ho : openReaderDisk world.store world.extras with
+    | error err =>
+      simp [ho] at h
+    | ok reader =>
+      simp [ho] at h
+      cases h
+      exact readersInv_set world idx reader hinv (openReaderDisk_inv _ _ _ ho)
+  | refresh idx =>
+    simp [applyHandleOp, applyRefreshReader] at h
+    cases hg : getReader world.readers idx with
+    | none =>
+      simp [hg] at h
+    | some reader =>
+      simp [hg] at h
+      cases href : refreshReaderDisk reader world.store world.extras with
+      | error err =>
+        simp [href] at h
+      | ok next =>
+        simp [href] at h
+        cases h
+        exact readersInv_set world idx next hinv
+          (refreshReaderDisk_inv reader next world.store world.extras (hinv idx reader hg) href)
+  | readerRead idx after limit =>
+    simp [applyHandleOp] at h
+    cases hr : applyReaderRead world idx after limit with
+    | error err =>
+      simp [hr] at h
+    | ok pair =>
+      simp [hr] at h
+      cases h
+      have hw := applyReaderRead_world world idx after limit pair.1 pair.2 hr
+      simpa [hw] using hinv
+  | readerLoad idx =>
+    simp [applyHandleOp] at h
+    cases hl : applyReaderLoad world idx with
+    | error err =>
+      simp [hl] at h
+    | ok pair =>
+      simp [hl] at h
+      cases h
+      have hw := applyReaderLoad_world world idx pair.1 pair.2 hl
+      simpa [hw] using hinv
+
+theorem runHandleOps_readersInv (world : HandleWorld) (ops : List HandleOp)
+    (hinv : ∀ i r, getReader world.readers i = some r → readerInv r) :
+    ∀ i r, getReader (runHandleOps world ops).readers i = some r → readerInv r := by
+  induction ops generalizing world with
+  | nil =>
+    simpa [runHandleOps] using hinv
+  | cons op rest ih =>
+    cases hop : applyHandleOp world op with
+    | error err =>
+      simp [runHandleOps, hop]
+      exact ih world hinv
+    | ok world' =>
+      simp [runHandleOps, hop]
+      exact ih world' (applyHandleOp_readersInv world world' op hinv hop)
+
+theorem emptyHandleWorld_readersInv (n : Nat) :
+    ∀ i r, getReader (emptyHandleWorld n).readers i = some r → readerInv r := by
+  intro i r h
+  simp [emptyHandleWorld, getReader] at h
+
+theorem multi_handle_linearizability (maxSegmentBytes : Nat) (ops : List HandleOp) :
+    let world := runHandleOps (emptyHandleWorld maxSegmentBytes) ops
+    (∀ idx reader,
+        getReader world.readers idx = some reader →
+          readerInv reader) ∧
+      (∀ idx reader refreshed fresh,
+          getReader world.readers idx = some reader →
+            refreshReaderDisk reader world.store world.extras = .ok refreshed →
+              openReaderDisk world.store world.extras = .ok fresh →
+                refreshed.observed = fresh.observed ∧
+                  refreshed = fresh ∧
+                    canonicalEvents world = .ok fresh.observed) ∧
+        (∀ idx reader events,
+            getReader world.readers idx = some reader →
+              canonicalEvents world = .ok events →
+                refreshReaderDisk reader world.store world.extras = .ok reader →
+                  isPrefixEvents reader.observed events = true ∧
+                    reader.observed = events) ∧
+          (∀ idx reader refreshed events,
+              getReader world.readers idx = some reader →
+                refreshReaderDisk reader world.store world.extras = .ok refreshed →
+                  canonicalEvents world = .ok events →
+                    refreshed.observed = events ∧
+                      isPrefixEvents refreshed.observed events = true ∧
+                        (isPrefixEvents reader.observed events = true →
+                          isPrefixEvents reader.observed refreshed.observed = true)) := by
+  intro world
+  have hinv :=
+    runHandleOps_readersInv (emptyHandleWorld maxSegmentBytes) ops
+      (emptyHandleWorld_readersInv maxSegmentBytes)
+  refine ⟨hinv, ?_, ?_, ?_⟩
+  · intro idx reader refreshed fresh hget href hfresh
+    have heq :=
+      refresh_matches_openReaderDisk reader refreshed fresh world.store world.extras
+        (hinv idx reader hget) href hfresh
+    refine ⟨by simp [heq], heq, ?_⟩
+    simp [canonicalEvents, hfresh]
+  · intro idx reader events hget hcan href
+    have hfresh : openReaderDisk world.store world.extras = .ok reader := by
+      unfold canonicalEvents at hcan
+      cases ho : openReaderDisk world.store world.extras with
+      | error err =>
+        simp [ho] at hcan
+      | ok fresh =>
+        simp [ho] at hcan
+        have heq :=
+          refresh_matches_openReaderDisk reader reader fresh world.store world.extras
+            (hinv idx reader hget) href ho
+        simp [heq, hcan]
+    have hobs : reader.observed = events := by
+      simp [canonicalEvents, hfresh] at hcan
+      exact hcan
+    exact ⟨by simp [isPrefixEvents, hobs], hobs⟩
+  · intro idx reader refreshed events hget href hcan
+    have hfresh : openReaderDisk world.store world.extras = .ok refreshed := by
+      unfold canonicalEvents at hcan
+      cases ho : openReaderDisk world.store world.extras with
+      | error err =>
+        simp [ho] at hcan
+      | ok fresh =>
+        simp [ho] at hcan
+        have heq :=
+          refresh_matches_openReaderDisk reader refreshed fresh world.store world.extras
+            (hinv idx reader hget) href ho
+        simp [heq]
+    have hobs : refreshed.observed = events := by
+      simp [canonicalEvents, hfresh] at hcan
+      exact hcan
+    refine ⟨hobs, by simp [isPrefixEvents, hobs], ?_⟩
+    intro hp
+    simpa [hobs] using hp
+
+theorem readerLoadSnapshot_some (reader : ReaderState) (snapBytes : Option Bytes)
+    (snap : Snapshot) (tail : List Event)
+    (hload : readerLoadSnapshot reader snapBytes = .ok (some snap, tail)) :
+    loadSnapshot snapBytes (readerLogState reader).lastSeq = .ok (some snap) ∧
+      readerReadAfter reader snap.throughSeq reader.observed.length = .ok tail := by
+  unfold readerLoadSnapshot at hload
+  cases hl : loadSnapshot snapBytes (readerLogState reader).lastSeq with
+  | error err =>
+    simp [hl] at hload
+  | ok loaded =>
+    simp [hl] at hload
+    cases loaded with
+    | none =>
+      cases hr : readerReadAfter reader 0 reader.observed.length with
+      | error err =>
+        simp [hr] at hload
+      | ok rows =>
+        simp [hr] at hload
+    | some snap' =>
+      cases hr : readerReadAfter reader snap'.throughSeq reader.observed.length with
+      | error err =>
+        simp [hr] at hload
+      | ok rows =>
+        simp [hr] at hload
+        cases hload
+        rename_i hsnap hrows
+        subst hsnap
+        subst hrows
+        exact ⟨by simp [hl], hr⟩
+
+theorem reader_snapshot_tail_consistency (reader : ReaderState) (snapBytes : Option Bytes)
+    (snap : Snapshot) (tail : List Event)
+    (hinv : readerInv reader)
+    (hload : readerLoadSnapshot reader snapBytes = .ok (some snap, tail))
+    (henc : readerOpened reader = (statesOf (readerOpened reader)).map encodedOpen)
+    (hne : statesOf (readerOpened reader) ≠ [])
+    (hsort :
+      sortSegments ((statesOf (readerOpened reader)).map encodedFile) =
+        (statesOf (readerOpened reader)).map encodedFile)
+    (hseq : ∀ s ∈ statesOf (readerOpened reader), s.firstSeq ≠ 0)
+    (hok :
+      ∀ s ∈ statesOf (readerOpened reader),
+        batchChainOk (some s.firstSeq) none s.batches = true)
+    (hw : ∀ s ∈ statesOf (readerOpened reader), wellFormed s = true)
+    (hchain : chainOk (statesOf (readerOpened reader)) = true)
+    (hle : snap.throughSeq.toNat ≤ (readerLogState reader).lastSeq.toNat)
+    (hfit :
+      (List.foldl (fun acc e => acc ++ e.payload) []
+          (prefixThrough (readerLogState reader).events snap.throughSeq)).length ≤
+        maxSnapshotLen) :
+    (∀ ahead : Snapshot,
+        ahead.payload.length ≤ maxSnapshotLen →
+          (readerLogState reader).lastSeq.toNat < ahead.throughSeq.toNat →
+            readerLoadSnapshot reader (some (encodeSnapshot ahead)) = .error .corruptSnapshot) ∧
+      (∀ bs, decodeSnapshot bs = .error .corruptSnapshot →
+        readerLoadSnapshot reader (some bs) = .error .corruptSnapshot) ∧
+        (readerLogState reader).events =
+            prefixThrough (readerLogState reader).events snap.throughSeq ++
+              tailThrough (readerLogState reader).events snap.throughSeq ∧
+          tail = tailThrough reader.observed snap.throughSeq ∧
+            tail = tailThrough (readerLogState reader).events snap.throughSeq ∧
+              (snap.payload =
+                  List.foldl (fun acc e => acc ++ e.payload) []
+                    (prefixThrough reader.observed snap.throughSeq) →
+                List.foldl (fun acc e => acc ++ e.payload) snap.payload tail =
+                  List.foldl (fun acc e => acc ++ e.payload) [] reader.observed) ∧
+                (let folded :=
+                    List.foldl (fun acc e => acc ++ e.payload) []
+                      (prefixThrough (readerLogState reader).events snap.throughSeq)
+                  let snap' : Snapshot := { throughSeq := snap.throughSeq, payload := folded }
+                  decodeSnapshot (encodeSnapshot snap') = .ok snap' ∧
+                    List.foldl (fun acc e => acc ++ e.payload) folded
+                        (tailThrough (readerLogState reader).events snap.throughSeq) =
+                      List.foldl (fun acc e => acc ++ e.payload) []
+                        (readerLogState reader).events) := by
+  have hpart :=
+    snapshot_tail_partition (statesOf (readerOpened reader)) snap.throughSeq hne hsort hseq hok hw
+      hchain (by simpa [readerLogState] using hle)
+  have hobs : reader.observed = (readerLogState reader).events := hinv.2.2.2
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro ahead hfitA hahead
+    exact loadSnapshot_ahead_reader reader ahead hfitA hahead
+  · intro bs h
+    exact loadSnapshot_corrupt_reader reader bs h
+  · simpa [readerLogState] using hpart.1
+  · have hs := readerLoadSnapshot_some reader snapBytes snap tail hload
+    have href :=
+      reader_readAfter_refinement reader snap.throughSeq reader.observed.length henc hseq hok hw
+    have hread := hs.2
+    rw [href] at hread
+    cases hread
+    have hc1 := c1ReadAfter_unbounded (readerLogState reader) snap.throughSeq
+    have hlim : reader.observed.length = (readerLogState reader).events.length := by
+      simp [hobs]
+    have htail :
+        c1ReadAfter (readerLogState reader) snap.throughSeq reader.observed.length =
+          tailThrough reader.observed snap.throughSeq := by
+      simpa [hobs, hlim] using hc1
+    simp [htail]
+  · have hs := readerLoadSnapshot_some reader snapBytes snap tail hload
+    have href :=
+      reader_readAfter_refinement reader snap.throughSeq reader.observed.length henc hseq hok hw
+    have hread := hs.2
+    rw [href] at hread
+    cases hread
+    have hc1 := c1ReadAfter_unbounded (readerLogState reader) snap.throughSeq
+    have hlim : reader.observed.length = (readerLogState reader).events.length := by
+      simp [hobs]
+    have htail :
+        c1ReadAfter (readerLogState reader) snap.throughSeq reader.observed.length =
+          tailThrough (readerLogState reader).events snap.throughSeq := by
+      simpa [hlim] using hc1
+    simp [htail]
+  · intro hpay
+    have hs := readerLoadSnapshot_some reader snapBytes snap tail hload
+    have href :=
+      reader_readAfter_refinement reader snap.throughSeq reader.observed.length henc hseq hok hw
+    have hread := hs.2
+    rw [href] at hread
+    cases hread
+    have hc1 := c1ReadAfter_unbounded (readerLogState reader) snap.throughSeq
+    have hlim : reader.observed.length = (readerLogState reader).events.length := by
+      simp [hobs]
+    have htail :
+        c1ReadAfter (readerLogState reader) snap.throughSeq reader.observed.length =
+          tailThrough reader.observed snap.throughSeq := by
+      simpa [hobs, hlim] using hc1
+    have hpref :
+        reader.observed =
+          prefixThrough reader.observed snap.throughSeq ++
+            tailThrough reader.observed snap.throughSeq := by
+      simpa [hobs, readerLogState] using hpart.1
+    have hfold :=
+      foldl_prefix_tail (fun acc e => acc ++ e.payload) [] reader.observed snap.throughSeq hpref
+    rw [hpay, htail]
+    exact hfold.symm
+  · have hrefn :=
+      parametric_fold_refinement (statesOf (readerOpened reader)) snap.throughSeq
+        ([] : Bytes) (fun acc e => acc ++ e.payload) id (fun b => some b)
+        (fun _ => rfl) hne hsort hseq hok hw hchain hle (by simpa [readerLogState] using hfit)
+    refine ⟨hrefn.1, ?_⟩
+    have hread := hrefn.2.2
+    have hokread := hpart.2.2
+    simp [hokread] at hread
+    simpa [readerLogState] using hread
 
 end EventLogSpec

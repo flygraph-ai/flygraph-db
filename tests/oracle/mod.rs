@@ -1188,6 +1188,38 @@ pub struct ReaderState {
     pub observed: Vec<Event>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterState {
+    pub closed: Vec<SegmentFile>,
+    pub active_seq: u64,
+    pub cached_write_offset: usize,
+}
+
+pub fn open_writer(store: &SnapshotStore) -> WriterState {
+    WriterState {
+        closed: store.log.closed.clone(),
+        active_seq: store.log.active.file_seq,
+        cached_write_offset: store.log.active.bytes.len(),
+    }
+}
+
+pub fn refresh_writer(
+    writer: &WriterState,
+    store: &SnapshotStore,
+) -> Result<WriterState, ReaderError> {
+    if store.log.active.file_seq == writer.active_seq {
+        if store.log.active.bytes.len() < writer.cached_write_offset {
+            Err(ReaderError::ReopenRequired)
+        } else {
+            Ok(open_writer(store))
+        }
+    } else if writer.closed.len() < store.log.closed.len() {
+        Ok(open_writer(store))
+    } else {
+        Err(ReaderError::Log(LogError::CorruptHeader))
+    }
+}
+
 pub fn reader_opened(reader: &ReaderState) -> Vec<OpenSegment> {
     let mut opened = reader.closed.clone();
     opened.push(reader.active.clone());
