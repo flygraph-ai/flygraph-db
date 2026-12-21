@@ -18,6 +18,3 @@ pub use model::{
 };
 pub use reader::GraphReader;
 pub use store::GraphStore;
-
-pub const RETIRED_KIND: &str = K_RETIRED;
-pub const LEASE_KIND: &str = K_LEASE;

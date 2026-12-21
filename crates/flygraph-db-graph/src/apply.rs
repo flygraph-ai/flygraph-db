@@ -432,11 +432,3 @@ pub fn apply_payload(s: &GraphState, timestamp: i64, payload: &[u8]) -> GraphSta
         },
     }
 }
-
-pub fn project_graph_state(t0: i64, events: &[(i64, Vec<u8>)]) -> GraphState {
-    let mut state = crate::model::implicit_genesis(t0);
-    for (timestamp, payload) in events {
-        state = apply_payload(&state, *timestamp, payload);
-    }
-    state
-}

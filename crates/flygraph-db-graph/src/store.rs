@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 
 use flygraph_db::{EventId as LogEventId, EventLog};
 
@@ -9,13 +10,50 @@ use crate::model::{
     Change, ClaimRow, EdgeRow, EventId, GraphState, NodeRow, Recorded, VocabState, WriteOp,
 };
 use crate::reader::GraphReader;
-use crate::recover::{catch_up, empty_state, recover_state};
+use crate::recover::{catch_up, empty_state, recover_loaded};
+
+struct GraphLock {
+    file: File,
+}
+
+struct GraphLockGuard<'a> {
+    file: &'a File,
+}
+
+impl GraphLock {
+    fn open(dir: &Path) -> Result<Self, StoreError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("GRAPH.LOCK"))
+            .map_err(map_io)?;
+        Ok(Self { file })
+    }
+
+    fn lock(&self) -> Result<GraphLockGuard<'_>, StoreError> {
+        self.file.lock().map_err(map_io)?;
+        Ok(GraphLockGuard { file: &self.file })
+    }
+}
+
+impl Drop for GraphLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn map_io(err: std::io::Error) -> StoreError {
+    StoreError::Storage(format!("STORAGE: {err}"))
+}
 
 pub struct GraphStore {
     log: EventLog,
     state: GraphState,
     t0: i64,
     applied_seq: u64,
+    lock: Option<GraphLock>,
 }
 
 impl GraphStore {
@@ -24,8 +62,9 @@ impl GraphStore {
     }
 
     pub fn open_with_t0(dir: impl AsRef<Path>, t0: i64) -> Result<Self, StoreError> {
+        let dir = dir.as_ref();
         let log = EventLog::open(dir).map_err(map_log)?;
-        Self::from_log(log, t0)
+        Self::from_log(log, t0, Some(dir.to_path_buf()))
     }
 
     pub fn open_existing(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -33,8 +72,9 @@ impl GraphStore {
     }
 
     pub fn open_existing_with_t0(dir: impl AsRef<Path>, t0: i64) -> Result<Self, StoreError> {
+        let dir = dir.as_ref();
         let log = EventLog::open_existing(dir).map_err(map_log)?;
-        Self::from_log(log, t0)
+        Self::from_log(log, t0, Some(dir.to_path_buf()))
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
@@ -43,22 +83,35 @@ impl GraphStore {
 
     pub fn open_in_memory_with_t0(t0: i64) -> Result<Self, StoreError> {
         let log = EventLog::open_in_memory().map_err(map_log)?;
-        Self::from_log(log, t0)
+        Self::from_log(log, t0, None)
     }
 
-    fn from_log(log: EventLog, t0: i64) -> Result<Self, StoreError> {
+    fn from_log(log: EventLog, t0: i64, dir: Option<PathBuf>) -> Result<Self, StoreError> {
+        let lock = match dir {
+            Some(path) => Some(GraphLock::open(&path)?),
+            None => None,
+        };
         let snapshot = log.load_snapshot().map_err(map_log)?;
-        let events = log.iter_all().map_err(map_log)?;
-        let state = recover_state(t0, snapshot.as_ref(), &events);
+        let last_seq = log.last_seq();
+        let state = recover_loaded(
+            t0,
+            snapshot,
+            last_seq,
+            || log.iter_all().map_err(map_log),
+            |after| log.read_after(after, usize::MAX).map_err(map_log),
+        )?;
         Ok(Self {
-            applied_seq: log.last_seq(),
+            applied_seq: last_seq,
             log,
             state,
             t0,
+            lock,
         })
     }
 
     pub fn repair(dir: &Path) -> Result<flygraph_db::RepairReport, StoreError> {
+        let lock = GraphLock::open(dir)?;
+        let _guard = lock.lock()?;
         EventLog::repair(dir).map_err(map_log)
     }
 
@@ -67,17 +120,45 @@ impl GraphStore {
         GraphReader::from_reader(reader, self.t0)
     }
 
-    pub fn set_genesis(&mut self, t0: i64) -> Result<(), StoreError> {
-        self.catch_up()?;
-        if self.log.last_seq() != 0 {
-            return Err(StoreError::InvariantViolation(
-                "INVARIANT: genesis is already recorded".into(),
-            ));
+    fn lock_graph(&self) -> Result<(), StoreError> {
+        match &self.lock {
+            Some(lock) => {
+                lock.file.lock().map_err(map_io)?;
+                Ok(())
+            }
+            None => Ok(()),
         }
-        self.t0 = t0;
-        self.state = empty_state(t0);
-        self.applied_seq = 0;
-        Ok(())
+    }
+
+    fn unlock_graph(&self) {
+        if let Some(lock) = &self.lock {
+            let _ = lock.file.unlock();
+        }
+    }
+
+    fn with_graph_lock<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.lock_graph()?;
+        let out = op(self);
+        self.unlock_graph();
+        out
+    }
+
+    pub fn set_genesis(&mut self, t0: i64) -> Result<(), StoreError> {
+        self.with_graph_lock(|store| {
+            store.catch_up()?;
+            if store.log.last_seq() != 0 {
+                return Err(StoreError::InvariantViolation(
+                    "INVARIANT: genesis is already recorded".into(),
+                ));
+            }
+            store.t0 = t0;
+            store.state = empty_state(t0);
+            store.applied_seq = 0;
+            Ok(())
+        })
     }
 
     pub fn graph_state(&self) -> &GraphState {
@@ -99,14 +180,33 @@ impl GraphStore {
     }
 
     fn apply_write(&mut self, now: i64, op: WriteOp) -> Result<EventId, StoreError> {
+        self.with_graph_lock(|store| store.apply_write_locked(now, op))
+    }
+
+    fn apply_write_locked(&mut self, now: i64, op: WriteOp) -> Result<EventId, StoreError> {
         self.catch_up()?;
+        let prev = self.applied_seq;
         let (id, next) = step(&self.state, now, &op)?;
         let payload = encode_graph_op(&op);
         let ts = monotonic_ts(self.log.last_timestamp(), now);
-        self.log.append(ts, &payload).map_err(map_log)?;
-        self.state = next;
-        self.applied_seq = self.log.last_seq();
+        let rec = self.log.append(ts, &payload).map_err(map_log)?;
+        self.commit_write(prev, rec.id.0, next)?;
         Ok(EventId(id as i64))
+    }
+
+    fn commit_write(
+        &mut self,
+        prev: u64,
+        written: u64,
+        next: GraphState,
+    ) -> Result<(), StoreError> {
+        if written == prev.saturating_add(1) {
+            self.state = next;
+            self.applied_seq = written;
+            return Ok(());
+        }
+        self.applied_seq = prev;
+        self.catch_up()
     }
 
     pub fn add_kind(&mut self, now: i64, kind: &str) -> Result<EventId, StoreError> {
@@ -221,10 +321,12 @@ impl GraphStore {
     }
 
     pub fn write_snapshot(&mut self) -> Result<(), StoreError> {
-        self.catch_up()?;
-        let payload = crate::codec::encode_graph_state(&self.state);
-        let through = LogEventId(self.log.last_seq());
-        self.log.write_snapshot(through, &payload).map_err(map_log)
+        self.with_graph_lock(|store| {
+            store.catch_up()?;
+            let payload = crate::codec::encode_graph_state(&store.state);
+            let through = LogEventId(store.log.last_seq());
+            store.log.write_snapshot(through, &payload).map_err(map_log)
+        })
     }
 
     pub fn vocabulary(&mut self) -> Result<VocabState, StoreError> {
@@ -331,10 +433,16 @@ fn monotonic_ts(last: Option<i64>, now: i64) -> i64 {
 
 impl GraphStore {
     pub fn append_raw(&mut self, timestamp: i64, payload: &[u8]) -> Result<u64, StoreError> {
-        self.catch_up()?;
-        let rec = self.log.append(timestamp, payload).map_err(map_log)?;
-        self.catch_up()?;
-        Ok(rec.id.0)
+        self.with_graph_lock(|store| {
+            store.catch_up()?;
+            let prev = store.applied_seq;
+            let rec = store.log.append(timestamp, payload).map_err(map_log)?;
+            if rec.id.0 != prev.saturating_add(1) {
+                store.applied_seq = prev;
+            }
+            store.catch_up()?;
+            Ok(rec.id.0)
+        })
     }
 
     pub fn last_seq(&self) -> u64 {

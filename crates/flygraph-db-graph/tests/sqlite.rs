@@ -170,12 +170,12 @@ fn compare_filters(ours: &mut GraphStore, core: &CoreStore, now: i64) {
     ));
 }
 
-fn compare_events(ours: &mut GraphStore, core: &CoreStore) {
+fn compare_events_after(ours: &mut GraphStore, core: &CoreStore, after: i64) {
     let ev_a = ours
-        .events_after(EventId(0), u32::MAX)
+        .events_after(EventId(after), u32::MAX)
         .unwrap_or_else(|e| panic!("{e:?}"));
     let ev_b = core
-        .events_after(CoreEventId(0), u32::MAX)
+        .events_after(CoreEventId(after), u32::MAX)
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(ev_a.len(), ev_b.len());
     for (x, y) in ev_a.iter().zip(ev_b.iter()) {
@@ -183,6 +183,12 @@ fn compare_events(ours: &mut GraphStore, core: &CoreStore) {
         assert_eq!(x.recorded_at, y.recorded_at);
         assert!(change_eq(&x.row, &y.row));
     }
+}
+
+fn compare_events(ours: &mut GraphStore, core: &CoreStore) {
+    compare_events_after(ours, core, 0);
+    compare_events_after(ours, core, -1);
+    compare_events_after(ours, core, i64::MIN);
 }
 
 fn compare_queries(ours: &mut GraphStore, core: &CoreStore, now: i64) {
@@ -356,11 +362,9 @@ proptest! {
         let _ = core.add_kind(1, "person");
         let _ = ours.add_kind(2, "link");
         let _ = core.add_kind(2, "link");
-        let mut now = 3i64;
-        for (op, a, b, c) in ops {
+        for (now, (op, a, b, c)) in (3i64..).zip(ops) {
             apply_pair(&mut ours, &mut core, now, op, &a, &b, &c);
             compare_queries(&mut ours, &core, now);
-            now += 1;
         }
     }
 }

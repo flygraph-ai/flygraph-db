@@ -297,7 +297,7 @@ impl GraphState {
     }
 
     pub fn events_after(&self, after: EventId, limit: u32) -> Vec<Recorded<Change>> {
-        let after = after.0 as u64;
+        let after = if after.0 < 0 { 0 } else { after.0 as u64 };
         let mut events: Vec<_> = self
             .events
             .iter()

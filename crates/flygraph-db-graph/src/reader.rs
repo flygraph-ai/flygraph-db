@@ -4,7 +4,7 @@ use flygraph_db::EventLogReader;
 
 use crate::error::{StoreError, map_log};
 use crate::model::{Change, ClaimRow, EdgeRow, EventId, GraphState, NodeRow, Recorded, VocabState};
-use crate::recover::{catch_up, recover_state};
+use crate::recover::{catch_up, recover_loaded};
 
 pub struct GraphReader {
     reader: EventLogReader,
@@ -25,10 +25,16 @@ impl GraphReader {
 
     pub fn from_reader(reader: EventLogReader, t0: i64) -> Result<Self, StoreError> {
         let snapshot = reader.load_snapshot().map_err(map_log)?;
-        let events = reader.iter_all().map_err(map_log)?;
-        let state = recover_state(t0, snapshot.as_ref(), &events);
+        let last_seq = reader.last_seq();
+        let state = recover_loaded(
+            t0,
+            snapshot,
+            last_seq,
+            || reader.iter_all().map_err(map_log),
+            |after| reader.read_after(after, usize::MAX).map_err(map_log),
+        )?;
         Ok(Self {
-            applied_seq: reader.last_seq(),
+            applied_seq: last_seq,
             reader,
             state,
             t0,

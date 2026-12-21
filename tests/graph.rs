@@ -298,77 +298,114 @@ fn oracle_error(err: oracle::LogError) -> String {
     }
 }
 
+fn lean_sources() -> [&'static str; 8] {
+    [
+        "EventLog.lean",
+        "Index.lean",
+        "Segments.lean",
+        "Snapshot.lean",
+        "Reader.lean",
+        "FlygraphCore.lean",
+        "GraphBridge.lean",
+        "GraphTrace.lean",
+    ]
+}
+
+fn lean_bin_fresh(bin: &std::path::Path, lean_dir: &std::path::Path) -> bool {
+    let Ok(bin_meta) = std::fs::metadata(bin) else {
+        return false;
+    };
+    let Ok(bin_time) = bin_meta.modified() else {
+        return false;
+    };
+    lean_sources().iter().all(|name| {
+        std::fs::metadata(lean_dir.join(name))
+            .and_then(|meta| meta.modified())
+            .map(|stamp| stamp <= bin_time)
+            .unwrap_or(false)
+    })
+}
+
+fn compile_lean_graph(dir: &std::path::Path, lean_dir: &std::path::Path) -> PathBuf {
+    for name in lean_sources() {
+        let src = std::fs::read_to_string(lean_dir.join(name)).unwrap_or_else(|e| panic!("{e:?}"));
+        std::fs::write(dir.join(name), src).unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let compile = |name: &str, olean: bool, cfile: bool| {
+        let mut cmd = Command::new("lean");
+        if name != "EventLog.lean" && name != "FlygraphCore.lean" {
+            cmd.env("LEAN_PATH", dir);
+        }
+        cmd.arg("--root").arg(dir);
+        if olean {
+            let stem = name.trim_end_matches(".lean");
+            cmd.arg("-o").arg(dir.join(format!("{stem}.olean")));
+        }
+        if cfile {
+            let stem = name.trim_end_matches(".lean");
+            cmd.arg("-c").arg(dir.join(format!("{stem}.c")));
+        }
+        cmd.arg(dir.join(name));
+        let output = cmd.output().unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    compile("EventLog.lean", true, true);
+    compile("Index.lean", true, true);
+    compile("Segments.lean", true, true);
+    compile("Snapshot.lean", true, true);
+    compile("Reader.lean", true, true);
+    compile("FlygraphCore.lean", true, true);
+    compile("GraphBridge.lean", true, true);
+    compile("GraphTrace.lean", false, true);
+    let bin = dir.join("graph-trace");
+    let linked = Command::new("leanc")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&bin)
+        .arg(dir.join("EventLog.c"))
+        .arg(dir.join("Index.c"))
+        .arg(dir.join("Segments.c"))
+        .arg(dir.join("Snapshot.c"))
+        .arg(dir.join("Reader.c"))
+        .arg(dir.join("FlygraphCore.c"))
+        .arg(dir.join("GraphBridge.c"))
+        .arg(dir.join("GraphTrace.c"))
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        linked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    bin
+}
+
 fn lean_graph_bin() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let dir = std::env::temp_dir().join("flygraph-db-lean-graph-trace");
         let _ = std::fs::create_dir_all(&dir);
         let lean_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/lean");
-        for name in [
-            "EventLog.lean",
-            "Index.lean",
-            "Segments.lean",
-            "Snapshot.lean",
-            "Reader.lean",
-            "FlygraphCore.lean",
-            "GraphBridge.lean",
-            "GraphTrace.lean",
-        ] {
-            let src =
-                std::fs::read_to_string(lean_dir.join(name)).unwrap_or_else(|e| panic!("{e:?}"));
-            std::fs::write(dir.join(name), src).unwrap_or_else(|e| panic!("{e:?}"));
-        }
-        let compile = |name: &str, olean: bool, cfile: bool| {
-            let mut cmd = Command::new("lean");
-            if name != "EventLog.lean" && name != "FlygraphCore.lean" {
-                cmd.env("LEAN_PATH", &dir);
-            }
-            cmd.arg("--root").arg(&dir);
-            if olean {
-                let stem = name.trim_end_matches(".lean");
-                cmd.arg("-o").arg(dir.join(format!("{stem}.olean")));
-            }
-            if cfile {
-                let stem = name.trim_end_matches(".lean");
-                cmd.arg("-c").arg(dir.join(format!("{stem}.c")));
-            }
-            cmd.arg(dir.join(name));
-            let output = cmd.output().unwrap_or_else(|e| panic!("{e:?}"));
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        compile("EventLog.lean", true, true);
-        compile("Index.lean", true, true);
-        compile("Segments.lean", true, true);
-        compile("Snapshot.lean", true, true);
-        compile("Reader.lean", true, true);
-        compile("FlygraphCore.lean", true, true);
-        compile("GraphBridge.lean", true, true);
-        compile("GraphTrace.lean", false, true);
-        let bin = dir.join("graph-trace");
-        let linked = Command::new("leanc")
-            .arg("-O2")
-            .arg("-o")
-            .arg(&bin)
-            .arg(dir.join("EventLog.c"))
-            .arg(dir.join("Index.c"))
-            .arg(dir.join("Segments.c"))
-            .arg(dir.join("Snapshot.c"))
-            .arg(dir.join("Reader.c"))
-            .arg(dir.join("FlygraphCore.c"))
-            .arg(dir.join("GraphBridge.c"))
-            .arg(dir.join("GraphTrace.c"))
-            .output()
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("build.lock"))
             .unwrap_or_else(|e| panic!("{e:?}"));
-        assert!(
-            linked.status.success(),
-            "{}",
-            String::from_utf8_lossy(&linked.stderr)
-        );
-        bin
+        lock.lock().unwrap_or_else(|e| panic!("{e:?}"));
+        let bin = dir.join("graph-trace");
+        let built = if lean_bin_fresh(&bin, &lean_dir) {
+            bin
+        } else {
+            compile_lean_graph(&dir, &lean_dir)
+        };
+        lock.unlock().unwrap_or_else(|e| panic!("{e:?}"));
+        built
     })
 }
 
