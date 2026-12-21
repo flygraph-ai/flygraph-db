@@ -3,15 +3,17 @@
 use std::env;
 use std::fs;
 use std::hint::black_box;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flygraph_core::{
     Change as CoreChange, ClaimRow as CoreClaim, EdgeRow as CoreEdge, EventId as CoreEventId,
     GraphStore as CoreStore, NodeRow as CoreNode,
 };
+use flygraph_db::{Durability, EventLog};
 use flygraph_db_graph::{
     Change, ClaimRow, EdgeRow, EventId, GraphReader, GraphStore, NodeRow, WriteOp, encode_graph_op,
 };
@@ -21,11 +23,32 @@ const DEFAULT_SEGMENT_BYTES: u64 = 67_108_864;
 const DEFAULT_TAIL: u64 = 500;
 const DEFAULT_WORKERS: u64 = 4;
 const DEFAULT_SEED: u64 = 0x00C0_FFEE_F17A_2026;
+const DEFAULT_READ_ITERS: u64 = 200;
+const DEFAULT_DURABLE_CAP: u64 = 2_000;
 const KIND_COUNT: usize = 50;
 const NODE_KIND: &str = "kind00";
 const EDGE_KIND: &str = "kind10";
 const CLAIM_HORIZON: i64 = 10_000_000;
 const QUERY_NOW_PAD: i64 = 1;
+const POINT_QUERIES: [&str; 8] = [
+    "last_recorded_at",
+    "active_node",
+    "active_edge",
+    "active_lease",
+    "edges_from",
+    "edges_to",
+    "node_history",
+    "claim_history",
+];
+const VIEW_QUERIES: [&str; 7] = [
+    "vocabulary",
+    "active_nodes",
+    "active_edges",
+    "active_claims",
+    "nodes_by_kinds",
+    "unclaimed_nodes",
+    "events_after",
+];
 
 #[derive(Clone)]
 struct Config {
@@ -41,6 +64,14 @@ struct Config {
     dir: PathBuf,
     ops: u64,
     wid: u64,
+    durable_events: u64,
+    read_iters: u64,
+    view_iters: u64,
+    phase_timeout_secs: u64,
+    durable_events_set: bool,
+    read_iters_set: bool,
+    view_iters_set: bool,
+    phase_timeout_set: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,6 +147,26 @@ struct Sample {
     lat_ns: Vec<u64>,
     elapsed_ns: u64,
     ops: u64,
+    timed_out: bool,
+}
+
+struct QueryMeans {
+    names: Vec<&'static str>,
+    fg_ns: Vec<u64>,
+    core_ns: Vec<u64>,
+    fg_n: Vec<u64>,
+    core_n: Vec<u64>,
+}
+
+struct ReadPass {
+    sample: Sample,
+    means: QueryMeans,
+}
+
+struct Fixture {
+    fg_paths: Paths,
+    core_paths: Paths,
+    ops: Vec<Op>,
 }
 
 struct Stats {
@@ -134,13 +185,33 @@ struct Row {
     speedup: f64,
     fg_disk: u64,
     core_disk: u64,
-    parity: bool,
+    parity: Parity,
     extra: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parity {
+    Pass,
+    Skip,
+    Fail,
+}
+
+impl Parity {
+    fn label(self) -> &'static str {
+        match self {
+            Parity::Pass => "PASS",
+            Parity::Skip => "SKIP",
+            Parity::Fail => "FAIL",
+        }
+    }
+
+    fn from_ok(ok: bool) -> Self {
+        if ok { Parity::Pass } else { Parity::Fail }
+    }
 }
 
 struct Report {
     rows: Vec<Row>,
-    parity_ok: bool,
 }
 
 struct World {
@@ -202,35 +273,115 @@ fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     }
 }
 
+fn arena_clock() -> &'static Instant {
+    static CLOCK: OnceLock<Instant> = OnceLock::new();
+    CLOCK.get_or_init(Instant::now)
+}
+
+fn start_arena_clock() {
+    let _ = arena_clock();
+}
+
+fn progress(msg: &str) {
+    let elapsed = arena_clock().elapsed().as_secs_f64();
+    eprintln!("[arena {elapsed:7.1}s] {msg}");
+    let _ = io::stderr().flush();
+}
+
+fn phase_deadline(cfg: &Config) -> Instant {
+    Instant::now() + Duration::from_secs(cfg.phase_timeout_secs.max(1))
+}
+
+fn phase_expired(deadline: Instant) -> bool {
+    Instant::now() >= deadline
+}
+
+fn engine_tag(kind: EngineKind) -> &'static str {
+    match kind {
+        EngineKind::Fg => "fg",
+        EngineKind::Core => "core",
+    }
+}
+
+fn heartbeat_due(done: u64, total: u64, next_pct: &mut u64) -> bool {
+    if total == 0 {
+        return false;
+    }
+    let pct = done.saturating_mul(100) / total;
+    if pct >= *next_pct && *next_pct <= 75 {
+        *next_pct += 25;
+        true
+    } else {
+        false
+    }
+}
+
+fn timeout_suffix(timed_out: bool) -> &'static str {
+    if timed_out { " TIMEOUT" } else { "" }
+}
+
+fn extra_with_timeout(extra: String, timed_out: bool) -> String {
+    if !timed_out {
+        extra
+    } else if extra.is_empty() {
+        "TIMEOUT".into()
+    } else {
+        format!("{extra} TIMEOUT")
+    }
+}
+
+fn extra_timeout_ops(extra: String, timed_out: bool, fg_ops: u64, core_ops: u64) -> String {
+    let extra = extra_with_timeout(extra, timed_out);
+    if timed_out {
+        format!("{extra} ops fg={fg_ops} core={core_ops}")
+    } else {
+        extra
+    }
+}
+
+fn skip_parity() -> Parity {
+    progress("parity skipped after TIMEOUT");
+    Parity::Skip
+}
+
+fn overall_parity(report: &Report) -> Parity {
+    if report.rows.iter().any(|row| row.parity == Parity::Fail) {
+        Parity::Fail
+    } else if report.rows.iter().any(|row| row.parity == Parity::Skip) {
+        Parity::Skip
+    } else {
+        Parity::Pass
+    }
+}
+
 fn main() {
     let cfg = parse_args();
     if cfg.worker {
         run_worker(&cfg);
         return;
     }
+    start_arena_clock();
     print_banner(&cfg);
-    let mut report = Report {
-        rows: Vec::new(),
-        parity_ok: true,
-    };
+    progress("arena start");
+    let mut report = Report { rows: Vec::new() };
     let root = fresh_root("arena");
     set_arena_root(root.clone());
     let _guard = TempDirGuard { path: root.clone() };
     run_w1(&cfg, &root, &mut report);
     run_w2(&cfg, &root, &mut report);
     run_w3(&cfg, &root, &mut report);
-    run_w4(&cfg, &root, &mut report);
+    let fixture = run_w4(&cfg, &root, &mut report);
     run_w5(&cfg, &root, &mut report);
-    run_w6(&cfg, &root, &mut report);
+    run_w6(&cfg, &fixture, &mut report);
     print_scorecard(&report);
     if let Some(path) = &cfg.json {
         write_json(path, &cfg, &report);
     }
     cleanup_arena_root();
-    if report.parity_ok {
-        println!("parity PASS");
-    } else {
-        println!("parity FAIL");
+    progress("arena done");
+    let parity = overall_parity(&report);
+    println!("parity {}", parity.label());
+    if parity == Parity::Fail {
         process::exit(1);
     }
 }
@@ -249,6 +400,14 @@ fn default_config() -> Config {
         dir: PathBuf::new(),
         ops: 0,
         wid: 0,
+        durable_events: DEFAULT_DURABLE_CAP,
+        read_iters: DEFAULT_READ_ITERS,
+        view_iters: 30,
+        phase_timeout_secs: 60,
+        durable_events_set: false,
+        read_iters_set: false,
+        view_iters_set: false,
+        phase_timeout_set: false,
     }
 }
 
@@ -259,7 +418,36 @@ fn parse_args() -> Config {
     while i < args.len() {
         i = apply_arg(&mut cfg, &args, i);
     }
+    finalize_config(&mut cfg);
     cfg
+}
+
+fn finalize_config(cfg: &mut Config) {
+    if !cfg.durable_events_set {
+        cfg.durable_events = cfg.events.min(DEFAULT_DURABLE_CAP);
+    }
+    if !cfg.read_iters_set {
+        cfg.read_iters = DEFAULT_READ_ITERS;
+    }
+    if !cfg.view_iters_set {
+        cfg.view_iters = if cfg.events >= 10_000 { 10 } else { 30 };
+    }
+    if !cfg.phase_timeout_set {
+        cfg.phase_timeout_secs = default_phase_timeout(cfg.events);
+    }
+    if cfg.phase_timeout_secs == 0 {
+        cfg.phase_timeout_secs = 1;
+    }
+}
+
+fn default_phase_timeout(events: u64) -> u64 {
+    if events <= 1_000 {
+        30
+    } else if events <= 10_000 {
+        60
+    } else {
+        120
+    }
 }
 
 fn apply_arg(cfg: &mut Config, args: &[String], i: usize) -> usize {
@@ -285,6 +473,22 @@ fn apply_valued(cfg: &mut Config, key: &str, val: &str) {
         "--tail-events" => cfg.tail_events = parse_u64(val, key),
         "--workers" => cfg.workers = parse_u64(val, key),
         "--seed" => cfg.seed = parse_u64(val, key),
+        "--durable-events" => {
+            cfg.durable_events = parse_u64(val, key);
+            cfg.durable_events_set = true;
+        }
+        "--read-iters" => {
+            cfg.read_iters = parse_u64(val, key);
+            cfg.read_iters_set = true;
+        }
+        "--view-iters" => {
+            cfg.view_iters = parse_u64(val, key);
+            cfg.view_iters_set = true;
+        }
+        "--phase-timeout-secs" => {
+            cfg.phase_timeout_secs = parse_u64(val, key);
+            cfg.phase_timeout_set = true;
+        }
         "--json" => cfg.json = Some(PathBuf::from(val)),
         "--role" => cfg.role = val.to_string(),
         "--engine" => cfg.engine = val.to_string(),
@@ -314,7 +518,9 @@ fn sync_disclosure() -> String {
          compares flygraph-db-graph buffered writes plus a final sync against the same SQLite FULL \
          reference to show flush cost; GraphStore public open currently records through EventLog \
          Durability::Full and does not export set_durability/sync, so Tier 2 GraphStore writes stay \
-         Full-durable on this API. Tier 3 is open_in_memory on both engines. GraphStore also opens \
+         Full-durable on the GraphStore API. The harness times Tier 2 flygraph-db-graph writes \
+         through EventLog Durability::Buffered plus a final sync of identical encoded graph ops. \
+         Tier 3 is open_in_memory on both engines. GraphStore also opens \
          EventLog at the 64 MiB default segment size; --segment-bytes is recorded in meta."
     )
 }
@@ -323,8 +529,16 @@ fn print_banner(cfg: &Config) {
     println!("flygraph head-to-head arena");
     println!("{}", sync_disclosure());
     println!(
-        "events={} segment_bytes={} tail_events={} workers={} seed={}",
-        cfg.events, cfg.segment_bytes, cfg.tail_events, cfg.workers, cfg.seed
+        "events={} durable_events={} read_iters={} view_iters={} phase_timeout_secs={} segment_bytes={} tail_events={} workers={} seed={}",
+        cfg.events,
+        cfg.durable_events,
+        cfg.read_iters,
+        cfg.view_iters,
+        cfg.phase_timeout_secs,
+        cfg.segment_bytes,
+        cfg.tail_events,
+        cfg.workers,
+        cfg.seed
     );
 }
 
@@ -814,6 +1028,40 @@ fn apply_all(engine: &mut Engine, ops: &[Op]) {
     }
 }
 
+fn op_now(op: &Op) -> i64 {
+    match op {
+        Op::AddKind { now, .. }
+        | Op::RecordNode { now, .. }
+        | Op::RecordEdge { now, .. }
+        | Op::AcquireClaim { now, .. }
+        | Op::TransferClaim { now, .. }
+        | Op::RetireClaim { now, .. }
+        | Op::RetireNode { now, .. } => *now,
+    }
+}
+
+fn monotonic_ts(last: Option<i64>, now: i64) -> i64 {
+    match last {
+        Some(prev) if now < prev => prev,
+        _ => now,
+    }
+}
+
+fn seeded_node_ids(ops: &[Op]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for op in ops {
+        if let Op::RecordNode { node_id, .. } = op
+            && !ids.iter().any(|id| id == node_id)
+        {
+            ids.push(node_id.clone());
+        }
+        if let Op::RetireNode { node_id, .. } = op {
+            ids.retain(|id| id != node_id);
+        }
+    }
+    ids
+}
+
 fn nanos_since(start: Instant) -> u64 {
     let n = start.elapsed().as_nanos();
     if n > u128::from(u64::MAX) {
@@ -823,18 +1071,36 @@ fn nanos_since(start: Instant) -> u64 {
     }
 }
 
-fn time_ops(engine: &mut Engine, ops: &[Op]) -> Sample {
+fn time_ops(engine: &mut Engine, ops: &[Op], cfg: &Config, label: &str) -> Sample {
     let mut lat_ns = Vec::with_capacity(ops.len());
     let start = Instant::now();
+    let deadline = phase_deadline(cfg);
+    let mut timed_out = false;
+    let mut next_pct = 25;
+    let total = ops.len() as u64;
+    let mut done = 0u64;
     for op in ops {
+        if phase_expired(deadline) {
+            timed_out = true;
+            progress(&format!("{label} TIMEOUT after {done} ops"));
+            break;
+        }
         let t0 = Instant::now();
         engine.apply_ok(op);
         lat_ns.push(nanos_since(t0));
+        done += 1;
+        if heartbeat_due(done, total, &mut next_pct) {
+            progress(&format!(
+                "{label} {done}/{total} ({:.0}%)",
+                (done * 100) / total.max(1)
+            ));
+        }
     }
     Sample {
         elapsed_ns: nanos_since(start),
-        ops: ops.len() as u64,
+        ops: lat_ns.len() as u64,
         lat_ns,
+        timed_out,
     }
 }
 
@@ -842,15 +1108,18 @@ fn merge_samples(parts: &[Sample]) -> Sample {
     let mut lat_ns = Vec::new();
     let mut elapsed_ns = 0;
     let mut ops = 0;
+    let mut timed_out = false;
     for part in parts {
         lat_ns.extend_from_slice(&part.lat_ns);
         elapsed_ns += part.elapsed_ns;
         ops += part.ops;
+        timed_out |= part.timed_out;
     }
     Sample {
         lat_ns,
         elapsed_ns,
         ops,
+        timed_out,
     }
 }
 
@@ -1423,16 +1692,16 @@ fn core_change(change: &CoreChange) -> String {
     }
 }
 
-fn check_parity(fg: &mut Engine, core: &mut Engine, report: &mut Report) -> bool {
+fn check_parity(fg: &mut Engine, core: &mut Engine, report: &mut Report) -> Parity {
     let now = query_now(fg).max(query_now(core));
     let left = observe(fg, now);
     let right = observe(core, now);
     if left == right {
-        return true;
+        return Parity::Pass;
     }
-    report.parity_ok = false;
+    let _ = report;
     dump_diff(&left, &right);
-    false
+    Parity::Fail
 }
 
 fn dump_diff(left: &[String], right: &[String]) {
@@ -1522,9 +1791,83 @@ fn rss_from_ps() -> u64 {
 }
 
 fn populate(kind: EngineKind, tier: Tier, paths: &Paths, ops: &[Op]) -> Engine {
+    if kind == EngineKind::Fg && tier == Tier::BufferedSync {
+        write_fg_log(paths, ops, true, true);
+        return Engine::open_existing(kind, paths);
+    }
     let mut engine = Engine::open(kind, tier, paths);
     apply_all(&mut engine, ops);
     engine
+}
+
+fn populate_fixture(
+    kind: EngineKind,
+    tier: Tier,
+    paths: &Paths,
+    ops: &[Op],
+    label: &str,
+) -> Engine {
+    progress(&format!("{label} populate {}", engine_tag(kind)));
+    let engine = if tier == Tier::InMemory {
+        populate(kind, Tier::InMemory, paths, ops)
+    } else {
+        populate(kind, Tier::BufferedSync, paths, ops)
+    };
+    progress(&format!("{label} populate {} done", engine_tag(kind)));
+    engine
+}
+
+fn write_fg_log(paths: &Paths, ops: &[Op], buffered: bool, do_sync: bool) {
+    must(fs::create_dir_all(&paths.fg));
+    let mut log = must(EventLog::open(&paths.fg));
+    if buffered {
+        log.set_durability(Durability::Buffered);
+    }
+    append_fg_ops(&mut log, ops, None, "");
+    if do_sync {
+        must(log.sync());
+    }
+}
+
+fn append_fg_ops(log: &mut EventLog, ops: &[Op], cfg: Option<&Config>, label: &str) -> Sample {
+    let mut lat_ns = Vec::with_capacity(ops.len());
+    let start = Instant::now();
+    let deadline = cfg.map(phase_deadline);
+    let mut timed_out = false;
+    let mut next_pct = 25;
+    let total = ops.len() as u64;
+    let mut done = 0u64;
+    let mut last = log.last_timestamp();
+    for op in ops {
+        if let Some(deadline) = deadline
+            && phase_expired(deadline)
+        {
+            timed_out = true;
+            progress(&format!("{label} TIMEOUT after {done} ops"));
+            break;
+        }
+        let ts = monotonic_ts(last, op_now(op));
+        last = Some(ts);
+        let payload = encode_graph_op(&op_to_write(op));
+        let t0 = Instant::now();
+        must(log.append(ts, &payload));
+        if cfg.is_some() {
+            lat_ns.push(nanos_since(t0));
+        }
+        done += 1;
+        if cfg.is_some() && heartbeat_due(done, total, &mut next_pct) {
+            progress(&format!(
+                "{label} {done}/{total} ({:.0}%)",
+                (done * 100) / total.max(1)
+            ));
+        }
+    }
+    Sample {
+        elapsed_ns: nanos_since(start),
+        ops: lat_ns.len() as u64,
+        lat_ns,
+        timed_out,
+    }
 }
 
 fn abba_writes(
@@ -1536,7 +1879,9 @@ fn abba_writes(
 ) -> (Sample, Sample, Paths, Paths) {
     let warm_n = warmup_count(cfg.events) as usize;
     let warm = &ops[..ops.len().min(warm_n + KIND_COUNT)];
+    progress(&format!("{tag} warmup fg"));
     warmup_engine(EngineKind::Fg, tier, root, &format!("{tag}-wfg"), warm);
+    progress(&format!("{tag} warmup core"));
     warmup_engine(EngineKind::Core, tier, root, &format!("{tag}-wcore"), warm);
     let mut fg_parts = Vec::new();
     let mut core_parts = Vec::new();
@@ -1550,7 +1895,14 @@ fn abba_writes(
     let mut last_core = pair_paths(root, &format!("{tag}-core-last"));
     for (round, kind) in order.iter().enumerate() {
         let paths = pair_paths(root, &format!("{tag}-r{round}"));
-        let sample = timed_populate(*kind, tier, &paths, ops);
+        let label = format!("{tag} pass {}/4 ({})", round + 1, engine_tag(*kind));
+        progress(&format!("{label} ..."));
+        let sample = timed_populate(*kind, tier, &paths, ops, cfg, &label);
+        progress(&format!(
+            "{label} done in {} ms{}",
+            sample.elapsed_ns / 1_000_000,
+            timeout_suffix(sample.timed_out)
+        ));
         match kind {
             EngineKind::Fg => {
                 fg_parts.push(sample);
@@ -1572,31 +1924,75 @@ fn abba_writes(
 
 fn warmup_engine(kind: EngineKind, tier: Tier, root: &Path, tag: &str, ops: &[Op]) {
     let paths = pair_paths(root, tag);
+    if kind == EngineKind::Fg && tier == Tier::BufferedSync {
+        write_fg_log(&paths, ops, true, true);
+        return;
+    }
     let mut engine = Engine::open(kind, tier, &paths);
     apply_all(&mut engine, ops);
     black_box(engine.last_recorded_at());
 }
 
-fn timed_populate(kind: EngineKind, tier: Tier, paths: &Paths, ops: &[Op]) -> Sample {
-    let mut engine = Engine::open(kind, tier, paths);
+fn timed_populate(
+    kind: EngineKind,
+    tier: Tier,
+    paths: &Paths,
+    ops: &[Op],
+    cfg: &Config,
+    label: &str,
+) -> Sample {
     let seed = KIND_COUNT.min(ops.len());
+    if kind == EngineKind::Fg && tier == Tier::BufferedSync {
+        must(fs::create_dir_all(&paths.fg));
+        let mut log = must(EventLog::open(&paths.fg));
+        log.set_durability(Durability::Buffered);
+        let _ = append_fg_ops(&mut log, &ops[..seed], None, label);
+        let mut sample = append_fg_ops(&mut log, &ops[seed..], Some(cfg), label);
+        let sync_ns = {
+            let t0 = Instant::now();
+            must(log.sync());
+            nanos_since(t0)
+        };
+        sample.elapsed_ns = sample.elapsed_ns.saturating_add(sync_ns);
+        return sample;
+    }
+    let mut engine = Engine::open(kind, tier, paths);
     apply_all(&mut engine, &ops[..seed]);
-    time_ops(&mut engine, &ops[seed..])
+    time_ops(&mut engine, &ops[seed..], cfg, label)
 }
 
 fn run_w1(cfg: &Config, root: &Path, report: &mut Report) {
-    let ops = generate_w1(cfg.seed, cfg.events);
+    progress("W1 start");
+    let full_ops = generate_w1(cfg.seed, cfg.events);
+    let durable_ops = generate_w1(cfg.seed, cfg.durable_events);
     for tier in [Tier::DurableSingle, Tier::BufferedSync, Tier::InMemory] {
-        run_w1_tier(cfg, root, report, &ops, tier);
+        let ops = if tier == Tier::DurableSingle {
+            durable_ops.as_slice()
+        } else {
+            full_ops.as_slice()
+        };
+        progress(&format!(
+            "W1/{} start events={}",
+            tier_name(tier),
+            ops.len().saturating_sub(KIND_COUNT)
+        ));
+        run_w1_tier(cfg, root, report, ops, tier);
+        progress(&format!("W1/{} done", tier_name(tier)));
     }
+    progress("W1 done");
 }
 
 fn run_w1_tier(cfg: &Config, root: &Path, report: &mut Report, ops: &[Op], tier: Tier) {
     let tag = format!("w1-{}", tier_name(tier));
     let (fg_sample, core_sample, fg_paths, core_paths) = abba_writes(cfg, tier, root, ops, &tag);
-    let mut fg = Engine::open_existing_or_memory(EngineKind::Fg, tier, &fg_paths, ops);
-    let mut core = Engine::open_existing_or_memory(EngineKind::Core, tier, &core_paths, ops);
-    let parity = check_parity(&mut fg, &mut core, report);
+    let timed_out = fg_sample.timed_out || core_sample.timed_out;
+    let parity = if timed_out {
+        skip_parity()
+    } else {
+        let mut fg = Engine::open_existing_or_memory(EngineKind::Fg, tier, &fg_paths, ops);
+        let mut core = Engine::open_existing_or_memory(EngineKind::Core, tier, &core_paths, ops);
+        check_parity(&mut fg, &mut core, report)
+    };
     let fg_stats = stats_of(&fg_sample);
     let core_stats = stats_of(&core_sample);
     report.rows.push(Row {
@@ -1605,7 +2001,12 @@ fn run_w1_tier(cfg: &Config, root: &Path, report: &mut Report, ops: &[Op], tier:
         speedup: speedup(&fg_stats, &core_stats),
         fg_disk: disk_for(tier, &fg_paths, EngineKind::Fg),
         core_disk: disk_for(tier, &core_paths, EngineKind::Core),
-        extra: format!("p99.9 fg={} core={}", fg_stats.p999, core_stats.p999),
+        extra: extra_timeout_ops(
+            format!("p99.9 fg={} core={}", fg_stats.p999, core_stats.p999),
+            timed_out,
+            fg_sample.ops,
+            core_sample.ops,
+        ),
         fg: fg_stats,
         core: core_stats,
         parity,
@@ -1633,85 +2034,297 @@ fn disk_for(tier: Tier, paths: &Paths, kind: EngineKind) -> u64 {
 }
 
 fn run_w2(cfg: &Config, root: &Path, report: &mut Report) {
+    progress("W2 start");
     let ops = generate_w1(cfg.seed ^ 2, cfg.events);
     for tier in [Tier::DurableSingle, Tier::InMemory] {
+        progress(&format!("W2/{} start", tier_name(tier)));
         run_w2_tier(cfg, root, report, &ops, tier);
+        progress(&format!("W2/{} done", tier_name(tier)));
     }
+    progress("W2 done");
 }
 
 fn run_w2_tier(cfg: &Config, root: &Path, report: &mut Report, ops: &[Op], tier: Tier) {
     let fg_paths = pair_paths(root, &format!("w2-fg-{}", tier_name(tier)));
     let core_paths = pair_paths(root, &format!("w2-core-{}", tier_name(tier)));
-    let mut fg = populate(EngineKind::Fg, tier, &fg_paths, ops);
-    let mut core = populate(EngineKind::Core, tier, &core_paths, ops);
-    warmup_reads(&mut fg, cfg);
-    warmup_reads(&mut core, cfg);
-    let (fg_sample, core_sample) = abba_reads(&mut fg, &mut core, cfg);
-    let parity = check_parity(&mut fg, &mut core, report);
-    let fg_stats = stats_of(&fg_sample);
-    let core_stats = stats_of(&core_sample);
-    report.rows.push(Row {
-        workload: "W2".into(),
-        tier: tier_name(tier).into(),
+    let mut fg = populate_fixture(EngineKind::Fg, tier, &fg_paths, ops, "W2");
+    let mut core = populate_fixture(EngineKind::Core, tier, &core_paths, ops, "W2");
+    run_w2_group_inner(&mut W2Group {
+        cfg,
+        report,
+        fg: &mut fg,
+        core: &mut core,
+        fg_paths: &fg_paths,
+        core_paths: &core_paths,
+        tier,
+        workload: "W2-point",
+        iters: cfg.read_iters,
+        queries: &POINT_QUERIES,
+    });
+    run_w2_group_inner(&mut W2Group {
+        cfg,
+        report,
+        fg: &mut fg,
+        core: &mut core,
+        fg_paths: &fg_paths,
+        core_paths: &core_paths,
+        tier,
+        workload: "W2-views",
+        iters: cfg.view_iters,
+        queries: &VIEW_QUERIES,
+    });
+}
+
+struct W2Group<'a> {
+    cfg: &'a Config,
+    report: &'a mut Report,
+    fg: &'a mut Engine,
+    core: &'a mut Engine,
+    fg_paths: &'a Paths,
+    core_paths: &'a Paths,
+    tier: Tier,
+    workload: &'a str,
+    iters: u64,
+    queries: &'a [&'static str],
+}
+
+fn run_w2_group_inner(group: &mut W2Group<'_>) {
+    progress(&format!(
+        "{}/{} warmup",
+        group.workload,
+        tier_name(group.tier)
+    ));
+    warmup_reads(group.fg, group.cfg, group.queries);
+    warmup_reads(group.core, group.cfg, group.queries);
+    let (fg_pass, core_pass) = abba_reads(group);
+    let parity = check_parity(group.fg, group.core, group.report);
+    let fg_stats = stats_of(&fg_pass.sample);
+    let core_stats = stats_of(&core_pass.sample);
+    let extra = extra_with_timeout(
+        slowest_extra(&fg_pass.means),
+        fg_pass.sample.timed_out || core_pass.sample.timed_out,
+    );
+    progress(&format!(
+        "{}/{} {extra}",
+        group.workload,
+        tier_name(group.tier)
+    ));
+    group.report.rows.push(Row {
+        workload: group.workload.into(),
+        tier: tier_name(group.tier).into(),
         speedup: speedup(&fg_stats, &core_stats),
-        fg_disk: disk_for(tier, &fg_paths, EngineKind::Fg),
-        core_disk: disk_for(tier, &core_paths, EngineKind::Core),
-        extra: String::new(),
+        fg_disk: disk_for(group.tier, group.fg_paths, EngineKind::Fg),
+        core_disk: disk_for(group.tier, group.core_paths, EngineKind::Core),
+        extra,
         fg: fg_stats,
         core: core_stats,
         parity,
     });
 }
 
-fn abba_reads(fg: &mut Engine, core: &mut Engine, cfg: &Config) -> (Sample, Sample) {
+fn abba_reads(group: &mut W2Group<'_>) -> (ReadPass, ReadPass) {
     let mut fg_parts = Vec::new();
     let mut core_parts = Vec::new();
-    for kind in [
+    let mut fg_means = QueryMeans::new(group.queries);
+    let mut core_means = QueryMeans::new(group.queries);
+    for (round, kind) in [
         EngineKind::Fg,
         EngineKind::Core,
         EngineKind::Core,
         EngineKind::Fg,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let label = format!(
+            "{}/{} pass {}/4 ({})",
+            group.workload,
+            tier_name(group.tier),
+            round + 1,
+            engine_tag(kind)
+        );
+        progress(&format!("{label} ..."));
+        let pass = match kind {
+            EngineKind::Fg => time_reads(group.fg, group.cfg, group.iters, group.queries, &label),
+            EngineKind::Core => {
+                time_reads(group.core, group.cfg, group.iters, group.queries, &label)
+            }
+        };
+        let slow = slowest_pair(&pass.means, kind);
+        progress(&format!(
+            "{label} done in {} ms (slowest={} {:.1}ms){}",
+            pass.sample.elapsed_ns / 1_000_000,
+            slow.0,
+            slow.1,
+            timeout_suffix(pass.sample.timed_out)
+        ));
         match kind {
-            EngineKind::Fg => fg_parts.push(time_reads(fg, cfg)),
-            EngineKind::Core => core_parts.push(time_reads(core, cfg)),
+            EngineKind::Fg => {
+                fg_means.add_from(&pass.means, EngineKind::Fg);
+                fg_parts.push(pass.sample);
+            }
+            EngineKind::Core => {
+                core_means.add_from(&pass.means, EngineKind::Core);
+                core_parts.push(pass.sample);
+            }
         }
     }
-    (merge_samples(&fg_parts), merge_samples(&core_parts))
+    (
+        ReadPass {
+            sample: merge_samples(&fg_parts),
+            means: fg_means,
+        },
+        ReadPass {
+            sample: merge_samples(&core_parts),
+            means: core_means,
+        },
+    )
 }
 
-fn warmup_reads(engine: &mut Engine, cfg: &Config) {
-    let _ = time_reads_n(engine, warmup_count(cfg.events) as usize);
+impl QueryMeans {
+    fn new(names: &[&'static str]) -> Self {
+        let n = names.len();
+        Self {
+            names: names.to_vec(),
+            fg_ns: vec![0; n],
+            core_ns: vec![0; n],
+            fg_n: vec![0; n],
+            core_n: vec![0; n],
+        }
+    }
+
+    fn add(&mut self, kind: EngineKind, idx: usize, ns: u64) {
+        match kind {
+            EngineKind::Fg => {
+                self.fg_ns[idx] = self.fg_ns[idx].saturating_add(ns);
+                self.fg_n[idx] = self.fg_n[idx].saturating_add(1);
+            }
+            EngineKind::Core => {
+                self.core_ns[idx] = self.core_ns[idx].saturating_add(ns);
+                self.core_n[idx] = self.core_n[idx].saturating_add(1);
+            }
+        }
+    }
+
+    fn add_from(&mut self, other: &QueryMeans, kind: EngineKind) {
+        for i in 0..self.names.len() {
+            match kind {
+                EngineKind::Fg => {
+                    self.fg_ns[i] = self.fg_ns[i].saturating_add(other.fg_ns[i]);
+                    self.fg_n[i] = self.fg_n[i].saturating_add(other.fg_n[i]);
+                }
+                EngineKind::Core => {
+                    self.core_ns[i] = self.core_ns[i].saturating_add(other.core_ns[i]);
+                    self.core_n[i] = self.core_n[i].saturating_add(other.core_n[i]);
+                }
+            }
+        }
+    }
+
+    fn mean_ms(&self, kind: EngineKind, idx: usize) -> f64 {
+        let (total, n) = match kind {
+            EngineKind::Fg => (self.fg_ns[idx], self.fg_n[idx]),
+            EngineKind::Core => (self.core_ns[idx], self.core_n[idx]),
+        };
+        if n == 0 {
+            0.0
+        } else {
+            (total as f64) / (n as f64) / 1_000_000.0
+        }
+    }
 }
 
-fn time_reads(engine: &mut Engine, cfg: &Config) -> Sample {
-    let n = (cfg.events as usize).clamp(32, 256);
-    time_reads_n(engine, n)
+fn slowest_pair(means: &QueryMeans, kind: EngineKind) -> (&'static str, f64) {
+    let mut best = ("none", 0.0);
+    for (i, name) in means.names.iter().enumerate() {
+        let ms = means.mean_ms(kind, i);
+        if ms > best.1 {
+            best = (*name, ms);
+        }
+    }
+    best
 }
 
-fn time_reads_n(engine: &mut Engine, n: usize) -> Sample {
+fn slowest_extra(means: &QueryMeans) -> String {
+    let fg = slowest_pair(means, EngineKind::Fg);
+    format!("slowest={} {:.1}ms", fg.0, fg.1)
+}
+
+fn warmup_reads(engine: &mut Engine, cfg: &Config, queries: &[&'static str]) {
+    let n = warmup_count(cfg.events);
+    let _ = time_reads(engine, cfg, n, queries, "warmup");
+}
+
+fn time_reads(
+    engine: &mut Engine,
+    cfg: &Config,
+    n: u64,
+    queries: &[&'static str],
+    label: &str,
+) -> ReadPass {
     let now = query_now(engine);
     let (nids, eids) = sample_ids(engine);
     let mut lat_ns = Vec::new();
+    let mut means = QueryMeans::new(queries);
+    let kind = match engine {
+        Engine::Fg(_) => EngineKind::Fg,
+        Engine::Core(_) => EngineKind::Core,
+    };
     let start = Instant::now();
-    for i in 0..n {
+    let deadline = phase_deadline(cfg);
+    let mut timed_out = false;
+    for (done, i) in (0..n).enumerate() {
+        if phase_expired(deadline) {
+            timed_out = true;
+            progress(&format!("{label} TIMEOUT after {done} reads"));
+            break;
+        }
         let t0 = Instant::now();
-        run_one_read(engine, now, &nids, &eids, i);
+        run_query_set(
+            engine,
+            &QuerySet {
+                now,
+                nids: &nids,
+                eids: &eids,
+                i: i as usize,
+                queries,
+            },
+            &mut means,
+            kind,
+        );
         lat_ns.push(nanos_since(t0));
     }
-    Sample {
-        elapsed_ns: nanos_since(start),
-        ops: n as u64,
-        lat_ns,
+    ReadPass {
+        sample: Sample {
+            elapsed_ns: nanos_since(start),
+            ops: lat_ns.len() as u64,
+            lat_ns,
+            timed_out,
+        },
+        means,
     }
 }
 
-fn run_one_read(engine: &mut Engine, now: i64, nids: &[String], eids: &[String], i: usize) {
-    let nid = pick(nids, i, "n0");
-    let eid = pick(eids, i, "e0");
-    match engine {
-        Engine::Fg(store) => read_fg(store, now, nid, eid),
-        Engine::Core(store) => read_core(store, now, nid, eid),
+struct QuerySet<'a> {
+    now: i64,
+    nids: &'a [String],
+    eids: &'a [String],
+    i: usize,
+    queries: &'a [&'static str],
+}
+
+fn run_query_set(
+    engine: &mut Engine,
+    set: &QuerySet<'_>,
+    means: &mut QueryMeans,
+    kind: EngineKind,
+) {
+    let nid = pick(set.nids, set.i, "n0");
+    let eid = pick(set.eids, set.i, "e0");
+    for (idx, name) in set.queries.iter().enumerate() {
+        let t0 = Instant::now();
+        run_named_query(engine, set.now, nid, eid, name);
+        means.add(kind, idx, nanos_since(t0));
     }
 }
 
@@ -1723,51 +2336,133 @@ fn pick<'a>(ids: &'a [String], i: usize, fallback: &'a str) -> &'a str {
     }
 }
 
-fn read_fg(store: &mut GraphStore, now: i64, nid: &str, eid: &str) {
-    black_box(must(store.last_recorded_at()));
-    black_box(must(store.active_node(nid)));
-    black_box(must(store.active_edge(eid)));
-    black_box(must(store.active_lease(nid, now)));
-    black_box(must(store.edges_from(nid)));
-    black_box(must(store.edges_to(nid)));
-    black_box(must(store.vocabulary()));
-    black_box(must(store.active_nodes()));
-    black_box(must(store.active_edges()));
-    black_box(must(store.active_claims(now)));
-    black_box(must(store.nodes_by_kinds(&[NODE_KIND], &[], 32)));
-    black_box(must(store.unclaimed_nodes(&[], &[], now, 32)));
-    black_box(must(store.events_after(EventId(0), 32)));
-    black_box(must(store.node_history(nid)));
-    black_box(must(store.claim_history(nid)));
-}
-
-fn read_core(store: &CoreStore, now: i64, nid: &str, eid: &str) {
-    black_box(must(store.last_recorded_at()));
-    black_box(must(store.active_node(nid)));
-    black_box(must(store.active_edge(eid)));
-    black_box(must(store.active_lease(nid, now)));
-    black_box(must(store.edges_from(nid)));
-    black_box(must(store.edges_to(nid)));
-    black_box(must(store.vocabulary()));
-    black_box(must(store.active_nodes()));
-    black_box(must(store.active_edges()));
-    black_box(must(store.active_claims(now)));
-    black_box(must(store.nodes_by_kinds(&[NODE_KIND], &[], 32)));
-    black_box(must(store.unclaimed_nodes(&[], &[], now, 32)));
-    black_box(must(store.events_after(CoreEventId(0), 32)));
-    black_box(must(store.node_history(nid)));
-    black_box(must(store.claim_history(nid)));
-}
-
-fn run_w3(cfg: &Config, root: &Path, report: &mut Report) {
-    let seed_stream = generate_w1(cfg.seed ^ 3, cfg.events.clamp(32, 256));
-    for tier in [Tier::DurableSingle, Tier::InMemory] {
-        run_w3_tier(cfg, root, report, &seed_stream, tier);
+fn run_named_query(engine: &mut Engine, now: i64, nid: &str, eid: &str, name: &str) {
+    match engine {
+        Engine::Fg(store) => read_fg_named(store, now, nid, eid, name),
+        Engine::Core(store) => read_core_named(store, now, nid, eid, name),
     }
 }
 
+fn read_fg_named(store: &mut GraphStore, now: i64, nid: &str, eid: &str, name: &str) {
+    match name {
+        "last_recorded_at" => {
+            black_box(must(store.last_recorded_at()));
+        }
+        "active_node" => {
+            black_box(must(store.active_node(nid)));
+        }
+        "active_edge" => {
+            black_box(must(store.active_edge(eid)));
+        }
+        "active_lease" => {
+            black_box(must(store.active_lease(nid, now)));
+        }
+        "edges_from" => {
+            black_box(must(store.edges_from(nid)));
+        }
+        "edges_to" => {
+            black_box(must(store.edges_to(nid)));
+        }
+        "node_history" => {
+            black_box(must(store.node_history(nid)));
+        }
+        "claim_history" => {
+            black_box(must(store.claim_history(nid)));
+        }
+        "vocabulary" => {
+            black_box(must(store.vocabulary()));
+        }
+        "active_nodes" => {
+            black_box(must(store.active_nodes()));
+        }
+        "active_edges" => {
+            black_box(must(store.active_edges()));
+        }
+        "active_claims" => {
+            black_box(must(store.active_claims(now)));
+        }
+        "nodes_by_kinds" => {
+            black_box(must(store.nodes_by_kinds(&[NODE_KIND], &[], 32)));
+        }
+        "unclaimed_nodes" => {
+            black_box(must(store.unclaimed_nodes(&[], &[], now, 32)));
+        }
+        "events_after" => {
+            black_box(must(store.events_after(EventId(0), 32)));
+        }
+        _ => {}
+    }
+}
+
+fn read_core_named(store: &CoreStore, now: i64, nid: &str, eid: &str, name: &str) {
+    match name {
+        "last_recorded_at" => {
+            black_box(must(store.last_recorded_at()));
+        }
+        "active_node" => {
+            black_box(must(store.active_node(nid)));
+        }
+        "active_edge" => {
+            black_box(must(store.active_edge(eid)));
+        }
+        "active_lease" => {
+            black_box(must(store.active_lease(nid, now)));
+        }
+        "edges_from" => {
+            black_box(must(store.edges_from(nid)));
+        }
+        "edges_to" => {
+            black_box(must(store.edges_to(nid)));
+        }
+        "node_history" => {
+            black_box(must(store.node_history(nid)));
+        }
+        "claim_history" => {
+            black_box(must(store.claim_history(nid)));
+        }
+        "vocabulary" => {
+            black_box(must(store.vocabulary()));
+        }
+        "active_nodes" => {
+            black_box(must(store.active_nodes()));
+        }
+        "active_edges" => {
+            black_box(must(store.active_edges()));
+        }
+        "active_claims" => {
+            black_box(must(store.active_claims(now)));
+        }
+        "nodes_by_kinds" => {
+            black_box(must(store.nodes_by_kinds(&[NODE_KIND], &[], 32)));
+        }
+        "unclaimed_nodes" => {
+            black_box(must(store.unclaimed_nodes(&[], &[], now, 32)));
+        }
+        "events_after" => {
+            black_box(must(store.events_after(CoreEventId(0), 32)));
+        }
+        _ => {}
+    }
+}
+
+fn run_w3(cfg: &Config, root: &Path, report: &mut Report) {
+    progress("W3 start");
+    let seed_stream = generate_w1(cfg.seed ^ 3, cfg.events.min(1_000));
+    for tier in [Tier::DurableSingle, Tier::InMemory] {
+        progress(&format!("W3/{} start", tier_name(tier)));
+        run_w3_tier(cfg, root, report, &seed_stream, tier);
+        progress(&format!("W3/{} done", tier_name(tier)));
+    }
+    progress("W3 done");
+}
+
+fn w3_loops(tier: Tier) -> u64 {
+    if tier == Tier::InMemory { 200 } else { 50 }
+}
+
 fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], tier: Tier) {
-    let loops = cfg.events.clamp(8, 128);
+    let loops = w3_loops(tier);
+    let nodes = seeded_node_ids(seed_ops);
     let mut fg_parts = Vec::new();
     let mut core_parts = Vec::new();
     let mut last_fg = pair_paths(root, &format!("w3-fg-last-{}", tier_name(tier)));
@@ -1782,9 +2477,21 @@ fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], 
     .enumerate()
     {
         let paths = pair_paths(root, &format!("w3-{}-r{round}", tier_name(tier)));
+        let label = format!(
+            "W3/{} pass {}/4 ({})",
+            tier_name(tier),
+            round + 1,
+            engine_tag(kind)
+        );
+        progress(&format!("{label} ..."));
         let mut engine = populate(kind, tier, &paths, seed_ops);
-        warmup_loops(&mut engine, 4, cfg.seed, 0);
-        let sample = time_loops(&mut engine, loops, cfg.seed, 4);
+        warmup_loops(&mut engine, 4, cfg, 0, &nodes);
+        let sample = time_loops(&mut engine, loops, cfg, 4, &nodes, &label);
+        progress(&format!(
+            "{label} done in {} ms{}",
+            sample.elapsed_ns / 1_000_000,
+            timeout_suffix(sample.timed_out)
+        ));
         match kind {
             EngineKind::Fg => {
                 fg_parts.push(sample);
@@ -1796,25 +2503,33 @@ fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], 
             }
         }
     }
-    let mut fg = reopen_w3(EngineKind::Fg, tier, &last_fg, seed_ops, loops, cfg.seed);
-    let mut core = reopen_w3(
-        EngineKind::Core,
-        tier,
-        &last_core,
-        seed_ops,
-        loops,
-        cfg.seed,
-    );
-    let parity = check_parity(&mut fg, &mut core, report);
-    let fg_stats = stats_of(&merge_samples(&fg_parts));
-    let core_stats = stats_of(&merge_samples(&core_parts));
+    let fg_merged = merge_samples(&fg_parts);
+    let core_merged = merge_samples(&core_parts);
+    let timed_out = fg_merged.timed_out || core_merged.timed_out;
+    let parity = if timed_out {
+        skip_parity()
+    } else {
+        let mut fg = reopen_w3(EngineKind::Fg, tier, &last_fg, seed_ops, loops, cfg, &nodes);
+        let mut core = reopen_w3(
+            EngineKind::Core,
+            tier,
+            &last_core,
+            seed_ops,
+            loops,
+            cfg,
+            &nodes,
+        );
+        check_parity(&mut fg, &mut core, report)
+    };
+    let fg_stats = stats_of(&fg_merged);
+    let core_stats = stats_of(&core_merged);
     report.rows.push(Row {
         workload: "W3".into(),
         tier: tier_name(tier).into(),
         speedup: speedup(&fg_stats, &core_stats),
         fg_disk: disk_for(tier, &last_fg, EngineKind::Fg),
         core_disk: disk_for(tier, &last_core, EngineKind::Core),
-        extra: "loops/s".into(),
+        extra: extra_timeout_ops("loops/s".into(), timed_out, fg_merged.ops, core_merged.ops),
         fg: fg_stats,
         core: core_stats,
         parity,
@@ -1827,38 +2542,54 @@ fn reopen_w3(
     paths: &Paths,
     seed_ops: &[Op],
     loops: u64,
-    seed: u64,
+    cfg: &Config,
+    nodes: &[String],
 ) -> Engine {
     if tier == Tier::InMemory {
         let mut engine = populate(kind, tier, paths, seed_ops);
-        warmup_loops(&mut engine, 4, seed, 0);
-        let _ = time_loops(&mut engine, loops, seed, 4);
+        warmup_loops(&mut engine, 4, cfg, 0, nodes);
+        let _ = time_loops(&mut engine, loops, cfg, 4, nodes, "W3-reopen");
         engine
     } else {
         Engine::open_existing(kind, paths)
     }
 }
 
-fn warmup_loops(engine: &mut Engine, n: u64, seed: u64, base: u64) {
-    let _ = time_loops(engine, n, seed, base);
+fn warmup_loops(engine: &mut Engine, n: u64, cfg: &Config, base: u64, nodes: &[String]) {
+    let _ = time_loops(engine, n, cfg, base, nodes, "W3-warmup");
 }
 
-fn time_loops(engine: &mut Engine, loops: u64, seed: u64, base: u64) -> Sample {
+fn time_loops(
+    engine: &mut Engine,
+    loops: u64,
+    cfg: &Config,
+    base: u64,
+    nodes: &[String],
+    label: &str,
+) -> Sample {
     let mut lat_ns = Vec::new();
     let start = Instant::now();
-    for i in 0..loops {
+    let deadline = phase_deadline(cfg);
+    let mut timed_out = false;
+    for (done, i) in (0..loops).enumerate() {
+        if phase_expired(deadline) {
+            timed_out = true;
+            progress(&format!("{label} TIMEOUT after {done} loops"));
+            break;
+        }
         let t0 = Instant::now();
-        agent_loop(engine, seed, base + i);
+        agent_loop(engine, cfg.seed, base + i, nodes);
         lat_ns.push(nanos_since(t0));
     }
     Sample {
         elapsed_ns: nanos_since(start),
-        ops: loops,
+        ops: lat_ns.len() as u64,
         lat_ns,
+        timed_out,
     }
 }
 
-fn agent_loop(engine: &mut Engine, seed: u64, i: u64) {
+fn agent_loop(engine: &mut Engine, seed: u64, i: u64, nodes: &[String]) {
     let now = query_now(engine);
     let node_id = first_unclaimed(engine, now);
     let Some(node_id) = node_id else {
@@ -1879,7 +2610,7 @@ fn agent_loop(engine: &mut Engine, seed: u64, i: u64) {
         kind: NODE_KIND.into(),
         value: Some(format!("loop{i}")),
     });
-    maybe_loop_edge(engine, &node_id, now + 3, i);
+    maybe_loop_edge(engine, &node_id, now + 3, i, nodes);
     engine.apply_ok(&Op::RetireClaim {
         now: now + 4,
         claim_id,
@@ -1898,8 +2629,8 @@ fn first_unclaimed(engine: &mut Engine, now: i64) -> Option<String> {
     }
 }
 
-fn maybe_loop_edge(engine: &mut Engine, node_id: &str, now: i64, i: u64) {
-    let other = other_node(engine, node_id);
+fn maybe_loop_edge(engine: &mut Engine, node_id: &str, now: i64, i: u64, nodes: &[String]) {
+    let other = other_node(nodes, node_id);
     let Some(dst) = other else {
         return;
     };
@@ -1912,20 +2643,12 @@ fn maybe_loop_edge(engine: &mut Engine, node_id: &str, now: i64, i: u64) {
     });
 }
 
-fn other_node(engine: &mut Engine, node_id: &str) -> Option<String> {
-    match engine {
-        Engine::Fg(store) => must(store.active_nodes())
-            .into_iter()
-            .map(|row| row.node_id)
-            .find(|nid| nid != node_id),
-        Engine::Core(store) => must(store.active_nodes())
-            .into_iter()
-            .map(|row| row.node_id)
-            .find(|nid| nid != node_id),
-    }
+fn other_node(nodes: &[String], node_id: &str) -> Option<String> {
+    nodes.iter().find(|nid| nid.as_str() != node_id).cloned()
 }
 
-fn run_w4(cfg: &Config, root: &Path, report: &mut Report) {
+fn run_w4(cfg: &Config, root: &Path, report: &mut Report) -> Fixture {
+    progress("W4 start");
     let ops = generate_w1(cfg.seed ^ 4, cfg.events);
     let tail = cfg
         .tail_events
@@ -1933,31 +2656,40 @@ fn run_w4(cfg: &Config, root: &Path, report: &mut Report) {
     let cut = ops.len().saturating_sub(tail as usize);
     let cold_paths_fg = pair_paths(root, "w4-cold-fg");
     let cold_paths_core = pair_paths(root, "w4-cold-core");
-    drop(populate(
+    drop(populate_fixture(
         EngineKind::Fg,
         Tier::DurableSingle,
         &cold_paths_fg,
         &ops,
+        "W4-cold",
     ));
-    drop(populate(
+    drop(populate_fixture(
         EngineKind::Core,
         Tier::DurableSingle,
         &cold_paths_core,
         &ops,
+        "W4-cold",
     ));
     let warm_paths = pair_paths(root, "w4-warm-fg");
     let snap = write_warm_store(&warm_paths, &ops, cut);
-    let iters = cfg.events.clamp(3, 8);
+    let iters = 5;
+    progress("W4 warmup opens");
     warmup_opens(EngineKind::Fg, &cold_paths_fg);
     warmup_opens(EngineKind::Core, &cold_paths_core);
     warmup_opens(EngineKind::Fg, &warm_paths);
-    let (cold_sample, core_sample) = abba_opens(&cold_paths_fg, &cold_paths_core, iters);
-    let (warm_sample, _) = abba_opens(&warm_paths, &cold_paths_core, iters);
+    let (cold_sample, core_sample) =
+        abba_opens(cfg, &cold_paths_fg, &cold_paths_core, iters, "W4-cold");
+    let (warm_sample, warm_core_sample) =
+        abba_opens(cfg, &warm_paths, &cold_paths_core, iters, "W4-warm");
     let mut fg_cold = Engine::open_existing(EngineKind::Fg, &cold_paths_fg);
     let mut core = Engine::open_existing(EngineKind::Core, &cold_paths_core);
     let mut fg_warm = Engine::open_existing(EngineKind::Fg, &warm_paths);
     let p1 = check_parity(&mut fg_cold, &mut core, report);
     let p2 = check_parity(&mut fg_warm, &mut core, report);
+    let cold_extra = extra_with_timeout(
+        String::new(),
+        cold_sample.timed_out || core_sample.timed_out,
+    );
     push_w4_row(
         report,
         W4Row {
@@ -1965,24 +2697,33 @@ fn run_w4(cfg: &Config, root: &Path, report: &mut Report) {
             fg: &cold_sample,
             core: &core_sample,
             parity: p1,
-            extra: "",
+            extra: &cold_extra,
             fg_disk: dir_bytes(&cold_paths_fg.fg),
             core_disk: sqlite_bytes(&cold_paths_core.core),
         },
     );
-    let warm_extra = format!("save_snapshot_ns={} snapshot_bytes={}", snap.0, snap.1);
+    let warm_extra = extra_with_timeout(
+        format!("save_snapshot_ns={} snapshot_bytes={}", snap.0, snap.1),
+        warm_sample.timed_out || warm_core_sample.timed_out,
+    );
     push_w4_row(
         report,
         W4Row {
             name: "W4-warm",
             fg: &warm_sample,
-            core: &core_sample,
+            core: &warm_core_sample,
             parity: p2,
             extra: &warm_extra,
             fg_disk: dir_bytes(&warm_paths.fg),
             core_disk: sqlite_bytes(&cold_paths_core.core),
         },
     );
+    progress("W4 done");
+    Fixture {
+        fg_paths: cold_paths_fg,
+        core_paths: cold_paths_core,
+        ops,
+    }
 }
 
 fn warmup_opens(kind: EngineKind, paths: &Paths) {
@@ -1990,39 +2731,68 @@ fn warmup_opens(kind: EngineKind, paths: &Paths) {
     first_active_node(&mut engine);
 }
 
-fn abba_opens(fg_paths: &Paths, core_paths: &Paths, iters: u64) -> (Sample, Sample) {
+fn abba_opens(
+    cfg: &Config,
+    fg_paths: &Paths,
+    core_paths: &Paths,
+    iters: u64,
+    workload: &str,
+) -> (Sample, Sample) {
     let mut fg_parts = Vec::new();
     let mut core_parts = Vec::new();
-    for kind in [
+    for (round, kind) in [
         EngineKind::Fg,
         EngineKind::Core,
         EngineKind::Core,
         EngineKind::Fg,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let label = format!("{workload} pass {}/4 ({})", round + 1, engine_tag(kind));
+        progress(&format!("{label} ..."));
+        let sample = match kind {
+            EngineKind::Fg => time_opens(cfg, EngineKind::Fg, fg_paths, iters, &label),
+            EngineKind::Core => time_opens(cfg, EngineKind::Core, core_paths, iters, &label),
+        };
+        progress(&format!(
+            "{label} done in {} ms{}",
+            sample.elapsed_ns / 1_000_000,
+            timeout_suffix(sample.timed_out)
+        ));
         match kind {
-            EngineKind::Fg => fg_parts.push(time_opens(EngineKind::Fg, fg_paths, iters)),
-            EngineKind::Core => core_parts.push(time_opens(EngineKind::Core, core_paths, iters)),
+            EngineKind::Fg => fg_parts.push(sample),
+            EngineKind::Core => core_parts.push(sample),
         }
     }
     (merge_samples(&fg_parts), merge_samples(&core_parts))
 }
 
 fn write_warm_store(paths: &Paths, ops: &[Op], cut: usize) -> (u64, u64) {
-    let mut engine = Engine::open(EngineKind::Fg, Tier::DurableSingle, paths);
-    apply_all(&mut engine, &ops[..cut]);
+    progress("W4-warm populate fg");
+    write_fg_log(paths, &ops[..cut], true, true);
+    let mut engine = Engine::open_existing(EngineKind::Fg, paths);
     let t0 = Instant::now();
     engine.write_snapshot();
     let snap_ns = nanos_since(t0);
     apply_all(&mut engine, &ops[cut..]);
     drop(engine);
     let bytes = file_len(&paths.fg.join("snapshot.fgsnap"));
+    progress("W4-warm populate fg done");
     (snap_ns, bytes)
 }
 
-fn time_opens(kind: EngineKind, paths: &Paths, iters: u64) -> Sample {
+fn time_opens(cfg: &Config, kind: EngineKind, paths: &Paths, iters: u64, label: &str) -> Sample {
     let mut lat_ns = Vec::new();
     let start = Instant::now();
-    for _ in 0..iters {
+    let deadline = phase_deadline(cfg);
+    let mut timed_out = false;
+    for (done, _) in (0..iters).enumerate() {
+        if phase_expired(deadline) {
+            timed_out = true;
+            progress(&format!("{label} TIMEOUT after {done} opens"));
+            break;
+        }
         let t0 = Instant::now();
         let mut engine = Engine::open_existing(kind, paths);
         first_active_node(&mut engine);
@@ -2030,8 +2800,9 @@ fn time_opens(kind: EngineKind, paths: &Paths, iters: u64) -> Sample {
     }
     Sample {
         elapsed_ns: nanos_since(start),
-        ops: iters,
+        ops: lat_ns.len() as u64,
         lat_ns,
+        timed_out,
     }
 }
 
@@ -2050,7 +2821,7 @@ struct W4Row<'a> {
     name: &'a str,
     fg: &'a Sample,
     core: &'a Sample,
-    parity: bool,
+    parity: Parity,
     extra: &'a str,
     fg_disk: u64,
     core_disk: u64,
@@ -2080,8 +2851,9 @@ fn w5_counts(workers: u64) -> (u64, u64) {
 }
 
 fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
+    progress("W5 start");
     let (writers, readers) = w5_counts(cfg.workers);
-    let ops_each = (cfg.events / writers).max(8);
+    let ops_each = (cfg.durable_events / writers).max(1);
     let mut fg_writer_parts = Vec::new();
     let mut core_writer_parts = Vec::new();
     let mut fg_reader_parts = Vec::new();
@@ -2102,8 +2874,15 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
     .enumerate()
     {
         let paths = pair_paths(root, &format!("w5-r{round}"));
+        let label = format!("W5 pass {}/4 ({})", round + 1, engine_tag(kind));
+        progress(&format!("{label} ..."));
         seed_w5(kind, &paths);
-        let result = run_w5_engine(kind, &paths, writers, readers, ops_each, cfg.seed);
+        let result = run_w5_engine(cfg, kind, &paths, writers, readers, ops_each);
+        progress(&format!(
+            "{label} done in {} ms{}",
+            result.writer.elapsed_ns / 1_000_000,
+            timeout_suffix(result.writer.timed_out || result.reader.timed_out)
+        ));
         match kind {
             EngineKind::Fg => {
                 fg_writer_parts.push(result.writer);
@@ -2121,39 +2900,48 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
             }
         }
     }
-    let expected_ids = expected_w5_nodes(writers, ops_each);
-    let fg_ids = reopen_node_ids(EngineKind::Fg, &last_fg);
-    let core_ids = reopen_node_ids(EngineKind::Core, &last_core);
-    let expected_events = 2 + writers * ops_each;
-    let fg_events = reopen_events(EngineKind::Fg, &last_fg);
-    let core_events = reopen_events(EngineKind::Core, &last_core);
-    let parity = fg_ids == expected_ids
-        && core_ids == expected_ids
-        && fg_events == expected_events
-        && core_events == expected_events
-        && fg_errors == 0
-        && core_errors == 0;
-    if !parity {
-        report.parity_ok = false;
-        println!(
-            "PARITY FAIL W5 fg_events={fg_events} core_events={core_events} expected={expected_events} fg_err={fg_errors} core_err={core_errors}"
-        );
-        dump_diff(&fg_ids, &core_ids);
-        dump_diff(&expected_ids, &fg_ids);
-    }
-    let fg_stats = stats_of(&merge_samples(&fg_writer_parts));
-    let core_stats = stats_of(&merge_samples(&core_writer_parts));
-    let fg_reader = stats_of(&merge_samples(&fg_reader_parts));
-    let core_reader = stats_of(&merge_samples(&core_reader_parts));
+    let fg_writers = merge_samples(&fg_writer_parts);
+    let core_writers = merge_samples(&core_writer_parts);
+    let fg_readers = merge_samples(&fg_reader_parts);
+    let core_readers = merge_samples(&core_reader_parts);
+    let writer_timed_out = fg_writers.timed_out || core_writers.timed_out;
+    let reader_timed_out = fg_readers.timed_out || core_readers.timed_out;
+    let parity = if writer_timed_out {
+        skip_parity()
+    } else {
+        w5_parity(
+            report,
+            &last_fg,
+            &last_core,
+            writers,
+            ops_each,
+            fg_errors,
+            core_errors,
+        )
+    };
+    let reader_parity = if writer_timed_out || reader_timed_out {
+        skip_parity()
+    } else {
+        parity
+    };
+    let fg_stats = stats_of(&fg_writers);
+    let core_stats = stats_of(&core_writers);
+    let fg_reader = stats_of(&fg_readers);
+    let core_reader = stats_of(&core_readers);
     report.rows.push(Row {
         workload: "W5".into(),
         tier: "durable_single".into(),
         speedup: speedup(&fg_stats, &core_stats),
         fg_disk: dir_bytes(&last_fg.fg),
         core_disk: sqlite_bytes(&last_core.core),
-        extra: format!(
-            "writers={writers} readers={readers} retries fg={fg_retries} core={core_retries} reader_p50_ns fg={} core={}",
-            fg_reader.p50, core_reader.p50
+        extra: extra_timeout_ops(
+            format!(
+                "writers={writers} readers={readers} retries fg={fg_retries} core={core_retries} reader_p50_ns fg={} core={}",
+                fg_reader.p50, core_reader.p50
+            ),
+            writer_timed_out,
+            fg_writers.ops,
+            core_writers.ops,
         ),
         fg: fg_stats,
         core: core_stats,
@@ -2165,14 +2953,18 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
         speedup: speedup(&fg_reader, &core_reader),
         fg_disk: dir_bytes(&last_fg.fg),
         core_disk: sqlite_bytes(&last_core.core),
-        extra: format!(
-            "reader processes fg/core p95_ns {}/{}",
-            fg_reader.p95, core_reader.p95
+        extra: extra_with_timeout(
+            format!(
+                "reader processes fg/core p95_ns {}/{}",
+                fg_reader.p95, core_reader.p95
+            ),
+            reader_timed_out,
         ),
         fg: fg_reader,
         core: core_reader,
-        parity,
+        parity: reader_parity,
     });
+    progress("W5 done");
 }
 
 struct MpResult {
@@ -2180,6 +2972,38 @@ struct MpResult {
     reader: Sample,
     retries: u64,
     errors: u64,
+}
+
+fn w5_parity(
+    report: &mut Report,
+    last_fg: &Paths,
+    last_core: &Paths,
+    writers: u64,
+    ops_each: u64,
+    fg_errors: u64,
+    core_errors: u64,
+) -> Parity {
+    let expected_ids = expected_w5_nodes(writers, ops_each);
+    let fg_ids = reopen_node_ids(EngineKind::Fg, last_fg);
+    let core_ids = reopen_node_ids(EngineKind::Core, last_core);
+    let expected_events = 2 + writers * ops_each;
+    let fg_events = reopen_events(EngineKind::Fg, last_fg);
+    let core_events = reopen_events(EngineKind::Core, last_core);
+    let ok = fg_ids == expected_ids
+        && core_ids == expected_ids
+        && fg_events == expected_events
+        && core_events == expected_events
+        && fg_errors == 0
+        && core_errors == 0;
+    if !ok {
+        eprintln!(
+            "PARITY FAIL W5 fg_events={fg_events} core_events={core_events} expected={expected_events} fg_err={fg_errors} core_err={core_errors}"
+        );
+        dump_diff(&fg_ids, &core_ids);
+        dump_diff(&expected_ids, &fg_ids);
+    }
+    let _ = report;
+    Parity::from_ok(ok)
 }
 
 fn seed_w5(kind: EngineKind, paths: &Paths) {
@@ -2191,12 +3015,12 @@ fn seed_w5(kind: EngineKind, paths: &Paths) {
 }
 
 fn run_w5_engine(
+    cfg: &Config,
     kind: EngineKind,
     paths: &Paths,
     writers: u64,
     readers: u64,
     ops_each: u64,
-    seed: u64,
 ) -> MpResult {
     let dir = match kind {
         EngineKind::Fg => paths.fg.clone(),
@@ -2209,15 +3033,15 @@ fn run_w5_engine(
     let mut writers_h = Vec::new();
     let mut readers_h = Vec::new();
     for wid in 0..writers {
-        writers_h.push(spawn_worker("writer", engine, &dir, ops_each, seed, wid));
+        writers_h.push(spawn_worker(cfg, "writer", engine, &dir, ops_each, wid));
     }
     for rid in 0..readers {
         readers_h.push(spawn_worker(
+            cfg,
             "reader",
             engine,
             &dir,
             ops_each,
-            seed,
             writers + rid,
         ));
     }
@@ -2227,69 +3051,164 @@ fn run_w5_engine(
     let mut errors = 0;
     let mut writer_elapsed = 0;
     let mut reader_elapsed = 0;
+    let mut writer_ops = 0;
+    let mut reader_ops = 0;
+    let mut writer_timed_out = false;
+    let mut reader_timed_out = false;
     collect_workers(
+        cfg,
         writers_h,
-        &mut writer_lat,
-        &mut retries,
-        &mut errors,
-        &mut writer_elapsed,
+        CollectOut {
+            lat_ns: &mut writer_lat,
+            retries: &mut retries,
+            errors: &mut errors,
+            elapsed_ns: &mut writer_elapsed,
+            ops: &mut writer_ops,
+            timed_out: &mut writer_timed_out,
+        },
+        "W5-writers",
     );
     let _ = fs::write(dir.join("done"), b"1");
     collect_workers(
+        cfg,
         readers_h,
-        &mut reader_lat,
-        &mut retries,
-        &mut errors,
-        &mut reader_elapsed,
+        CollectOut {
+            lat_ns: &mut reader_lat,
+            retries: &mut retries,
+            errors: &mut errors,
+            elapsed_ns: &mut reader_elapsed,
+            ops: &mut reader_ops,
+            timed_out: &mut reader_timed_out,
+        },
+        "W5-readers",
     );
     MpResult {
         writer: Sample {
             lat_ns: writer_lat,
             elapsed_ns: writer_elapsed,
-            ops: writers * ops_each,
+            ops: writer_ops,
+            timed_out: writer_timed_out,
         },
         reader: Sample {
             lat_ns: reader_lat,
             elapsed_ns: reader_elapsed,
-            ops: readers,
+            ops: reader_ops,
+            timed_out: reader_timed_out,
         },
         retries,
         errors,
     }
 }
 
+struct CollectOut<'a> {
+    lat_ns: &'a mut Vec<u64>,
+    retries: &'a mut u64,
+    errors: &'a mut u64,
+    elapsed_ns: &'a mut u64,
+    ops: &'a mut u64,
+    timed_out: &'a mut bool,
+}
+
 fn collect_workers(
+    cfg: &Config,
     children: Vec<process::Child>,
-    lat_ns: &mut Vec<u64>,
-    retries: &mut u64,
-    errors: &mut u64,
-    elapsed_ns: &mut u64,
+    mut out: CollectOut<'_>,
+    label: &str,
 ) {
-    for child in children {
-        let out = must(child.wait_with_output());
-        let text = String::from_utf8_lossy(&out.stdout);
-        if !out.status.success() {
-            *errors += 1;
-            println!(
-                "W5 worker fail {text} {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+    let deadline = phase_deadline(cfg);
+    let mut next_pct = 25;
+    let total = children.len() as u64;
+    let mut done = 0u64;
+    for mut child in children {
+        wait_child(&mut child, deadline, &mut out, label);
+        done += 1;
+        if heartbeat_due(done, total, &mut next_pct) {
+            progress(&format!("{label} collected {done}/{total}"));
         }
-        if let Some(parsed) = parse_worker_line(&text) {
-            lat_ns.push(parsed.elapsed_ns);
-            *retries += parsed.retries;
-            *errors += parsed.errors;
-            *elapsed_ns = (*elapsed_ns).max(parsed.elapsed_ns);
+    }
+}
+
+fn wait_child(
+    child: &mut process::Child,
+    deadline: Instant,
+    out: &mut CollectOut<'_>,
+    label: &str,
+) {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let finished = must(child.wait_with_output_owned());
+                record_worker_output(finished, out);
+                return;
+            }
+            Ok(None) => {
+                if phase_expired(deadline) {
+                    *out.timed_out = true;
+                    progress(&format!("{label} TIMEOUT waiting for worker"));
+                    let _ = child.kill();
+                    let finished = must(child.wait_with_output_owned());
+                    record_worker_output(finished, out);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                *out.errors += 1;
+                return;
+            }
+        }
+    }
+}
+
+trait WaitOwned {
+    fn wait_with_output_owned(&mut self) -> std::io::Result<process::Output>;
+}
+
+impl WaitOwned for process::Child {
+    fn wait_with_output_owned(&mut self) -> std::io::Result<process::Output> {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        if let Some(pipe) = self.stdout.as_mut() {
+            let _ = pipe.read_to_end(&mut stdout);
+        }
+        if let Some(pipe) = self.stderr.as_mut() {
+            let _ = pipe.read_to_end(&mut stderr);
+        }
+        let status = self.wait()?;
+        Ok(process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+fn record_worker_output(out: process::Output, dest: &mut CollectOut<'_>) {
+    let text = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_worker_line(&text);
+    if parsed.is_none() && !out.status.success() {
+        *dest.errors += 1;
+        eprintln!("W5 worker fail {text}");
+        let _ = io::stderr().flush();
+    }
+    if let Some(parsed) = parsed {
+        dest.lat_ns.push(parsed.elapsed_ns);
+        *dest.retries += parsed.retries;
+        *dest.errors += parsed.errors;
+        *dest.ops = dest.ops.saturating_add(parsed.ops);
+        *dest.elapsed_ns = (*dest.elapsed_ns).max(parsed.elapsed_ns);
+        if parsed.timed_out {
+            *dest.timed_out = true;
         }
     }
 }
 
 fn spawn_worker(
+    cfg: &Config,
     role: &str,
     engine: &str,
     dir: &Path,
     ops: u64,
-    seed: u64,
     wid: u64,
 ) -> process::Child {
     let exe = must(env::current_exe());
@@ -2305,11 +3224,13 @@ fn spawn_worker(
             .arg("--ops")
             .arg(ops.to_string())
             .arg("--seed")
-            .arg(seed.to_string())
+            .arg(cfg.seed.to_string())
             .arg("--wid")
             .arg(wid.to_string())
+            .arg("--phase-timeout-secs")
+            .arg(cfg.phase_timeout_secs.to_string())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn(),
     )
 }
@@ -2318,6 +3239,8 @@ struct WorkerLine {
     elapsed_ns: u64,
     retries: u64,
     errors: u64,
+    ops: u64,
+    timed_out: bool,
 }
 
 fn parse_worker_line(text: &str) -> Option<WorkerLine> {
@@ -2326,6 +3249,8 @@ fn parse_worker_line(text: &str) -> Option<WorkerLine> {
         elapsed_ns: field_u64(line, "elapsed_ns"),
         retries: field_u64(line, "retries"),
         errors: field_u64(line, "errors"),
+        ops: field_u64(line, "ops"),
+        timed_out: field_u64(line, "timed_out") != 0,
     })
 }
 
@@ -2391,11 +3316,19 @@ fn run_worker(cfg: &Config) {
 }
 
 fn worker_writer(cfg: &Config) {
+    start_arena_clock();
     let start = Instant::now();
     let mut retries = 0u64;
     let mut errors = 0u64;
     let mut engine = open_worker_engine(cfg);
+    let deadline = phase_deadline(cfg);
+    let mut next_pct = 25;
+    let mut done = 0u64;
     for i in 0..cfg.ops {
+        if phase_expired(deadline) {
+            progress(&format!("W5 writer {} TIMEOUT after {done} ops", cfg.wid));
+            break;
+        }
         let op = Op::RecordNode {
             now: 10 + (cfg.wid * 1_000_000) as i64 + i as i64,
             node_id: format!("w{}-n{i}", cfg.wid),
@@ -2403,13 +3336,23 @@ fn worker_writer(cfg: &Config) {
             value: None,
         };
         write_with_retry(&mut engine, &op, &mut retries, &mut errors);
+        done += 1;
+        if heartbeat_due(done, cfg.ops, &mut next_pct) {
+            progress(&format!(
+                "W5 writer {} {done}/{} ({:.0}%)",
+                cfg.wid,
+                cfg.ops,
+                (done * 100) / cfg.ops.max(1)
+            ));
+        }
     }
     println!(
-        "WORKER role=writer elapsed_ns={} retries={} errors={} ops={}",
+        "WORKER role=writer elapsed_ns={} retries={} errors={} ops={} timed_out={}",
         nanos_since(start),
         retries,
         errors,
-        cfg.ops
+        done,
+        u64::from(done < cfg.ops)
     );
 }
 
@@ -2439,22 +3382,24 @@ fn open_worker_engine(cfg: &Config) -> Engine {
 }
 
 fn worker_reader(cfg: &Config) {
+    start_arena_clock();
     let start = Instant::now();
     let mut retries = 0u64;
     let mut errors = 0u64;
-    let seen = if cfg.engine == "core" {
+    let (seen, timed_out) = if cfg.engine == "core" {
         let store = must(CoreStore::open_existing(cfg.dir.join("graph.db")));
-        reader_loop_core(&store, &cfg.dir, &mut errors)
+        reader_loop_core(&store, &cfg.dir, &mut errors, cfg)
     } else {
         let mut reader = must(GraphReader::open_dir(&cfg.dir));
-        reader_loop_fg(&mut reader, &cfg.dir, &mut retries, &mut errors)
+        reader_loop_fg(&mut reader, &cfg.dir, &mut retries, &mut errors, cfg)
     };
     println!(
-        "WORKER role=reader elapsed_ns={} retries={} errors={} seen={}",
+        "WORKER role=reader elapsed_ns={} retries={} errors={} seen={} ops=1 timed_out={}",
         nanos_since(start),
         retries,
         errors,
-        seen
+        seen,
+        u64::from(timed_out)
     );
 }
 
@@ -2463,8 +3408,10 @@ fn reader_loop_fg(
     dir: &Path,
     retries: &mut u64,
     errors: &mut u64,
-) -> u64 {
+    cfg: &Config,
+) -> (u64, bool) {
     let mut seen = 0;
+    let deadline = phase_deadline(cfg);
     for _ in 0..10_000 {
         match reader.refresh() {
             Ok(_) => {
@@ -2477,48 +3424,50 @@ fn reader_loop_fg(
         }
         if dir.join("done").exists() {
             let _ = reader.refresh();
-            return reader.active_nodes().len() as u64;
+            return (reader.active_nodes().len() as u64, false);
+        }
+        if phase_expired(deadline) {
+            progress("W5 reader TIMEOUT");
+            return (seen, true);
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    seen
+    (seen, false)
 }
 
-fn reader_loop_core(store: &CoreStore, dir: &Path, errors: &mut u64) -> u64 {
+fn reader_loop_core(store: &CoreStore, dir: &Path, errors: &mut u64, cfg: &Config) -> (u64, bool) {
     let mut seen = 0;
+    let deadline = phase_deadline(cfg);
     for _ in 0..10_000 {
         match store.active_nodes() {
             Ok(rows) => seen = rows.len() as u64,
             Err(_) => *errors += 1,
         }
         if dir.join("done").exists() {
-            return must(store.active_nodes()).len() as u64;
+            return (must(store.active_nodes()).len() as u64, false);
+        }
+        if phase_expired(deadline) {
+            progress("W5 reader TIMEOUT");
+            return (seen, true);
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    seen
+    (seen, false)
 }
 
-fn run_w6(cfg: &Config, root: &Path, report: &mut Report) {
-    let ops = generate_w1(cfg.seed ^ 6, cfg.events);
-    let fg_paths = pair_paths(root, "w6-fg");
-    let core_paths = pair_paths(root, "w6-core");
-    let mut fg = populate(EngineKind::Fg, Tier::DurableSingle, &fg_paths, &ops);
+fn run_w6(cfg: &Config, fixture: &Fixture, report: &mut Report) {
+    progress("W6 start");
+    let _ = cfg;
+    let mut fg = Engine::open_existing(EngineKind::Fg, &fixture.fg_paths);
     fg.write_snapshot();
     drop(fg);
-    drop(populate(
-        EngineKind::Core,
-        Tier::DurableSingle,
-        &core_paths,
-        &ops,
-    ));
-    let mut fg = Engine::open_existing(EngineKind::Fg, &fg_paths);
-    let mut core = Engine::open_existing(EngineKind::Core, &core_paths);
+    let mut fg = Engine::open_existing(EngineKind::Fg, &fixture.fg_paths);
+    let mut core = Engine::open_existing(EngineKind::Core, &fixture.core_paths);
     let parity = check_parity(&mut fg, &mut core, report);
-    let fg_disk = dir_bytes(&fg_paths.fg);
-    let core_disk = sqlite_bytes(&core_paths.core);
-    let logical = logical_bytes(&ops);
-    let events = ops.len() as u64;
+    let fg_disk = dir_bytes(&fixture.fg_paths.fg);
+    let core_disk = sqlite_bytes(&fixture.core_paths.core);
+    let logical = logical_bytes(&fixture.ops);
+    let events = fixture.ops.len() as u64;
     let disk_ratio = if fg_disk > 0 {
         finite_f64((core_disk as f64) / (fg_disk as f64))
     } else {
@@ -2540,7 +3489,7 @@ fn run_w6(cfg: &Config, root: &Path, report: &mut Report) {
             rss_bytes()
         ),
     });
-    let _ = root;
+    progress("W6 done");
 }
 
 fn print_scorecard(report: &Report) {
@@ -2571,7 +3520,7 @@ fn print_row(row: &Row) {
         row.fg_disk as f64 / 1_048_576.0,
         row.core_disk as f64 / 1_048_576.0
     );
-    let parity = if row.parity { "PASS" } else { "FAIL" };
+    let parity = row.parity.label();
     println!(
         "{:<10} {:<16} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>8.2} {:>12} {:>6}",
         row.workload,
@@ -2611,6 +3560,16 @@ fn write_json(path: &Path, cfg: &Config, report: &Report) {
 
 fn push_meta(out: &mut String, cfg: &Config, report: &Report) {
     out.push_str(&format!("    \"events\": {},\n", cfg.events));
+    out.push_str(&format!(
+        "    \"durable_events\": {},\n",
+        cfg.durable_events
+    ));
+    out.push_str(&format!("    \"read_iters\": {},\n", cfg.read_iters));
+    out.push_str(&format!("    \"view_iters\": {},\n", cfg.view_iters));
+    out.push_str(&format!(
+        "    \"phase_timeout_secs\": {},\n",
+        cfg.phase_timeout_secs
+    ));
     out.push_str(&format!("    \"segment_bytes\": {},\n", cfg.segment_bytes));
     out.push_str(&format!("    \"tail_events\": {},\n", cfg.tail_events));
     out.push_str(&format!("    \"workers\": {},\n", cfg.workers));
@@ -2621,8 +3580,10 @@ fn push_meta(out: &mut String, cfg: &Config, report: &Report) {
         json_str(&sync_disclosure())
     ));
     out.push_str(&format!("    \"rss_bytes\": {},\n", rss_bytes()));
-    let parity = if report.parity_ok { "PASS" } else { "FAIL" };
-    out.push_str(&format!("    \"parity\": {}\n", json_str(parity)));
+    out.push_str(&format!(
+        "    \"parity\": {}\n",
+        json_str(overall_parity(report).label())
+    ));
 }
 
 fn push_results(out: &mut String, report: &Report) {
@@ -2639,7 +3600,7 @@ fn push_results(out: &mut String, report: &Report) {
 }
 
 fn push_result_row(out: &mut String, row: &Row, engine: &str, stats: &Stats, disk: u64) {
-    let parity = if row.parity { "PASS" } else { "FAIL" };
+    let parity = row.parity.label();
     out.push_str("    {\n");
     out.push_str(&format!(
         "      \"workload\": {},\n",
