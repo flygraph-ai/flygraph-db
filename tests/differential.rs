@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use flygraph_db::{EventLog, LogError};
+use flygraph_db::{EventId, EventLog, LogError, Snapshot};
 use oracle::{Event, Input, LogState, step_append_batch};
 use proptest::prelude::*;
 
@@ -242,6 +242,7 @@ fn rust_error(err: LogError) -> String {
         LogError::CorruptHeader => "error CorruptHeader".into(),
         LogError::BadVersion => "error BadVersion".into(),
         LogError::CorruptBody => "error CorruptBody".into(),
+        LogError::CorruptSnapshot => "error CorruptSnapshot".into(),
         other => format!("error {other:?}"),
     }
 }
@@ -1451,6 +1452,387 @@ proptest! {
         replayed.extend_from_slice(&fold_payloads(&tail));
         prop_assert_eq!(replayed, fold_payloads(&flat.events()));
         prop_assert_eq!(snap.through_seq, through);
+    }
+}
+
+fn fold_record_payloads(events: &[flygraph_db::EventRecord]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for event in events {
+        out.extend_from_slice(&event.payload);
+    }
+    out
+}
+
+fn apply_log_save(log: &mut EventLog, seq: &str, hex: &str) -> String {
+    match log.write_snapshot(
+        EventId(seq.parse().unwrap_or_else(|e| panic!("{e:?}"))),
+        &parse_hex_payload(hex),
+    ) {
+        Ok(()) => format!("ok snapshot {seq}"),
+        Err(err) => rust_error(err),
+    }
+}
+
+fn apply_log_load(log: &EventLog) -> Vec<String> {
+    match log.load_snapshot() {
+        Ok(None) => {
+            let mut lines = vec!["ok none".into()];
+            let tail = log
+                .read_after(0, usize::MAX)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            lines.extend(render_records(&tail));
+            lines
+        }
+        Ok(Some(snap)) => {
+            let mut lines = vec![format!(
+                "snapshot {} {}",
+                snap.through_seq.0,
+                hex_encode(&snap.payload)
+            )];
+            let tail = log
+                .read_after(snap.through_seq.0, usize::MAX)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            lines.extend(render_records(&tail));
+            lines
+        }
+        Err(err) => vec![rust_error(err)],
+    }
+}
+
+fn apply_log_append(log: &mut EventLog, ts: &str, hex: &str) -> String {
+    match log.append(
+        ts.parse().unwrap_or_else(|e| panic!("{e:?}")),
+        &parse_hex_payload(hex),
+    ) {
+        Ok(rec) => format!("ok {}", rec.id.0),
+        Err(err) => rust_error(err),
+    }
+}
+
+fn apply_log_read(log: &EventLog, after: &str, limit: &str) -> Vec<String> {
+    match log.read_after(
+        after.parse().unwrap_or_else(|e| panic!("{e:?}")),
+        limit.parse().unwrap_or_else(|e| panic!("{e:?}")),
+    ) {
+        Ok(rows) => render_records(&rows),
+        Err(err) => vec![rust_error(err)],
+    }
+}
+
+fn apply_log_iter(log: &EventLog) -> Vec<String> {
+    match log.iter_all() {
+        Ok(rows) => render_records(&rows),
+        Err(err) => vec![rust_error(err)],
+    }
+}
+
+fn active_log_path(dir: &std::path::Path) -> PathBuf {
+    let mut seq = 1u64;
+    loop {
+        let next = dir.join("log").join(format!("{:020}.fglog", seq + 1));
+        if !next.exists() {
+            return dir.join("log").join(format!("{seq:020}.fglog"));
+        }
+        seq += 1;
+    }
+}
+
+fn apply_disk_corrupt(dir: &std::path::Path, k: &str) -> String {
+    let path = dir.join("snapshot.fgsnap");
+    if !path.exists() {
+        return "error CorruptSnapshot".into();
+    }
+    let keep: usize = k.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    let mut bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    bytes.truncate(keep);
+    std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    "ok corrupt".into()
+}
+
+fn apply_disk_repair(
+    dir: &std::path::Path,
+    log: &mut Option<EventLog>,
+    max_segment_bytes: u64,
+    k: &str,
+) -> String {
+    *log = None;
+    let keep: usize = k.parse().unwrap_or_else(|e| panic!("{e:?}"));
+    let path = active_log_path(dir);
+    let mut bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    bytes.truncate(keep);
+    std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e:?}"));
+    match EventLog::repair(dir) {
+        Ok(_) => {
+            *log = Some(
+                EventLog::open_existing_with_max_segment_bytes(dir, max_segment_bytes)
+                    .unwrap_or_else(|e| panic!("{e:?}")),
+            );
+            "ok repair".into()
+        }
+        Err(err) => rust_error(err),
+    }
+}
+
+fn apply_disk_snapshot_line(
+    dir: &std::path::Path,
+    log: &mut Option<EventLog>,
+    max_segment_bytes: &mut u64,
+    line: &str,
+) -> Vec<String> {
+    let parts: Vec<&str> = line.split(' ').collect();
+    match parts.as_slice() {
+        ["M", n] => {
+            *max_segment_bytes = n.parse().unwrap_or_else(|e| panic!("{e:?}"));
+            vec!["ok max".into()]
+        }
+        ["A", ts, hex] => {
+            let handle = log.as_mut().unwrap_or_else(|| panic!("log"));
+            vec![apply_log_append(handle, ts, hex)]
+        }
+        ["R", after, limit] => {
+            let handle = log.as_ref().unwrap_or_else(|| panic!("log"));
+            apply_log_read(handle, after, limit)
+        }
+        ["I"] => {
+            let handle = log.as_ref().unwrap_or_else(|| panic!("log"));
+            apply_log_iter(handle)
+        }
+        ["S", seq, hex] => {
+            let handle = log.as_mut().unwrap_or_else(|| panic!("log"));
+            vec![apply_log_save(handle, seq, hex)]
+        }
+        ["L"] => {
+            let handle = log.as_ref().unwrap_or_else(|| panic!("log"));
+            apply_log_load(handle)
+        }
+        ["C", k] => vec![apply_disk_corrupt(dir, k)],
+        ["P", k] => vec![apply_disk_repair(dir, log, *max_segment_bytes, k)],
+        _ => panic!("bad script line {line}"),
+    }
+}
+
+fn run_disk_snapshot_script(script: &[&str]) -> Vec<String> {
+    let dir = tempdir::temp_dir("snap-disk");
+    let mut max_segment_bytes = oracle::DEFAULT_MAX_SEGMENT_BYTES as u64;
+    let mut log = Some(
+        EventLog::open_with_max_segment_bytes(&dir, max_segment_bytes)
+            .unwrap_or_else(|e| panic!("{e:?}")),
+    );
+    let mut lines = render_log_state(log.as_ref().unwrap_or_else(|| panic!("log")));
+    for line in script {
+        lines.extend(apply_disk_snapshot_line(
+            &dir,
+            &mut log,
+            &mut max_segment_bytes,
+            line,
+        ));
+        lines.extend(render_log_state(
+            log.as_ref().unwrap_or_else(|| panic!("log")),
+        ));
+    }
+    lines.push("end".into());
+    let _ = std::fs::remove_dir_all(&dir);
+    lines
+}
+
+fn apply_memory_corrupt(_log: &EventLog) -> String {
+    "error CorruptSnapshot".into()
+}
+
+fn apply_memory_snapshot_line(log: &mut EventLog, line: &str) -> Vec<String> {
+    let parts: Vec<&str> = line.split(' ').collect();
+    match parts.as_slice() {
+        ["A", ts, hex] => vec![apply_log_append(log, ts, hex)],
+        ["R", after, limit] => apply_log_read(log, after, limit),
+        ["I"] => apply_log_iter(log),
+        ["S", seq, hex] => vec![apply_log_save(log, seq, hex)],
+        ["L"] => apply_log_load(log),
+        ["C", _] => vec![apply_memory_corrupt(log)],
+        _ => panic!("bad script line {line}"),
+    }
+}
+
+fn run_memory_snapshot_script(script: &[&str]) -> Vec<String> {
+    let mut log = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+    let mut lines = render_log_state(&log);
+    for line in script {
+        lines.extend(apply_memory_snapshot_line(&mut log, line));
+        lines.extend(render_log_state(&log));
+    }
+    lines.push("end".into());
+    lines
+}
+
+#[test]
+fn snapshot_eventlog_lean_oracle_save_load_corrupt() {
+    let script = [
+        "A 1 61",
+        "A 2 62",
+        "S 0 -",
+        "L",
+        "S 1 61",
+        "L",
+        "S 3 00",
+        "C 10",
+        "L",
+        "P 32",
+        "L",
+        "A 3 63",
+        "S 3 616263",
+        "L",
+    ];
+    let lean_lines = run_lean(&lean_script(&script));
+    let oracle_lines = run_snapshot_oracle(&script);
+    let disk_lines = run_disk_snapshot_script(&script);
+    assert_eq!(lean_lines, oracle_lines);
+    assert_eq!(disk_lines, lean_lines);
+}
+
+#[test]
+fn snapshot_memory_save_load_zero_and_ahead() {
+    let script = [
+        "A 1 61", "A 2 62", "S 0 -", "L", "S 1 61", "L", "S 3 00", "L",
+    ];
+    let lean_lines = run_lean(&lean_script(&script));
+    let oracle_lines = run_snapshot_oracle(&script);
+    let memory_lines = run_memory_snapshot_script(&script);
+    assert_eq!(lean_lines, oracle_lines);
+    assert_eq!(memory_lines, lean_lines);
+}
+
+fn drive_snapshot_fold(max_segment_bytes: u64, seed: u64) {
+    let mut rng = XorShift64::new(seed);
+    let mut memory = EventLog::open_in_memory_with_max_segment_bytes(max_segment_bytes)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let dir = tempdir::temp_dir("snap-fold");
+    let mut disk = EventLog::open_with_max_segment_bytes(&dir, max_segment_bytes)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let n = 2 + (rng.next() % 4) as usize;
+    for i in 0..n {
+        let payload = vec![rng.next() as u8];
+        memory
+            .append((i as i64) + 1, &payload)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        disk.append((i as i64) + 1, &payload)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let through = rng.next() % (memory.last_seq() + 1);
+    let prefix = memory
+        .read_after(0, usize::MAX)
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .into_iter()
+        .filter(|e| e.id.0 <= through)
+        .collect::<Vec<_>>();
+    let folded = fold_record_payloads(&prefix);
+    memory
+        .write_snapshot(EventId(through), &folded)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    disk.write_snapshot(EventId(through), &folded)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mem_snap = memory
+        .load_snapshot()
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .unwrap_or_else(|| panic!("snapshot"));
+    let disk_snap = disk
+        .load_snapshot()
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .unwrap_or_else(|| panic!("snapshot"));
+    assert_eq!(mem_snap, disk_snap);
+    let mem_tail = memory
+        .read_after(through, usize::MAX)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let disk_tail = disk
+        .read_after(through, usize::MAX)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mut mem_replayed = mem_snap.payload.clone();
+    mem_replayed.extend_from_slice(&fold_record_payloads(&mem_tail));
+    let mut disk_replayed = disk_snap.payload;
+    disk_replayed.extend_from_slice(&fold_record_payloads(&disk_tail));
+    let all = fold_record_payloads(&memory.iter_all().unwrap_or_else(|e| panic!("{e:?}")));
+    assert_eq!(mem_replayed, all);
+    assert_eq!(disk_replayed, all);
+    assert_eq!(mem_snap.through_seq, EventId(through));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_eventlog_tail_fold_and_rotation() {
+    drive_snapshot_fold(oracle::DEFAULT_MAX_SEGMENT_BYTES as u64, 0x51A9_u64);
+    drive_snapshot_fold(40, 0x51A9_u64);
+}
+
+#[test]
+fn snapshot_ahead_of_log_after_repair() {
+    let dir = tempdir::temp_dir("snap-ahead");
+    {
+        let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(2, b"b").unwrap_or_else(|e| panic!("{e:?}"));
+        log.write_snapshot(EventId(2), b"ab")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let path = dir.join("log").join("00000000000000000001.fglog");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    let starts = frame_starts(&bytes);
+    assert_eq!(starts.len(), 2);
+    std::fs::write(&path, &bytes[..starts[1]]).unwrap_or_else(|e| panic!("{e:?}"));
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(log.last_seq(), 1);
+    let err = log.load_snapshot();
+    assert!(matches!(err, Err(LogError::CorruptSnapshot)));
+    drop(log);
+    EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!dir.join("snapshot.fgsnap").exists());
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        log.load_snapshot().unwrap_or_else(|e| panic!("{e:?}")),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+    #[test]
+    fn snapshot_eventlog_proptest_roundtrip(through in 0u64..8, payload in proptest::collection::vec(any::<u8>(), 0..24)) {
+        let mut memory = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+        let dir = tempdir::temp_dir("snap-prop");
+        let mut disk = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        for i in 0..through {
+            memory.append((i as i64) + 1, &[i as u8]).unwrap_or_else(|e| panic!("{e:?}"));
+            disk.append((i as i64) + 1, &[i as u8]).unwrap_or_else(|e| panic!("{e:?}"));
+        }
+        memory
+            .write_snapshot(EventId(through), &payload)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        disk.write_snapshot(EventId(through), &payload)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let mem = memory
+            .load_snapshot()
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .unwrap_or_else(|| panic!("snapshot"));
+        let got = disk
+            .load_snapshot()
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .unwrap_or_else(|| panic!("snapshot"));
+        let want = Snapshot {
+            through_seq: EventId(through),
+            payload,
+        };
+        prop_assert_eq!(&mem, &want);
+        prop_assert_eq!(&got, &want);
+        let encoded = oracle::encode_snapshot(&oracle::Snapshot {
+            through_seq: through,
+            payload: want.payload.clone(),
+        });
+        let disk_bytes = std::fs::read(dir.join("snapshot.fgsnap")).unwrap_or_else(|e| panic!("{e:?}"));
+        prop_assert_eq!(disk_bytes, encoded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_eventlog_proptest_fold(seed in 1u64..1_000) {
+        drive_snapshot_fold(40, seed);
     }
 }
 
