@@ -33,7 +33,7 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked
       - name: cargo bench no-run
-        run: cargo bench --locked --no-run
+        run: cargo bench --workspace --locked --no-run
       - name: lean model
         run: |
           mkdir -p /tmp/flygraph-lean
