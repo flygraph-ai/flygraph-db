@@ -222,14 +222,6 @@ pub fn publish(dir: &Path, bytes: &[u8]) -> Result<(), LogError> {
     result
 }
 
-fn remove_if_present(path: &Path) -> Result<(), LogError> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(io_err(err)),
-    }
-}
-
 fn snapshot_keep(dir: &Path, last_seq: u64) -> Result<bool, LogError> {
     match load_published(dir) {
         Ok(None) => Ok(true),
@@ -239,13 +231,30 @@ fn snapshot_keep(dir: &Path, last_seq: u64) -> Result<bool, LogError> {
     }
 }
 
-pub fn repair_snapshots(dir: &Path, last_seq: u64) -> Result<(), LogError> {
-    remove_if_present(&snapshot_tmp_path(dir))?;
-    if snapshot_keep(dir, last_seq)? {
-        Ok(())
-    } else {
-        remove_if_present(&snapshot_path(dir))
+fn sync_dir(dir: &Path) -> Result<(), LogError> {
+    File::open(dir).and_then(|d| d.sync_all()).map_err(io_err)
+}
+
+fn unlinked(path: &Path) -> Result<bool, LogError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(io_err(err)),
     }
+}
+
+pub fn repair_snapshots(dir: &Path, last_seq: u64) -> Result<(), LogError> {
+    let removed_tmp = unlinked(&snapshot_tmp_path(dir))?;
+    let keep = snapshot_keep(dir, last_seq)?;
+    let removed_snap = if keep {
+        false
+    } else {
+        unlinked(&snapshot_path(dir))?
+    };
+    if removed_tmp || removed_snap {
+        sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 pub fn validate_through(through_seq: u64, last_seq: u64) -> Result<(), LogError> {

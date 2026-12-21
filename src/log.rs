@@ -1,12 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::codec::{
     FrameEvent, HEADER_LEN, StreamFrame, decode_exact_frame, decode_header, encode_header,
     encode_inputs, fill, read_frame_from,
 };
+use crate::crc32c::{crc32c, crc32c_update};
 use crate::error::{LogError, RepairReport};
 use crate::segments::{
     DEFAULT_MAX_SEGMENT_BYTES, create_segment_file, discover_segments, has_segments, io_err,
@@ -59,15 +60,20 @@ struct SegmentMeta {
     events_kept: usize,
 }
 
+struct MemStore {
+    closed: Vec<Vec<u8>>,
+    active: Vec<u8>,
+    snapshot: Option<Vec<u8>>,
+}
+
 enum Storage {
     Disk {
         log_dir: PathBuf,
         active: File,
+        writable: bool,
     },
     Memory {
-        closed: Vec<Vec<u8>>,
-        active: Cursor<Vec<u8>>,
-        snapshot: Option<Vec<u8>>,
+        store: Arc<Mutex<MemStore>>,
     },
 }
 
@@ -76,54 +82,54 @@ struct IoState {
     scratch: Vec<u8>,
 }
 
-pub struct EventLog {
+struct Handle {
     io: Mutex<IoState>,
-    _lock: Option<File>,
     durability: Durability,
     max_segment_bytes: u64,
     segments: Vec<SegmentMeta>,
+    prefix_crc: u32,
     poisoned: bool,
+    writable: bool,
+}
+
+pub struct EventLog {
+    handle: Handle,
+    lock_file: Option<File>,
+}
+
+pub struct EventLogReader {
+    handle: Handle,
+    lock_file: Option<File>,
 }
 
 trait SegmentIo: Read + Write + Seek {
     fn truncate_to(&mut self, len: u64) -> Result<(), LogError>;
-    fn sync_store(&mut self) -> Result<(), LogError>;
 }
 
 impl SegmentIo for File {
     fn truncate_to(&mut self, len: u64) -> Result<(), LogError> {
         self.set_len(len).map_err(io_err)
     }
+}
 
-    fn sync_store(&mut self) -> Result<(), LogError> {
-        self.sync_data().map_err(io_err)
+struct FileLockGuard<'a> {
+    file: &'a File,
+}
+
+impl Drop for FileLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
-impl SegmentIo for Cursor<Vec<u8>> {
-    fn truncate_to(&mut self, len: u64) -> Result<(), LogError> {
-        let n = usize::try_from(len).map_err(|_| LogError::CorruptBody)?;
-        self.get_mut().truncate(n);
-        if self.position() > len {
-            self.set_position(len);
-        }
-        Ok(())
-    }
-
-    fn sync_store(&mut self) -> Result<(), LogError> {
-        Ok(())
-    }
-}
-
-fn active_io(storage: &mut Storage) -> &mut dyn SegmentIo {
-    match storage {
-        Storage::Disk { active, .. } => active,
-        Storage::Memory { active, .. } => active,
-    }
-}
-
-fn lock_io(io: &Mutex<IoState>) -> Result<std::sync::MutexGuard<'_, IoState>, LogError> {
+fn lock_io(io: &Mutex<IoState>) -> Result<MutexGuard<'_, IoState>, LogError> {
     io.lock()
+        .map_err(|_| LogError::Io(String::from("poisoned lock")))
+}
+
+fn lock_mem(store: &Mutex<MemStore>) -> Result<MutexGuard<'_, MemStore>, LogError> {
+    store
+        .lock()
         .map_err(|_| LogError::Io(String::from("poisoned lock")))
 }
 
@@ -241,11 +247,11 @@ fn scan_frames<T: Read + Seek>(
     repair: bool,
     file_len: u64,
     mut scan: ScanOut,
+    start: u64,
 ) -> Result<ScanOut, LogError> {
-    io.seek(SeekFrom::Start(HEADER_LEN as u64))
-        .map_err(io_err)?;
+    io.seek(SeekFrom::Start(start)).map_err(io_err)?;
     let mut reader = BufReader::new(io);
-    let mut offset = HEADER_LEN as u64;
+    let mut offset = start;
     loop {
         let remaining = file_len.saturating_sub(offset);
         match read_frame_from(&mut reader, scratch, scan.next_seq, scan.last_ts, remaining)
@@ -296,7 +302,7 @@ fn scan_rw<T: Read + Seek>(
         write_offset: HEADER_LEN as u64,
         events_kept: 0,
     };
-    let scanned = scan_frames(io, scratch, repair, file_len, scan)?;
+    let scanned = scan_frames(io, scratch, repair, file_len, scan, HEADER_LEN as u64)?;
     io.seek(SeekFrom::Start(scanned.write_offset))
         .map_err(io_err)?;
     Ok(scanned)
@@ -395,25 +401,81 @@ fn scan_closed(
     Ok(segments)
 }
 
-fn open_active(path: &Path) -> Result<File, LogError> {
+fn open_active(path: &Path, writable: bool) -> Result<File, LogError> {
     OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(writable)
         .open(path)
         .map_err(io_err)
 }
 
-fn lock_dir(dir: &Path) -> Result<File, LogError> {
+fn open_lock_file(dir: &Path, create: bool) -> Result<File, LogError> {
     let lock_path = dir.join("LOCK");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(io_err)?;
-    lock.lock().map_err(io_err)?;
-    Ok(lock)
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).truncate(false);
+    if create {
+        opts.create(true);
+    }
+    opts.open(&lock_path).map_err(|err| {
+        if !create && err.kind() == std::io::ErrorKind::NotFound {
+            LogError::NotFound
+        } else {
+            io_err(err)
+        }
+    })
+}
+
+fn lock_exclusive(file: &File) -> Result<FileLockGuard<'_>, LogError> {
+    file.lock().map_err(io_err)?;
+    Ok(FileLockGuard { file })
+}
+
+fn lock_shared(file: &File) -> Result<FileLockGuard<'_>, LogError> {
+    file.lock_shared().map_err(io_err)?;
+    Ok(FileLockGuard { file })
+}
+
+fn crc_reader_prefix<T: Read + Seek>(io: &mut T, len: u64) -> Result<u32, LogError> {
+    io.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut left = len;
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        let want = usize::try_from(left.min(8192)).map_err(|_| LogError::CorruptBody)?;
+        let got = fill(io, &mut buf[..want]).map_err(io_err)?;
+        if got != want {
+            return Err(LogError::CorruptBody);
+        }
+        crc = crc32c_update(crc, &buf[..want]);
+        left -= want as u64;
+    }
+    Ok(crc ^ 0xFFFF_FFFF)
+}
+
+fn crc_bytes_prefix(bytes: &[u8], len: u64) -> Result<u32, LogError> {
+    let n = usize::try_from(len).map_err(|_| LogError::CorruptBody)?;
+    let prefix = bytes.get(..n).ok_or(LogError::CorruptBody)?;
+    Ok(crc32c(prefix))
+}
+
+fn prefix_crc_of(storage: &mut Storage, len: u64) -> Result<u32, LogError> {
+    match storage {
+        Storage::Disk { active, .. } => crc_reader_prefix(active, len),
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            crc_bytes_prefix(&mem.active, len)
+        }
+    }
+}
+
+fn file_len_of(storage: &mut Storage) -> Result<u64, LogError> {
+    match storage {
+        Storage::Disk { active, .. } => active.seek(SeekFrom::End(0)).map_err(io_err),
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            Ok(mem.active.len() as u64)
+        }
+    }
 }
 
 fn prev_last_ts(segments: &[SegmentMeta], index: usize) -> Option<i64> {
@@ -453,207 +515,597 @@ fn read_exact_frame<T: Read + Seek>(
     decode_exact_frame(scratch, expected, last_ts).map_err(LogError::from)
 }
 
-impl EventLog {
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, LogError> {
-        Self::open_with_max_segment_bytes(dir, DEFAULT_MAX_SEGMENT_BYTES)
-    }
+fn empty_meta(first_seq: u64) -> SegmentMeta {
+    SegmentMeta::from_scan(ScanOut {
+        first_seq,
+        first_ts: None,
+        entries: Vec::new(),
+        next_seq: Some(first_seq),
+        last_ts: None,
+        write_offset: HEADER_LEN as u64,
+        events_kept: 0,
+    })
+}
 
-    pub fn open_with_max_segment_bytes(
-        dir: impl AsRef<Path>,
-        max_segment_bytes: u64,
-    ) -> Result<Self, LogError> {
-        let dir = dir.as_ref();
-        fs::create_dir_all(dir).map_err(io_err)?;
-        Self::open_dir(dir, true, max_segment_bytes)
-    }
-
-    pub fn open_existing(dir: impl AsRef<Path>) -> Result<Self, LogError> {
-        Self::open_existing_with_max_segment_bytes(dir, DEFAULT_MAX_SEGMENT_BYTES)
-    }
-
-    pub fn open_existing_with_max_segment_bytes(
-        dir: impl AsRef<Path>,
-        max_segment_bytes: u64,
-    ) -> Result<Self, LogError> {
-        let dir = dir.as_ref();
-        if !dir.exists() {
-            return Err(LogError::NotFound);
+fn records_from(start: u64, inputs: &[(i64, &[u8])]) -> Vec<EventRecord> {
+    let mut seq = start;
+    let mut out = Vec::with_capacity(inputs.len());
+    for (i, &(timestamp, payload)) in inputs.iter().enumerate() {
+        out.push(EventRecord {
+            id: EventId(seq),
+            timestamp,
+            payload: payload.to_vec(),
+        });
+        if i + 1 < inputs.len() {
+            seq = seq.saturating_add(1);
         }
-        if !has_segments(dir)? {
-            return Err(LogError::NotFound);
+    }
+    out
+}
+
+fn mk_record_entry(events: &[EventRecord], offset: u64, byte_len: u64) -> FrameEntry {
+    match (events.first(), events.last()) {
+        (Some(first), Some(last)) => FrameEntry {
+            first_seq: first.id.0,
+            last_seq: last.id.0,
+            last_ts: last.timestamp,
+            offset,
+            byte_len,
+        },
+        _ => FrameEntry {
+            first_seq: 0,
+            last_seq: 0,
+            last_ts: 0,
+            offset,
+            byte_len,
+        },
+    }
+}
+
+fn absorb_tail(meta: &mut SegmentMeta, tail: ScanOut) {
+    if meta.first_ts.is_none() {
+        meta.first_ts = tail.first_ts;
+    }
+    meta.entries.extend(tail.entries);
+    meta.next_seq = tail.next_seq.or(meta.next_seq);
+    meta.last_ts = tail.last_ts.or(meta.last_ts);
+    meta.write_offset = tail.write_offset;
+    meta.events_kept = meta.events_kept.saturating_add(tail.events_kept);
+}
+
+fn scan_tail_io<T: Read + Seek>(
+    io: &mut T,
+    scratch: &mut Vec<u8>,
+    meta: &SegmentMeta,
+    file_len: u64,
+    repair: bool,
+) -> Result<ScanOut, LogError> {
+    let scan = ScanOut {
+        first_seq: meta.first_seq,
+        first_ts: meta.first_ts,
+        entries: Vec::new(),
+        next_seq: meta.next_seq,
+        last_ts: meta.last_ts,
+        write_offset: meta.write_offset,
+        events_kept: 0,
+    };
+    scan_frames(io, scratch, repair, file_len, scan, meta.write_offset)
+}
+
+fn scan_memory_bytes(bytes: &[u8], scratch: &mut Vec<u8>) -> Result<ScanOut, LogError> {
+    let mut cursor = Cursor::new(bytes.to_vec());
+    scan_rw(&mut cursor, scratch, false)
+}
+
+fn header_seq(bytes: &[u8]) -> Result<u64, LogError> {
+    if bytes.len() < HEADER_LEN {
+        return Err(LogError::CorruptHeader);
+    }
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr.copy_from_slice(&bytes[..HEADER_LEN]);
+    let (header, _) = decode_header(&hdr).map_err(LogError::from)?;
+    Ok(header.first_seq)
+}
+
+fn memory_seqs(store: &MemStore) -> Result<Vec<u64>, LogError> {
+    let mut seqs = Vec::new();
+    for bytes in &store.closed {
+        seqs.push(header_seq(bytes)?);
+    }
+    seqs.push(header_seq(&store.active)?);
+    Ok(seqs)
+}
+
+fn reopen_active(storage: &mut Storage, seq: u64) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk {
+            log_dir,
+            active,
+            writable,
+        } => {
+            *active = open_active(&segment_path(log_dir, seq), *writable)?;
+            Ok(())
         }
-        Self::open_dir(dir, false, max_segment_bytes)
+        Storage::Memory { .. } => Ok(()),
     }
+}
 
-    pub fn open_in_memory() -> Result<Self, LogError> {
-        Self::open_in_memory_with_max_segment_bytes(DEFAULT_MAX_SEGMENT_BYTES)
+fn prefix_mismatch(writer: bool) -> LogError {
+    if writer {
+        LogError::ReopenRequired
+    } else {
+        LogError::CorruptBody
     }
+}
 
-    pub fn open_in_memory_with_max_segment_bytes(max_segment_bytes: u64) -> Result<Self, LogError> {
-        let mut cursor = Cursor::new(encode_header(1).to_vec());
-        cursor.seek(SeekFrom::End(0)).map_err(io_err)?;
-        Ok(Self {
-            io: Mutex::new(IoState {
-                storage: Storage::Memory {
-                    closed: Vec::new(),
-                    active: cursor,
-                    snapshot: None,
-                },
-                scratch: Vec::new(),
-            }),
-            _lock: None,
-            durability: Durability::Full,
-            max_segment_bytes,
-            segments: vec![empty_meta(1)],
-            poisoned: false,
-        })
+fn check_prefix(
+    storage: &mut Storage,
+    cached: u64,
+    prefix_crc: u32,
+    writer: bool,
+) -> Result<u64, LogError> {
+    let file_len = file_len_of(storage)?;
+    if file_len < cached {
+        return Err(LogError::ReopenRequired);
     }
+    let got = prefix_crc_of(storage, cached)?;
+    if got != prefix_crc {
+        return Err(prefix_mismatch(writer));
+    }
+    Ok(file_len)
+}
 
-    fn open_dir(dir: &Path, create: bool, max_segment_bytes: u64) -> Result<Self, LogError> {
-        let lock = lock_dir(dir)?;
-        let log_dir = log_dir(dir);
-        if create {
-            fs::create_dir_all(&log_dir).map_err(io_err)?;
+fn scan_active_tail(
+    storage: &mut Storage,
+    scratch: &mut Vec<u8>,
+    meta: &SegmentMeta,
+    file_len: u64,
+    repair: bool,
+) -> Result<ScanOut, LogError> {
+    match storage {
+        Storage::Disk { active, .. } => scan_tail_io(active, scratch, meta, file_len, repair),
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            let mut cursor = Cursor::new(mem.active.clone());
+            scan_tail_io(&mut cursor, scratch, meta, file_len, repair)
         }
-        let mut files = discover_segments(&log_dir)?;
-        if files.is_empty() {
-            if !create {
-                return Err(LogError::NotFound);
+    }
+}
+
+fn scan_named_storage(
+    storage: &Storage,
+    scratch: &mut Vec<u8>,
+    seq: u64,
+    path: &Path,
+) -> Result<SegmentMeta, LogError> {
+    match storage {
+        Storage::Disk { .. } => named_scan(seq, path, scratch, false),
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            let bytes = if seq == 0 {
+                return Err(LogError::CorruptHeader);
+            } else {
+                memory_bytes_for_seq(&mem, seq)?
+            };
+            let scanned = scan_memory_bytes(&bytes, scratch)?;
+            if scanned.first_seq != seq {
+                return Err(LogError::CorruptHeader);
             }
-            create_segment_file(&log_dir, 1)?;
-            files = discover_segments(&log_dir)?;
+            Ok(SegmentMeta::from_scan(scanned))
         }
-        Self::finish_open(lock, log_dir, files, max_segment_bytes)
     }
+}
 
-    fn finish_open(
-        lock: File,
-        log_dir: PathBuf,
-        files: Vec<(u64, PathBuf)>,
-        max_segment_bytes: u64,
-    ) -> Result<Self, LogError> {
-        let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
+fn memory_bytes_for_seq(mem: &MemStore, seq: u64) -> Result<Vec<u8>, LogError> {
+    for bytes in &mem.closed {
+        if header_seq(bytes)? == seq {
+            return Ok(bytes.clone());
+        }
+    }
+    if header_seq(&mem.active)? == seq {
+        Ok(mem.active.clone())
+    } else {
+        Err(LogError::CorruptHeader)
+    }
+}
+
+fn listed_seqs(storage: &Storage) -> Result<Vec<(u64, PathBuf)>, LogError> {
+    match storage {
+        Storage::Disk { log_dir, .. } => discover_segments(log_dir),
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            let seqs = memory_seqs(&mem)?;
+            Ok(seqs
+                .into_iter()
+                .map(|seq| (seq, PathBuf::from(format!("{seq}"))))
+                .collect())
+        }
+    }
+}
+
+fn refresh_rotated(
+    storage: &mut Storage,
+    scratch: &mut Vec<u8>,
+    segments: &mut Vec<SegmentMeta>,
+    files: &[(u64, PathBuf)],
+    cached_closed: usize,
+) -> Result<(), LogError> {
+    let old_active = segments.last().cloned().ok_or(LogError::CorruptHeader)?;
+    let old_len = match storage {
+        Storage::Disk { log_dir, .. } => {
+            let mut file =
+                File::open(segment_path(log_dir, old_active.first_seq)).map_err(io_err)?;
+            file.seek(SeekFrom::End(0)).map_err(io_err)?
+        }
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            let bytes = memory_bytes_for_seq(&mem, old_active.first_seq)?;
+            bytes.len() as u64
+        }
+    };
+    if old_len < old_active.write_offset {
+        return Err(LogError::ReopenRequired);
+    }
+    let tail = match storage {
+        Storage::Disk { log_dir, .. } => {
+            let mut file =
+                File::open(segment_path(log_dir, old_active.first_seq)).map_err(io_err)?;
+            scan_tail_io(&mut file, scratch, &old_active, old_len, false)?
+        }
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            let bytes = memory_bytes_for_seq(&mem, old_active.first_seq)?;
+            let mut cursor = Cursor::new(bytes);
+            scan_tail_io(&mut cursor, scratch, &old_active, old_len, false)?
+        }
+    };
+    if let Some(active) = segments.last_mut() {
+        absorb_tail(active, tail);
+    }
+    let newer = files
+        .get(cached_closed + 1..)
+        .ok_or(LogError::CorruptHeader)?;
+    for (seq, path) in newer {
+        let meta = scan_named_storage(storage, scratch, *seq, path)?;
+        segments.push(meta);
+    }
+    let new_seq = segments
+        .last()
+        .map(|seg| seg.first_seq)
+        .ok_or(LogError::CorruptHeader)?;
+    reopen_active(storage, new_seq)?;
+    verify_chain(segments)
+}
+
+fn refresh_same_active(
+    storage: &mut Storage,
+    scratch: &mut Vec<u8>,
+    segments: &mut [SegmentMeta],
+    prefix_crc: &mut u32,
+    writer: bool,
+) -> Result<bool, LogError> {
+    let active = segments.last().ok_or(LogError::CorruptHeader)?;
+    let cached = active.write_offset;
+    let before = active.events_kept;
+    let file_len = check_prefix(storage, cached, *prefix_crc, writer)?;
+    if file_len == cached {
+        return Ok(false);
+    }
+    let meta = segments.last().cloned().ok_or(LogError::CorruptHeader)?;
+    let tail = scan_active_tail(storage, scratch, &meta, file_len, writer)?;
+    if let Some(active) = segments.last_mut() {
+        absorb_tail(active, tail);
+    }
+    let new_len = segments
+        .last()
+        .map(|seg| seg.write_offset)
+        .ok_or(LogError::CorruptHeader)?;
+    *prefix_crc = prefix_crc_of(storage, new_len)?;
+    let after = segments.last().map(|seg| seg.events_kept).unwrap_or(before);
+    Ok(after != before || new_len != cached)
+}
+
+fn refresh_handle(
+    io: &mut IoState,
+    segments: &mut Vec<SegmentMeta>,
+    prefix_crc: &mut u32,
+    writer: bool,
+) -> Result<bool, LogError> {
+    let files = listed_seqs(&io.storage)?;
+    let cached_closed = segments.len().saturating_sub(1);
+    if files.len() < cached_closed + 1 {
+        return Err(LogError::CorruptHeader);
+    }
+    for (i, seg) in segments.iter().take(cached_closed).enumerate() {
+        let Some((seq, _)) = files.get(i) else {
             return Err(LogError::CorruptHeader);
         };
-        let mut scratch = Vec::new();
-        let mut segments = scan_closed(closed_files, &mut scratch, false)?;
-        let mut active = open_active(active_path)?;
-        let scanned = scan_rw(&mut active, &mut scratch, false)?;
-        if scanned.first_seq != *active_seq {
+        if *seq != seg.first_seq {
             return Err(LogError::CorruptHeader);
         }
-        segments.push(SegmentMeta::from_scan(scanned));
-        verify_chain(&segments)?;
-        Ok(Self {
-            io: Mutex::new(IoState {
-                storage: Storage::Disk { log_dir, active },
-                scratch,
-            }),
-            _lock: Some(lock),
-            durability: Durability::Full,
-            max_segment_bytes,
+    }
+    let current_seq = files
+        .get(cached_closed)
+        .map(|(seq, _)| *seq)
+        .ok_or(LogError::CorruptHeader)?;
+    let active_seq = segments
+        .last()
+        .map(|seg| seg.first_seq)
+        .ok_or(LogError::CorruptHeader)?;
+    if current_seq != active_seq {
+        return Err(LogError::CorruptHeader);
+    }
+    if files.len() == cached_closed + 1 {
+        refresh_same_active(
+            &mut io.storage,
+            &mut io.scratch,
             segments,
-            poisoned: false,
-        })
+            prefix_crc,
+            writer,
+        )
+    } else {
+        let before = segments.len();
+        refresh_rotated(
+            &mut io.storage,
+            &mut io.scratch,
+            segments,
+            &files,
+            cached_closed,
+        )?;
+        let new_len = segments
+            .last()
+            .map(|seg| seg.write_offset)
+            .ok_or(LogError::CorruptHeader)?;
+        *prefix_crc = prefix_crc_of(&mut io.storage, new_len)?;
+        Ok(segments.len() != before)
     }
+}
 
-    pub fn repair(dir: &Path) -> Result<RepairReport, LogError> {
-        if !dir.exists() {
-            return Err(LogError::NotFound);
+fn sync_closed_disk(log_dir: &Path, segments: &[SegmentMeta]) -> Result<(), LogError> {
+    if segments.len() < 2 {
+        return Ok(());
+    }
+    for seg in &segments[..segments.len() - 1] {
+        let file = File::open(segment_path(log_dir, seg.first_seq)).map_err(io_err)?;
+        file.sync_data().map_err(io_err)?;
+    }
+    Ok(())
+}
+
+fn sync_storage(storage: &mut Storage, segments: &[SegmentMeta]) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk {
+            log_dir, active, ..
+        } => {
+            sync_closed_disk(log_dir, segments)?;
+            active.sync_data().map_err(io_err)
         }
-        let log_dir = log_dir(dir);
-        if !log_dir.is_dir() {
-            return Err(LogError::NotFound);
+        Storage::Memory { .. } => Ok(()),
+    }
+}
+
+fn truncate_memory(store: &Arc<Mutex<MemStore>>, len: u64) -> Result<(), LogError> {
+    let mut mem = lock_mem(store)?;
+    let n = usize::try_from(len).map_err(|_| LogError::CorruptBody)?;
+    mem.active.truncate(n);
+    Ok(())
+}
+
+fn write_memory(store: &Arc<Mutex<MemStore>>, offset: u64, frame: &[u8]) -> Result<(), LogError> {
+    let mut mem = lock_mem(store)?;
+    let n = usize::try_from(offset).map_err(|_| LogError::CorruptBody)?;
+    mem.active.truncate(n);
+    mem.active.extend_from_slice(frame);
+    Ok(())
+}
+
+fn rotate_memory(store: &Arc<Mutex<MemStore>>, next: u64) -> Result<(), LogError> {
+    let mut mem = lock_mem(store)?;
+    let prev = std::mem::replace(&mut mem.active, encode_header(next).to_vec());
+    mem.closed.push(prev);
+    Ok(())
+}
+
+fn truncate_active(storage: &mut Storage, len: u64) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk {
+            active, writable, ..
+        } => {
+            if !*writable {
+                return Err(LogError::Io(String::from("read-only handle")));
+            }
+            active.truncate_to(len)
         }
-        let lock = lock_dir(dir)?;
-        let files = discover_segments(&log_dir)?;
-        let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
-            return Err(LogError::NotFound);
-        };
-        let mut scratch = Vec::new();
-        let mut segments = scan_closed(closed_files, &mut scratch, true)?;
-        let mut active = open_active(active_path)?;
-        let file_len = active.seek(SeekFrom::End(0)).map_err(io_err)?;
-        let scanned = scan_rw(&mut active, &mut scratch, true)?;
-        if scanned.first_seq != *active_seq {
-            return Err(LogError::CorruptHeader);
+        Storage::Memory { store } => truncate_memory(store, len),
+    }
+}
+
+fn write_active(storage: &mut Storage, offset: u64, frame: &[u8]) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk {
+            active, writable, ..
+        } => {
+            if !*writable {
+                return Err(LogError::Io(String::from("read-only handle")));
+            }
+            active.truncate_to(offset)?;
+            active.seek(SeekFrom::Start(offset)).map_err(io_err)?;
+            active.write_all(frame).map_err(io_err)?;
+            Ok(())
         }
-        let discarded = file_len.saturating_sub(scanned.write_offset);
-        let valid_bytes = scanned.write_offset;
-        segments.push(SegmentMeta::from_scan(scanned));
-        verify_chain(&segments)?;
-        if discarded > 0 {
-            active.set_len(valid_bytes).map_err(io_err)?;
-            active.sync_data().map_err(io_err)?;
+        Storage::Memory { store } => write_memory(store, offset, frame),
+    }
+}
+
+fn write_and_sync(
+    storage: &mut Storage,
+    offset: u64,
+    frame: &[u8],
+    durability: Durability,
+) -> Result<(), LogError> {
+    write_active(storage, offset, frame)?;
+    if durability == Durability::Full {
+        match storage {
+            Storage::Disk { active, .. } => active.sync_data().map_err(io_err),
+            Storage::Memory { .. } => Ok(()),
         }
-        remove_tmp_files(&log_dir)?;
-        let last_seq = match segments.last() {
-            Some(seg) => seg.last_seq(),
-            None => 0,
-        };
-        repair_snapshots(dir, last_seq)?;
-        let events_kept = segments.iter().map(|seg| seg.events_kept).sum();
-        drop(lock);
-        Ok(RepairReport {
-            valid_bytes,
-            discarded_bytes: discarded,
-            events_kept,
-        })
+    } else {
+        Ok(())
     }
+}
 
-    pub fn set_durability(&mut self, durability: Durability) {
-        self.durability = durability;
+fn rotate_storage(storage: &mut Storage, next: u64) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk {
+            log_dir,
+            active,
+            writable,
+        } => {
+            if !*writable {
+                return Err(LogError::Io(String::from("read-only handle")));
+            }
+            let path = create_segment_file(log_dir, next)?;
+            *active = open_active(&path, true)?;
+            Ok(())
+        }
+        Storage::Memory { store } => rotate_memory(store, next),
     }
+}
 
-    pub fn durability(&self) -> Durability {
-        self.durability
+struct DecodeWalk<'a> {
+    entries: &'a [FrameEntry],
+    start: usize,
+    expected: Option<u64>,
+    last_ts: Option<i64>,
+    after: Option<u64>,
+    limit: usize,
+}
+
+fn decode_entries<T: Read + Seek>(
+    reader: &mut T,
+    scratch: &mut Vec<u8>,
+    walk: DecodeWalk<'_>,
+    out: &mut Vec<EventRecord>,
+) -> Result<bool, LogError> {
+    let mut expected = walk.expected;
+    let mut last_ts = walk.last_ts;
+    for entry in walk.entries.iter().skip(walk.start) {
+        let batch = read_exact_frame(reader, scratch, entry, expected, last_ts)?;
+        expected = batch.last().and_then(|event| event.seq.checked_add(1));
+        last_ts = batch.last().map(|event| event.timestamp).or(last_ts);
+        if take_after(out, batch, walk.after, walk.limit) {
+            return Ok(true);
+        }
     }
+    Ok(false)
+}
 
-    pub fn sync(&mut self) -> Result<(), LogError> {
-        self.check_poisoned()?;
-        let mut io = lock_io(&self.io)?;
-        sync_active(&mut io.storage)
+fn decode_segment_entries(
+    io: &mut IoState,
+    index: usize,
+    total: usize,
+    seq: u64,
+    walk: DecodeWalk<'_>,
+    out: &mut Vec<EventRecord>,
+) -> Result<bool, LogError> {
+    let IoState { storage, scratch } = io;
+    match storage {
+        Storage::Disk {
+            log_dir, active, ..
+        } => {
+            if index + 1 == total {
+                decode_entries(active, scratch, walk, out)
+            } else {
+                let mut file = File::open(segment_path(log_dir, seq)).map_err(io_err)?;
+                decode_entries(&mut file, scratch, walk, out)
+            }
+        }
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            if index + 1 == total {
+                let mut cursor = Cursor::new(mem.active.as_slice());
+                decode_entries(&mut cursor, scratch, walk, out)
+            } else {
+                let bytes = mem.closed.get(index).ok_or(LogError::CorruptBody)?;
+                let mut cursor = Cursor::new(bytes.as_slice());
+                decode_entries(&mut cursor, scratch, walk, out)
+            }
+        }
     }
+}
 
-    pub fn last_seq(&self) -> u64 {
+fn publish_snapshot(storage: &mut Storage, bytes: &[u8]) -> Result<(), LogError> {
+    match storage {
+        Storage::Disk {
+            log_dir, writable, ..
+        } => {
+            if !*writable {
+                return Err(LogError::Io(String::from("read-only handle")));
+            }
+            publish(store_dir(log_dir)?, bytes)
+        }
+        Storage::Memory { store } => {
+            let mut mem = lock_mem(store)?;
+            mem.snapshot = Some(bytes.to_vec());
+            Ok(())
+        }
+    }
+}
+
+fn load_stored(storage: &Storage) -> Result<Option<crate::snapshot::DecodedSnapshot>, LogError> {
+    match storage {
+        Storage::Disk { log_dir, .. } => load_published(store_dir(log_dir)?),
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            match &mem.snapshot {
+                None => Ok(None),
+                Some(bytes) => decode_snapshot_bytes(bytes).map(Some),
+            }
+        }
+    }
+}
+
+fn acquire_lock(
+    lock_file: &Option<File>,
+    exclusive: bool,
+) -> Result<Option<FileLockGuard<'_>>, LogError> {
+    match lock_file {
+        None => Ok(None),
+        Some(file) => {
+            if exclusive {
+                Ok(Some(lock_exclusive(file)?))
+            } else {
+                Ok(Some(lock_shared(file)?))
+            }
+        }
+    }
+}
+
+impl Handle {
+    fn last_seq(&self) -> u64 {
         self.segments.last().map(SegmentMeta::last_seq).unwrap_or(0)
     }
 
-    pub fn last_timestamp(&self) -> Option<i64> {
+    fn last_timestamp(&self) -> Option<i64> {
         self.segments.iter().rev().find_map(|seg| seg.last_ts)
     }
 
-    pub fn append(&mut self, timestamp: i64, payload: &[u8]) -> Result<EventRecord, LogError> {
-        let mut recs = self.append_batch(&[(timestamp, payload)])?;
-        recs.pop().ok_or(LogError::EmptyBatch)
-    }
-
-    pub fn append_batch(&mut self, inputs: &[(i64, &[u8])]) -> Result<Vec<EventRecord>, LogError> {
-        self.check_poisoned()?;
-        if inputs.is_empty() {
-            return Err(LogError::EmptyBatch);
+    fn check_poisoned(&self) -> Result<(), LogError> {
+        if self.poisoned {
+            Err(LogError::Io(String::from("poisoned handle")))
+        } else {
+            Ok(())
         }
-        self.check_clock(inputs)?;
-        let start = self.batch_start_seq(inputs.len())?;
-        let frame = encode_inputs(start, inputs).map_err(LogError::from)?;
-        self.write_frame(&frame)?;
-        let events = records_from(start, inputs);
-        self.commit_events(&events, frame.len() as u64);
-        Ok(events)
     }
 
-    pub fn read_after(&self, after_seq: u64, limit: usize) -> Result<Vec<EventRecord>, LogError> {
-        if limit == 0 || after_seq == u64::MAX {
-            return Ok(Vec::new());
-        }
-        let start = self
-            .segments
-            .partition_point(|seg| after_seq >= seg.last_seq());
-        self.decode_from(start, Some(after_seq), limit)
-    }
-
-    pub fn iter_all(&self) -> Result<Vec<EventRecord>, LogError> {
-        self.decode_from(0, None, usize::MAX)
+    fn refresh_locked(&mut self) -> Result<bool, LogError> {
+        let mut io = lock_io(&self.io)?;
+        refresh_handle(
+            &mut io,
+            &mut self.segments,
+            &mut self.prefix_crc,
+            self.writable,
+        )
     }
 
     fn decode_from(
@@ -714,6 +1166,534 @@ impl EventLog {
         )
     }
 
+    fn read_after(&self, after_seq: u64, limit: usize) -> Result<Vec<EventRecord>, LogError> {
+        if limit == 0 || after_seq == u64::MAX {
+            return Ok(Vec::new());
+        }
+        let start = self
+            .segments
+            .partition_point(|seg| after_seq >= seg.last_seq());
+        self.decode_from(start, Some(after_seq), limit)
+    }
+
+    fn iter_all(&self) -> Result<Vec<EventRecord>, LogError> {
+        self.decode_from(0, None, usize::MAX)
+    }
+
+    fn load_snapshot(&self) -> Result<Option<Snapshot>, LogError> {
+        let last_seq = self.last_seq();
+        let io = lock_io(&self.io)?;
+        let decoded = match load_stored(&io.storage)? {
+            None => return Ok(None),
+            Some(decoded) => decoded,
+        };
+        validate_through(decoded.through_seq, last_seq)?;
+        Ok(Some(Snapshot {
+            through_seq: EventId(decoded.through_seq),
+            payload: decoded.payload,
+        }))
+    }
+
+    fn observed_len(&self) -> usize {
+        self.segments.iter().map(|seg| seg.events_kept).sum()
+    }
+}
+
+fn finish_open_disk(
+    lock: File,
+    log_dir: PathBuf,
+    files: Vec<(u64, PathBuf)>,
+    max_segment_bytes: u64,
+    writable: bool,
+) -> Result<(Handle, File), LogError> {
+    let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
+        return Err(LogError::CorruptHeader);
+    };
+    let mut scratch = Vec::new();
+    let mut segments = scan_closed(closed_files, &mut scratch, false)?;
+    let mut active = open_active(active_path, writable)?;
+    let scanned = scan_rw(&mut active, &mut scratch, false)?;
+    if scanned.first_seq != *active_seq {
+        return Err(LogError::CorruptHeader);
+    }
+    let write_offset = scanned.write_offset;
+    segments.push(SegmentMeta::from_scan(scanned));
+    verify_chain(&segments)?;
+    let prefix_crc = crc_reader_prefix(&mut active, write_offset)?;
+    Ok((
+        Handle {
+            io: Mutex::new(IoState {
+                storage: Storage::Disk {
+                    log_dir,
+                    active,
+                    writable,
+                },
+                scratch,
+            }),
+            durability: Durability::Full,
+            max_segment_bytes,
+            segments,
+            prefix_crc,
+            poisoned: false,
+            writable,
+        },
+        lock,
+    ))
+}
+
+fn scan_memory_store(
+    store: &Arc<Mutex<MemStore>>,
+) -> Result<(Vec<SegmentMeta>, u32, Vec<u8>), LogError> {
+    let mem = lock_mem(store)?;
+    let mut scratch = Vec::new();
+    let mut segments = Vec::new();
+    for bytes in &mem.closed {
+        let scanned = scan_memory_bytes(bytes, &mut scratch)?;
+        if scanned.entries.is_empty() {
+            return Err(LogError::CorruptBody);
+        }
+        segments.push(SegmentMeta::from_scan(scanned));
+    }
+    let scanned = scan_memory_bytes(&mem.active, &mut scratch)?;
+    let write_offset = scanned.write_offset;
+    let prefix_crc = crc_bytes_prefix(&mem.active, write_offset)?;
+    segments.push(SegmentMeta::from_scan(scanned));
+    verify_chain(&segments)?;
+    Ok((segments, prefix_crc, scratch))
+}
+
+fn open_memory_handle(
+    store: Arc<Mutex<MemStore>>,
+    max_segment_bytes: u64,
+    writable: bool,
+) -> Result<Handle, LogError> {
+    let (segments, prefix_crc, scratch) = scan_memory_store(&store)?;
+    Ok(Handle {
+        io: Mutex::new(IoState {
+            storage: Storage::Memory { store },
+            scratch,
+        }),
+        durability: Durability::Full,
+        max_segment_bytes,
+        segments,
+        prefix_crc,
+        poisoned: false,
+        writable,
+    })
+}
+
+fn repair_memory_store(store: &Arc<Mutex<MemStore>>) -> Result<RepairReport, LogError> {
+    let mut mem = lock_mem(store)?;
+    let mut scratch = Vec::new();
+    let mut segments = Vec::new();
+    for bytes in &mem.closed {
+        let scanned = scan_memory_bytes(bytes, &mut scratch)?;
+        if scanned.entries.is_empty() {
+            return Err(LogError::CorruptBody);
+        }
+        segments.push(SegmentMeta::from_scan(scanned));
+    }
+    let file_len = mem.active.len() as u64;
+    let mut cursor = Cursor::new(mem.active.clone());
+    let scanned = scan_rw(&mut cursor, &mut scratch, true)?;
+    let discarded = file_len.saturating_sub(scanned.write_offset);
+    let valid_bytes = scanned.write_offset;
+    if discarded > 0 {
+        let n = usize::try_from(valid_bytes).map_err(|_| LogError::CorruptBody)?;
+        mem.active.truncate(n);
+    }
+    segments.push(SegmentMeta::from_scan(scanned));
+    verify_chain(&segments)?;
+    let last_seq = match segments.last() {
+        Some(seg) => seg.last_seq(),
+        None => 0,
+    };
+    if let Some(bytes) = &mem.snapshot {
+        match decode_snapshot_bytes(bytes) {
+            Ok(snap) if snap.through_seq <= last_seq => {}
+            _ => mem.snapshot = None,
+        }
+    }
+    let events_kept = segments.iter().map(|seg| seg.events_kept).sum();
+    Ok(RepairReport {
+        valid_bytes,
+        discarded_bytes: discarded,
+        events_kept,
+    })
+}
+
+impl EventLog {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, LogError> {
+        Self::open_with_max_segment_bytes(dir, DEFAULT_MAX_SEGMENT_BYTES)
+    }
+
+    pub fn open_with_max_segment_bytes(
+        dir: impl AsRef<Path>,
+        max_segment_bytes: u64,
+    ) -> Result<Self, LogError> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir).map_err(io_err)?;
+        Self::open_dir(dir, true, max_segment_bytes)
+    }
+
+    pub fn open_existing(dir: impl AsRef<Path>) -> Result<Self, LogError> {
+        Self::open_existing_with_max_segment_bytes(dir, DEFAULT_MAX_SEGMENT_BYTES)
+    }
+
+    pub fn open_existing_with_max_segment_bytes(
+        dir: impl AsRef<Path>,
+        max_segment_bytes: u64,
+    ) -> Result<Self, LogError> {
+        let dir = dir.as_ref();
+        if !dir.exists() {
+            return Err(LogError::NotFound);
+        }
+        if !has_segments(dir)? {
+            return Err(LogError::NotFound);
+        }
+        Self::open_dir(dir, false, max_segment_bytes)
+    }
+
+    pub fn open_in_memory() -> Result<Self, LogError> {
+        Self::open_in_memory_with_max_segment_bytes(DEFAULT_MAX_SEGMENT_BYTES)
+    }
+
+    pub fn open_in_memory_with_max_segment_bytes(max_segment_bytes: u64) -> Result<Self, LogError> {
+        let store = Arc::new(Mutex::new(MemStore {
+            closed: Vec::new(),
+            active: encode_header(1).to_vec(),
+            snapshot: None,
+        }));
+        Ok(Self {
+            handle: open_memory_handle(store, max_segment_bytes, true)?,
+            lock_file: None,
+        })
+    }
+
+    fn open_dir(dir: &Path, create: bool, max_segment_bytes: u64) -> Result<Self, LogError> {
+        let lock = open_lock_file(dir, true)?;
+        lock.lock().map_err(io_err)?;
+        let opened = (|| {
+            let log_dir = log_dir(dir);
+            if create {
+                fs::create_dir_all(&log_dir).map_err(io_err)?;
+            }
+            let mut files = discover_segments(&log_dir)?;
+            if files.is_empty() {
+                if !create {
+                    return Err(LogError::NotFound);
+                }
+                create_segment_file(&log_dir, 1)?;
+                files = discover_segments(&log_dir)?;
+            }
+            finish_open_disk(lock, log_dir, files, max_segment_bytes, true)
+        })();
+        match opened {
+            Ok((handle, lock_file)) => {
+                let _ = lock_file.unlock();
+                Ok(Self {
+                    handle,
+                    lock_file: Some(lock_file),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn repair(dir: &Path) -> Result<RepairReport, LogError> {
+        if !dir.exists() {
+            return Err(LogError::NotFound);
+        }
+        let log_dir = log_dir(dir);
+        if !log_dir.is_dir() {
+            return Err(LogError::NotFound);
+        }
+        let lock = open_lock_file(dir, true)?;
+        let _guard = lock_exclusive(&lock)?;
+        let files = discover_segments(&log_dir)?;
+        let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
+            return Err(LogError::NotFound);
+        };
+        let mut scratch = Vec::new();
+        let mut segments = scan_closed(closed_files, &mut scratch, true)?;
+        let mut active = open_active(active_path, true)?;
+        let file_len = active.seek(SeekFrom::End(0)).map_err(io_err)?;
+        let scanned = scan_rw(&mut active, &mut scratch, true)?;
+        if scanned.first_seq != *active_seq {
+            return Err(LogError::CorruptHeader);
+        }
+        let discarded = file_len.saturating_sub(scanned.write_offset);
+        let valid_bytes = scanned.write_offset;
+        segments.push(SegmentMeta::from_scan(scanned));
+        verify_chain(&segments)?;
+        if discarded > 0 {
+            active.set_len(valid_bytes).map_err(io_err)?;
+            active.sync_data().map_err(io_err)?;
+        }
+        remove_tmp_files(&log_dir)?;
+        let last_seq = match segments.last() {
+            Some(seg) => seg.last_seq(),
+            None => 0,
+        };
+        repair_snapshots(dir, last_seq)?;
+        let events_kept = segments.iter().map(|seg| seg.events_kept).sum();
+        Ok(RepairReport {
+            valid_bytes,
+            discarded_bytes: discarded,
+            events_kept,
+        })
+    }
+
+    pub fn repair_in_place(&mut self) -> Result<RepairReport, LogError> {
+        self.handle.check_poisoned()?;
+        let _guard = acquire_lock(&self.lock_file, true)?;
+        let io = lock_io(&self.handle.io)?;
+        match &io.storage {
+            Storage::Memory { store } => {
+                let store = Arc::clone(store);
+                drop(io);
+                let report = repair_memory_store(&store)?;
+                drop(_guard);
+                self.rescan_locked()?;
+                Ok(report)
+            }
+            Storage::Disk { log_dir, .. } => {
+                let dir = store_dir(log_dir)?.to_path_buf();
+                drop(io);
+                drop(_guard);
+                let report = Self::repair(&dir)?;
+                self.rescan_locked()?;
+                Ok(report)
+            }
+        }
+    }
+
+    pub fn reader(&self) -> Result<EventLogReader, LogError> {
+        let io = lock_io(&self.handle.io)?;
+        match &io.storage {
+            Storage::Memory { store } => {
+                let store = Arc::clone(store);
+                drop(io);
+                Ok(EventLogReader {
+                    handle: open_memory_handle(store, self.handle.max_segment_bytes, false)?,
+                    lock_file: None,
+                })
+            }
+            Storage::Disk { log_dir, .. } => {
+                let dir = store_dir(log_dir)?.to_path_buf();
+                drop(io);
+                EventLogReader::open_dir(dir)
+            }
+        }
+    }
+
+    pub fn set_max_segment_bytes(&mut self, max_segment_bytes: u64) {
+        self.handle.max_segment_bytes = max_segment_bytes;
+    }
+
+    pub fn set_durability(&mut self, durability: Durability) {
+        self.handle.durability = durability;
+    }
+
+    pub fn durability(&self) -> Durability {
+        self.handle.durability
+    }
+
+    pub fn refresh(&mut self) -> Result<bool, LogError> {
+        self.handle.check_poisoned()?;
+        let _guard = acquire_lock(&self.lock_file, true)?;
+        self.handle.refresh_locked()
+    }
+
+    pub fn sync(&mut self) -> Result<(), LogError> {
+        self.handle.check_poisoned()?;
+        let _guard = acquire_lock(&self.lock_file, true)?;
+        self.handle.refresh_locked()?;
+        let mut io = lock_io(&self.handle.io)?;
+        sync_storage(&mut io.storage, &self.handle.segments)
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.handle.last_seq()
+    }
+
+    pub fn last_timestamp(&self) -> Option<i64> {
+        self.handle.last_timestamp()
+    }
+
+    pub fn append(&mut self, timestamp: i64, payload: &[u8]) -> Result<EventRecord, LogError> {
+        let mut recs = self.append_batch(&[(timestamp, payload)])?;
+        recs.pop().ok_or(LogError::EmptyBatch)
+    }
+
+    pub fn append_batch(&mut self, inputs: &[(i64, &[u8])]) -> Result<Vec<EventRecord>, LogError> {
+        self.handle.check_poisoned()?;
+        if inputs.is_empty() {
+            return Err(LogError::EmptyBatch);
+        }
+        let _guard = acquire_lock(&self.lock_file, true)?;
+        self.handle.refresh_locked()?;
+        self.handle.check_clock(inputs)?;
+        let start = self.handle.batch_start_seq(inputs.len())?;
+        let frame = encode_inputs(start, inputs).map_err(LogError::from)?;
+        write_frame(&mut self.handle, &frame)?;
+        let events = records_from(start, inputs);
+        commit_events(&mut self.handle, &events, frame.len() as u64);
+        Ok(events)
+    }
+
+    pub fn read_after(&self, after_seq: u64, limit: usize) -> Result<Vec<EventRecord>, LogError> {
+        let _guard = acquire_lock(&self.lock_file, false)?;
+        self.handle.read_after(after_seq, limit)
+    }
+
+    pub fn iter_all(&self) -> Result<Vec<EventRecord>, LogError> {
+        let _guard = acquire_lock(&self.lock_file, false)?;
+        self.handle.iter_all()
+    }
+
+    pub fn write_snapshot(&mut self, through_seq: EventId, payload: &[u8]) -> Result<(), LogError> {
+        self.handle.check_poisoned()?;
+        let _guard = acquire_lock(&self.lock_file, true)?;
+        self.handle.refresh_locked()?;
+        validate_through(through_seq.0, self.handle.last_seq())?;
+        if payload.len() > MAX_SNAPSHOT_LEN {
+            return Err(LogError::CorruptSnapshot);
+        }
+        {
+            let mut io = lock_io(&self.handle.io)?;
+            sync_storage(&mut io.storage, &self.handle.segments)?;
+        }
+        let bytes = encode_snapshot(through_seq.0, payload)?;
+        let mut io = lock_io(&self.handle.io)?;
+        publish_snapshot(&mut io.storage, &bytes)
+    }
+
+    pub fn load_snapshot(&self) -> Result<Option<Snapshot>, LogError> {
+        let _guard = acquire_lock(&self.lock_file, false)?;
+        self.handle.load_snapshot()
+    }
+
+    fn rescan_locked(&mut self) -> Result<(), LogError> {
+        let io = lock_io(&self.handle.io)?;
+        match &io.storage {
+            Storage::Memory { store } => {
+                let store = Arc::clone(store);
+                drop(io);
+                let (segments, prefix_crc, scratch) = scan_memory_store(&store)?;
+                self.handle.segments = segments;
+                self.handle.prefix_crc = prefix_crc;
+                let mut io = lock_io(&self.handle.io)?;
+                io.scratch = scratch;
+                Ok(())
+            }
+            Storage::Disk {
+                log_dir, writable, ..
+            } => {
+                let log_dir = log_dir.clone();
+                let writable = *writable;
+                drop(io);
+                let files = discover_segments(&log_dir)?;
+                let dummy = open_lock_file(store_dir(&log_dir)?, false)?;
+                let (handle, _) = finish_open_disk(
+                    dummy,
+                    log_dir,
+                    files,
+                    self.handle.max_segment_bytes,
+                    writable,
+                )?;
+                self.handle.segments = handle.segments;
+                self.handle.prefix_crc = handle.prefix_crc;
+                let mut io = lock_io(&self.handle.io)?;
+                let mut new_io = lock_io(&handle.io)?;
+                io.scratch = std::mem::take(&mut new_io.scratch);
+                if let (
+                    Storage::Disk { active, .. },
+                    Storage::Disk {
+                        active: new_active, ..
+                    },
+                ) = (&mut io.storage, &mut new_io.storage)
+                {
+                    *active = new_active.try_clone().map_err(io_err)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn write_frame(handle: &mut Handle, frame: &[u8]) -> Result<(), LogError> {
+    let durability = handle.durability;
+    let max_segment_bytes = handle.max_segment_bytes;
+    let active = handle.segments.last().ok_or(LogError::CorruptBody)?;
+    let rotate = needs_rotate(
+        active.write_offset,
+        frame.len() as u64,
+        max_segment_bytes,
+        active.next_seq,
+    );
+    let next_seq = active.next_seq;
+    let current_offset = active.write_offset;
+    let mut io = lock_io(&handle.io)?;
+    truncate_active(&mut io.storage, current_offset)?;
+    if rotate {
+        let next = next_seq.ok_or(LogError::SeqGap)?;
+        if durability == Durability::Full {
+            sync_storage(&mut io.storage, &handle.segments)?;
+        }
+        rotate_storage(&mut io.storage, next)?;
+        handle.segments.push(empty_meta(next));
+        handle.prefix_crc = crc32c(&encode_header(next));
+    }
+    let offset = handle
+        .segments
+        .last()
+        .map(|seg| seg.write_offset)
+        .ok_or(LogError::CorruptBody)?;
+    match write_and_sync(&mut io.storage, offset, frame, durability) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if truncate_active(&mut io.storage, offset).is_err() {
+                handle.poisoned = true;
+            }
+            Err(err)
+        }
+    }
+}
+
+fn commit_events(handle: &mut Handle, events: &[EventRecord], byte_len: u64) {
+    let Some(active) = handle.segments.last_mut() else {
+        return;
+    };
+    if active.first_ts.is_none() {
+        active.first_ts = events.first().map(|event| event.timestamp);
+    }
+    active
+        .entries
+        .push(mk_record_entry(events, active.write_offset, byte_len));
+    active.next_seq = events.last().and_then(|event| event.id.0.checked_add(1));
+    active.last_ts = events
+        .last()
+        .map(|event| event.timestamp)
+        .or(active.last_ts);
+    active.events_kept = active.events_kept.saturating_add(events.len());
+    active.write_offset = active.write_offset.saturating_add(byte_len);
+    if let Ok(mut io) = lock_io(&handle.io)
+        && let Ok(crc) = prefix_crc_of(
+            &mut io.storage,
+            handle
+                .segments
+                .last()
+                .map(|seg| seg.write_offset)
+                .unwrap_or(0),
+        )
+    {
+        handle.prefix_crc = crc;
+    }
+    let _ = byte_len;
+}
+
+impl Handle {
     fn check_clock(&self, inputs: &[(i64, &[u8])]) -> Result<(), LogError> {
         let mut prev = self.last_timestamp();
         for &(ts, _) in inputs {
@@ -737,265 +1717,138 @@ impl EventLog {
         }
         Ok(next)
     }
+}
 
-    fn write_frame(&mut self, frame: &[u8]) -> Result<(), LogError> {
-        let durability = self.durability;
-        let max_segment_bytes = self.max_segment_bytes;
-        let active = self.segments.last().ok_or(LogError::CorruptBody)?;
-        let rotate = needs_rotate(
-            active.write_offset,
-            frame.len() as u64,
-            max_segment_bytes,
-            active.next_seq,
-        );
-        let next_seq = active.next_seq;
-        let current_offset = active.write_offset;
-        let mut io = lock_io(&self.io)?;
-        truncate_active(&mut io.storage, current_offset)?;
-        if rotate {
-            let next = next_seq.ok_or(LogError::SeqGap)?;
-            if durability == Durability::Full {
-                sync_active(&mut io.storage)?;
-            }
-            rotate_storage(&mut io.storage, next)?;
-            self.segments.push(empty_meta(next));
+impl EventLogReader {
+    pub fn open_dir(dir: impl AsRef<Path>) -> Result<Self, LogError> {
+        let dir = dir.as_ref();
+        if !dir.exists() {
+            return Err(LogError::NotFound);
         }
-        let offset = self
-            .segments
-            .last()
-            .map(|seg| seg.write_offset)
-            .ok_or(LogError::CorruptBody)?;
-        match write_and_sync(&mut io.storage, offset, frame, durability) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                if truncate_active(&mut io.storage, offset).is_err() {
-                    self.poisoned = true;
-                }
-                Err(err)
-            }
+        if !has_segments(dir)? {
+            return Err(LogError::NotFound);
         }
+        let lock = open_lock_file(dir, false)?;
+        lock.lock_shared().map_err(io_err)?;
+        let log_dir = log_dir(dir);
+        let files = discover_segments(&log_dir)?;
+        if files.is_empty() {
+            return Err(LogError::NotFound);
+        }
+        let (handle, lock_file) =
+            finish_open_disk(lock, log_dir, files, DEFAULT_MAX_SEGMENT_BYTES, false)?;
+        let _ = lock_file.unlock();
+        Ok(Self {
+            handle,
+            lock_file: Some(lock_file),
+        })
     }
 
-    fn commit_events(&mut self, events: &[EventRecord], byte_len: u64) {
-        let Some(active) = self.segments.last_mut() else {
-            return;
-        };
-        if active.first_ts.is_none() {
-            active.first_ts = events.first().map(|event| event.timestamp);
-        }
-        active
-            .entries
-            .push(mk_record_entry(events, active.write_offset, byte_len));
-        active.next_seq = events.last().and_then(|event| event.id.0.checked_add(1));
-        active.last_ts = events
-            .last()
-            .map(|event| event.timestamp)
-            .or(active.last_ts);
-        active.events_kept = active.events_kept.saturating_add(events.len());
-        active.write_offset = active.write_offset.saturating_add(byte_len);
+    pub fn refresh(&mut self) -> Result<bool, LogError> {
+        let _guard = acquire_lock(&self.lock_file, false)?;
+        self.handle.refresh_locked()
     }
 
-    fn check_poisoned(&self) -> Result<(), LogError> {
-        if self.poisoned {
-            Err(LogError::Io(String::from("poisoned handle")))
-        } else {
-            Ok(())
-        }
+    pub fn last_seq(&self) -> u64 {
+        self.handle.last_seq()
     }
 
-    pub fn write_snapshot(&mut self, through_seq: EventId, payload: &[u8]) -> Result<(), LogError> {
-        self.check_poisoned()?;
-        validate_through(through_seq.0, self.last_seq())?;
-        if payload.len() > MAX_SNAPSHOT_LEN {
-            return Err(LogError::CorruptSnapshot);
-        }
-        self.sync()?;
-        let bytes = encode_snapshot(through_seq.0, payload)?;
-        let mut io = lock_io(&self.io)?;
-        publish_snapshot(&mut io.storage, &bytes)
+    pub fn last_timestamp(&self) -> Option<i64> {
+        self.handle.last_timestamp()
+    }
+
+    pub fn read_after(&self, after_seq: u64, limit: usize) -> Result<Vec<EventRecord>, LogError> {
+        let _guard = acquire_lock(&self.lock_file, false)?;
+        self.handle.read_after(after_seq, limit)
+    }
+
+    pub fn iter_all(&self) -> Result<Vec<EventRecord>, LogError> {
+        let _guard = acquire_lock(&self.lock_file, false)?;
+        self.handle.iter_all()
     }
 
     pub fn load_snapshot(&self) -> Result<Option<Snapshot>, LogError> {
-        let last_seq = self.last_seq();
-        let io = lock_io(&self.io)?;
-        let decoded = match load_stored(&io.storage)? {
-            None => return Ok(None),
-            Some(decoded) => decoded,
+        let _guard = acquire_lock(&self.lock_file, false)?;
+        self.handle.load_snapshot()
+    }
+
+    pub fn observed_len(&self) -> usize {
+        self.handle.observed_len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EventLog, MemStore};
+    use crate::error::LogError;
+    use std::sync::{Arc, Mutex};
+
+    fn memory_store(log: &EventLog) -> Arc<Mutex<MemStore>> {
+        let io = log.handle.io.lock().unwrap_or_else(|e| panic!("{e:?}"));
+        match &io.storage {
+            super::Storage::Memory { store } => Arc::clone(store),
+            super::Storage::Disk { .. } => panic!("disk"),
+        }
+    }
+
+    #[test]
+    fn memory_refresh_and_reopen_required() {
+        let mut log = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+        let mut reader = log.reader().unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(2, b"b").unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(reader.refresh().unwrap_or_else(|e| panic!("{e:?}")));
+        assert_eq!(reader.last_seq(), 2);
+        let store = memory_store(&log);
+        {
+            let mut mem = store.lock().unwrap_or_else(|e| panic!("{e:?}"));
+            mem.active.truncate(32);
+        }
+        let err = reader.refresh();
+        assert!(matches!(err, Err(LogError::ReopenRequired)));
+        let err = log.refresh();
+        assert!(matches!(err, Err(LogError::ReopenRequired)));
+    }
+
+    #[test]
+    fn disk_two_writers_refresh_sees_appends() {
+        let dir = std::env::temp_dir().join(format!(
+            "flygraph-refresh-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut a = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut b = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        a.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
+        b.refresh().unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(b.last_seq(), 1);
+        assert_eq!(b.last_timestamp(), Some(1));
+        b.append(2, b"b").unwrap_or_else(|e| panic!("{e:?}"));
+        a.refresh().unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(a.last_seq(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_shrink_and_regrow_writer_reopen() {
+        let mut log = EventLog::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(1, b"aaaa").unwrap_or_else(|e| panic!("{e:?}"));
+        log.append(2, b"bbbb").unwrap_or_else(|e| panic!("{e:?}"));
+        let cached = {
+            let store = memory_store(&log);
+            let mem = store.lock().unwrap_or_else(|e| panic!("{e:?}"));
+            mem.active.len()
         };
-        validate_through(decoded.through_seq, last_seq)?;
-        Ok(Some(Snapshot {
-            through_seq: EventId(decoded.through_seq),
-            payload: decoded.payload,
-        }))
-    }
-}
-
-fn publish_snapshot(storage: &mut Storage, bytes: &[u8]) -> Result<(), LogError> {
-    match storage {
-        Storage::Disk { log_dir, .. } => publish(store_dir(log_dir)?, bytes),
-        Storage::Memory { snapshot, .. } => {
-            *snapshot = Some(bytes.to_vec());
-            Ok(())
+        {
+            let store = memory_store(&log);
+            let mut mem = store.lock().unwrap_or_else(|e| panic!("{e:?}"));
+            mem.active.truncate(32);
+            mem.active.extend_from_slice(&vec![7u8; cached]);
         }
-    }
-}
-
-fn load_stored(storage: &Storage) -> Result<Option<crate::snapshot::DecodedSnapshot>, LogError> {
-    match storage {
-        Storage::Disk { log_dir, .. } => load_published(store_dir(log_dir)?),
-        Storage::Memory { snapshot, .. } => match snapshot {
-            None => Ok(None),
-            Some(bytes) => decode_snapshot_bytes(bytes).map(Some),
-        },
-    }
-}
-
-fn empty_meta(first_seq: u64) -> SegmentMeta {
-    SegmentMeta::from_scan(ScanOut {
-        first_seq,
-        first_ts: None,
-        entries: Vec::new(),
-        next_seq: Some(first_seq),
-        last_ts: None,
-        write_offset: HEADER_LEN as u64,
-        events_kept: 0,
-    })
-}
-
-fn records_from(start: u64, inputs: &[(i64, &[u8])]) -> Vec<EventRecord> {
-    let mut seq = start;
-    let mut out = Vec::with_capacity(inputs.len());
-    for (i, &(timestamp, payload)) in inputs.iter().enumerate() {
-        out.push(EventRecord {
-            id: EventId(seq),
-            timestamp,
-            payload: payload.to_vec(),
-        });
-        if i + 1 < inputs.len() {
-            seq = seq.saturating_add(1);
-        }
-    }
-    out
-}
-
-fn mk_record_entry(events: &[EventRecord], offset: u64, byte_len: u64) -> FrameEntry {
-    match (events.first(), events.last()) {
-        (Some(first), Some(last)) => FrameEntry {
-            first_seq: first.id.0,
-            last_seq: last.id.0,
-            last_ts: last.timestamp,
-            offset,
-            byte_len,
-        },
-        _ => FrameEntry {
-            first_seq: 0,
-            last_seq: 0,
-            last_ts: 0,
-            offset,
-            byte_len,
-        },
-    }
-}
-
-fn sync_active(storage: &mut Storage) -> Result<(), LogError> {
-    active_io(storage).sync_store()
-}
-
-fn truncate_active(storage: &mut Storage, len: u64) -> Result<(), LogError> {
-    active_io(storage).truncate_to(len)
-}
-
-fn write_active(storage: &mut Storage, offset: u64, frame: &[u8]) -> Result<(), LogError> {
-    let io = active_io(storage);
-    io.truncate_to(offset)?;
-    io.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-    io.write_all(frame).map_err(io_err)?;
-    Ok(())
-}
-
-fn write_and_sync(
-    storage: &mut Storage,
-    offset: u64,
-    frame: &[u8],
-    durability: Durability,
-) -> Result<(), LogError> {
-    write_active(storage, offset, frame)?;
-    if durability == Durability::Full {
-        sync_active(storage)?;
-    }
-    Ok(())
-}
-
-fn rotate_storage(storage: &mut Storage, next: u64) -> Result<(), LogError> {
-    match storage {
-        Storage::Disk { log_dir, active } => {
-            let path = create_segment_file(log_dir, next)?;
-            *active = open_active(&path)?;
-            Ok(())
-        }
-        Storage::Memory { closed, active, .. } => {
-            let bytes = std::mem::replace(active, Cursor::new(encode_header(next).to_vec()));
-            closed.push(bytes.into_inner());
-            active.seek(SeekFrom::End(0)).map_err(io_err)?;
-            Ok(())
-        }
-    }
-}
-
-struct DecodeWalk<'a> {
-    entries: &'a [FrameEntry],
-    start: usize,
-    expected: Option<u64>,
-    last_ts: Option<i64>,
-    after: Option<u64>,
-    limit: usize,
-}
-
-fn decode_entries<T: Read + Seek>(
-    reader: &mut T,
-    scratch: &mut Vec<u8>,
-    walk: DecodeWalk<'_>,
-    out: &mut Vec<EventRecord>,
-) -> Result<bool, LogError> {
-    let mut expected = walk.expected;
-    let mut last_ts = walk.last_ts;
-    for entry in walk.entries.iter().skip(walk.start) {
-        let batch = read_exact_frame(reader, scratch, entry, expected, last_ts)?;
-        expected = batch.last().and_then(|event| event.seq.checked_add(1));
-        last_ts = batch.last().map(|event| event.timestamp).or(last_ts);
-        if take_after(out, batch, walk.after, walk.limit) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn decode_segment_entries(
-    io: &mut IoState,
-    index: usize,
-    total: usize,
-    seq: u64,
-    walk: DecodeWalk<'_>,
-    out: &mut Vec<EventRecord>,
-) -> Result<bool, LogError> {
-    let IoState { storage, scratch } = io;
-    match storage {
-        Storage::Disk { log_dir, active } => {
-            if index + 1 == total {
-                decode_entries(active, scratch, walk, out)
-            } else {
-                let mut file = File::open(segment_path(log_dir, seq)).map_err(io_err)?;
-                decode_entries(&mut file, scratch, walk, out)
-            }
-        }
-        Storage::Memory { closed, active, .. } => {
-            if index + 1 == total {
-                decode_entries(active, scratch, walk, out)
-            } else {
-                let bytes = closed.get(index).ok_or(LogError::CorruptBody)?;
-                let mut cursor = Cursor::new(bytes.as_slice());
-                decode_entries(&mut cursor, scratch, walk, out)
-            }
-        }
+        let err = log.refresh();
+        assert!(matches!(err, Err(LogError::ReopenRequired)));
     }
 }

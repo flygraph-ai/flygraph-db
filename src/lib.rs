@@ -8,4 +8,4 @@ mod segments;
 pub(crate) mod snapshot;
 
 pub use error::{LogError, RepairReport};
-pub use log::{Durability, EventId, EventLog, EventRecord, Snapshot};
+pub use log::{Durability, EventId, EventLog, EventLogReader, EventRecord, Snapshot};

@@ -10,6 +10,7 @@ pub enum LogError {
     BadVersion,
     CorruptBody,
     CorruptSnapshot,
+    ReopenRequired,
     NotFound,
     Io(String),
 }
