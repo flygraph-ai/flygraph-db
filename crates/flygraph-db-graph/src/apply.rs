@@ -25,15 +25,9 @@ fn next_event(s: &GraphState, now: i64) -> EventRow {
 }
 
 fn push_event(s: &GraphState, ev: EventRow) -> GraphState {
-    let mut events = vec![ev];
-    events.extend(s.events.clone());
-    GraphState {
-        events,
-        vocab: s.vocab.clone(),
-        nodes: s.nodes.clone(),
-        edges: s.edges.clone(),
-        claims: s.claims.clone(),
-    }
+    let mut next = s.clone();
+    next.push_event_row(ev);
+    next
 }
 
 pub fn step(s: &GraphState, now: i64, op: &WriteOp) -> Result<(u64, GraphState), StoreError> {
@@ -96,15 +90,12 @@ fn step_add_kind(
         ));
     }
     let mut next = push_event(s, ev.clone());
-    next.vocab.insert(
-        0,
-        VocabRow {
-            event_id: ev.event_id,
-            kind: kind.into(),
-            action: VocabAction::Add,
-            version: s.vocab_version() + 1,
-        },
-    );
+    next.push_vocab_row(VocabRow {
+        event_id: ev.event_id,
+        kind: kind.into(),
+        action: VocabAction::Add,
+        version: s.vocab_version() + 1,
+    });
     Ok((ev.event_id, next))
 }
 
@@ -127,15 +118,12 @@ fn step_retire_kind(
         ));
     }
     let mut next = push_event(s, ev.clone());
-    next.vocab.insert(
-        0,
-        VocabRow {
-            event_id: ev.event_id,
-            kind: kind.into(),
-            action: VocabAction::Retire,
-            version: s.vocab_version() + 1,
-        },
-    );
+    next.push_vocab_row(VocabRow {
+        event_id: ev.event_id,
+        kind: kind.into(),
+        action: VocabAction::Retire,
+        version: s.vocab_version() + 1,
+    });
     Ok((ev.event_id, next))
 }
 
@@ -148,15 +136,12 @@ fn step_record_node(
 ) -> Result<(u64, GraphState), StoreError> {
     check_node_write(s, nid, kind, value)?;
     let mut next = push_event(s, ev.clone());
-    next.nodes.insert(
-        0,
-        NodeRec {
-            event_id: ev.event_id,
-            node_id: nid.into(),
-            kind: kind.into(),
-            value: value.clone(),
-        },
-    );
+    next.push_node_row(NodeRec {
+        event_id: ev.event_id,
+        node_id: nid.into(),
+        kind: kind.into(),
+        value: value.clone(),
+    });
     Ok((ev.event_id, next))
 }
 
@@ -204,16 +189,13 @@ fn step_record_edge(
 ) -> Result<(u64, GraphState), StoreError> {
     check_edge_write(s, eid, src, dst, kind)?;
     let mut next = push_event(s, ev.clone());
-    next.edges.insert(
-        0,
-        EdgeRec {
-            event_id: ev.event_id,
-            edge_id: eid.into(),
-            src_node_id: src.into(),
-            dst_node_id: dst.into(),
-            kind: kind.into(),
-        },
-    );
+    next.push_edge_row(EdgeRec {
+        event_id: ev.event_id,
+        edge_id: eid.into(),
+        src_node_id: src.into(),
+        dst_node_id: dst.into(),
+        kind: kind.into(),
+    });
     Ok((ev.event_id, next))
 }
 
@@ -282,17 +264,14 @@ fn step_acquire_claim(
 ) -> Result<(u64, GraphState), StoreError> {
     check_acquire(s, &ev, nid, exp, cid)?;
     let mut next = push_event(s, ev.clone());
-    next.claims.insert(
-        0,
-        ClaimRec {
-            event_id: ev.event_id,
-            claim_id: cid.into(),
-            node_id: nid.into(),
-            holder: holder.into(),
-            kind: K_LEASE.into(),
-            expires_at: exp,
-        },
-    );
+    next.push_claim_row(ClaimRec {
+        event_id: ev.event_id,
+        claim_id: cid.into(),
+        node_id: nid.into(),
+        holder: holder.into(),
+        kind: K_LEASE.into(),
+        expires_at: exp,
+    });
     Ok((ev.event_id, next))
 }
 
@@ -344,8 +323,9 @@ fn step_retire_claim(
             "INVARIANT: claim already retired".into(),
         ));
     }
+    let retired = retired_claim(&ev, cid, old);
     let mut next = push_event(s, ev.clone());
-    next.claims.insert(0, retired_claim(&ev, cid, old));
+    next.push_claim_row(retired);
     Ok((ev.event_id, next))
 }
 
@@ -370,18 +350,15 @@ fn step_transfer_claim(
 ) -> Result<(u64, GraphState), StoreError> {
     let old = check_transfer(s, &ev, old_cid, new_exp, new_cid)?;
     let mut next = push_event(s, ev.clone());
-    next.claims.insert(0, retired_claim(&ev, old_cid, &old));
-    next.claims.insert(
-        0,
-        ClaimRec {
-            event_id: ev.event_id,
-            claim_id: new_cid.into(),
-            node_id: old.node_id,
-            holder: new_holder.into(),
-            kind: K_LEASE.into(),
-            expires_at: new_exp,
-        },
-    );
+    next.push_claim_row(retired_claim(&ev, old_cid, &old));
+    next.push_claim_row(ClaimRec {
+        event_id: ev.event_id,
+        claim_id: new_cid.into(),
+        node_id: old.node_id,
+        holder: new_holder.into(),
+        kind: K_LEASE.into(),
+        expires_at: new_exp,
+    });
     Ok((ev.event_id, next))
 }
 

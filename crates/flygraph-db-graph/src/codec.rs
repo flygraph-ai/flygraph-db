@@ -423,13 +423,7 @@ pub fn decode_graph_state(bs: &[u8]) -> Option<GraphState> {
     let (edges, r4) = decode_list(r3, decode_edge_row)?;
     let (claims, r5) = decode_list(r4, decode_claim_row)?;
     if r5.is_empty() {
-        Some(GraphState {
-            events,
-            vocab,
-            nodes,
-            edges,
-            claims,
-        })
+        Some(GraphState::assemble(events, vocab, nodes, edges, claims))
     } else {
         None
     }
