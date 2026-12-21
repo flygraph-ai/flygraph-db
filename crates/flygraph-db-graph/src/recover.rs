@@ -1,6 +1,6 @@
 use flygraph_db::{EventRecord, Snapshot};
 
-use crate::apply::apply_payload;
+use crate::apply::apply_payload_in_place;
 use crate::codec::decode_graph_state;
 use crate::error::StoreError;
 use crate::model::{GraphState, implicit_genesis};
@@ -8,18 +8,18 @@ use crate::model::{GraphState, implicit_genesis};
 pub fn fold_events(t0: i64, events: &[EventRecord]) -> GraphState {
     let mut state = implicit_genesis(t0);
     for event in events {
-        state = apply_payload(&state, event.timestamp, &event.payload);
+        apply_payload_in_place(&mut state, event.timestamp, &event.payload);
     }
     state
 }
 
 fn genesis_t0(state: &GraphState) -> Option<i64> {
-    state.events.last().map(|e| e.recorded_at)
+    state.events.first().map(|e| e.recorded_at)
 }
 
 fn replay_tail(mut state: GraphState, events: &[EventRecord]) -> GraphState {
     for event in events {
-        state = apply_payload(&state, event.timestamp, &event.payload);
+        apply_payload_in_place(&mut state, event.timestamp, &event.payload);
     }
     state
 }
@@ -56,7 +56,7 @@ fn recover_snapshot(
 pub fn catch_up(state: &mut GraphState, applied_seq: &mut u64, events: &[EventRecord]) {
     for event in events {
         if event.id.0 > *applied_seq {
-            *state = apply_payload(state, event.timestamp, &event.payload);
+            apply_payload_in_place(state, event.timestamp, &event.payload);
             *applied_seq = event.id.0;
         }
     }

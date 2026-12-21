@@ -269,6 +269,42 @@ fn apply_pair(
 }
 
 #[test]
+fn zero_kind_limits_match_sqlite() {
+    let mut ours = GraphStore::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+    let mut core = CoreStore::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        ours.add_kind(1, "person").map(|id| id.0).map_err(map_err),
+        core.add_kind(1, "person")
+            .map(|id| id.0)
+            .map_err(map_core_err)
+    );
+    assert_eq!(
+        ours.record_node(2, "n1", "person", Some("ann"))
+            .map(|id| id.0)
+            .map_err(map_err),
+        core.record_node(2, "n1", "person", Some("ann"))
+            .map(|id| id.0)
+            .map_err(map_core_err)
+    );
+    assert!(nodes_eq(
+        &ours
+            .nodes_by_kinds(&["person"], &[], 0)
+            .unwrap_or_else(|e| panic!("{e:?}")),
+        &core
+            .nodes_by_kinds(&["person"], &[], 0)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+    ));
+    assert!(nodes_eq(
+        &ours
+            .unclaimed_nodes(&[], &[], 3, 0)
+            .unwrap_or_else(|e| panic!("{e:?}")),
+        &core
+            .unclaimed_nodes(&[], &[], 3, 0)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+    ));
+}
+
+#[test]
 fn genesis_queries_match_sqlite() {
     let mut ours = GraphStore::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
     let core = CoreStore::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));

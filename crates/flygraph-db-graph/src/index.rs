@@ -6,27 +6,22 @@ use crate::model::{
 };
 
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub(crate) struct GraphIndex {
     pub kinds: HashMap<String, bool>,
-    pub active_kinds: Vec<String>,
     pub node_exists: HashSet<String>,
     pub retired_nodes: HashSet<String>,
     pub node_ids_oldest: Vec<String>,
     pub latest_node: HashMap<String, HashMap<String, NodeRec>>,
     pub active_nodes: Vec<NodeRec>,
     pub active_nodes_by_id: HashMap<String, Vec<NodeRec>>,
-    pub active_kinds_by_node: HashMap<String, HashSet<String>>,
     pub node_history: HashMap<String, Vec<NodeRec>>,
     pub edge_exists: HashSet<String>,
     pub retired_edges: HashSet<String>,
     pub edge_endpoints: HashMap<String, (String, String)>,
-    pub latest_edge: HashMap<String, EdgeRec>,
     pub active_edges: Vec<EdgeRec>,
     pub active_edge_by_id: HashMap<String, EdgeRec>,
     pub edges_from: HashMap<String, Vec<EdgeRec>>,
     pub edges_to: HashMap<String, Vec<EdgeRec>>,
-    pub edges_by_triple: HashMap<String, HashMap<String, HashMap<String, Vec<String>>>>,
     pub claim_exists: HashSet<String>,
     pub retired_claims: HashSet<String>,
     pub claim_lease: HashMap<String, ClaimRec>,
@@ -64,23 +59,16 @@ impl GraphIndex {
                 self.kinds.insert(row.kind.clone(), true);
             }
         }
-        for row in &state.vocab {
-            if row.action == VocabAction::Add && !self.kind_retired(&row.kind) {
-                self.active_kinds.push(row.kind.clone());
-            }
-        }
     }
 
     fn rebuild_nodes(&mut self, state: &GraphState) {
-        for row in state.nodes.iter().rev() {
+        for row in &state.nodes {
             if self.node_exists.insert(row.node_id.clone()) {
                 self.node_ids_oldest.push(row.node_id.clone());
             }
             if row.kind == K_RETIRED {
                 self.retired_nodes.insert(row.node_id.clone());
             }
-        }
-        for row in &state.nodes {
             self.node_history
                 .entry(row.node_id.clone())
                 .or_default()
@@ -88,15 +76,14 @@ impl GraphIndex {
             self.latest_node
                 .entry(row.node_id.clone())
                 .or_default()
-                .entry(row.kind.clone())
-                .or_insert_with(|| row.clone());
+                .insert(row.kind.clone(), row.clone());
         }
         self.rebuild_active_nodes(state);
     }
 
     fn rebuild_active_nodes(&mut self, state: &GraphState) {
         let mut seen = HashSet::new();
-        for row in &state.nodes {
+        for row in state.nodes.iter().rev() {
             if self.retired_nodes.contains(&row.node_id) {
                 continue;
             }
@@ -104,7 +91,15 @@ impl GraphIndex {
             if !seen.insert(key) {
                 continue;
             }
-            self.push_active_node_back(row);
+            self.active_nodes.push(row.clone());
+            self.active_nodes_by_id
+                .entry(row.node_id.clone())
+                .or_default()
+                .push(row.clone());
+        }
+        self.active_nodes.reverse();
+        for rows in self.active_nodes_by_id.values_mut() {
+            rows.reverse();
         }
     }
 
@@ -117,22 +112,26 @@ impl GraphIndex {
             if row.kind == K_RETIRED {
                 self.retired_edges.insert(row.edge_id.clone());
             }
-            self.latest_edge
-                .entry(row.edge_id.clone())
-                .or_insert_with(|| row.clone());
         }
         self.rebuild_active_edges(state);
     }
 
     fn rebuild_active_edges(&mut self, state: &GraphState) {
         let mut seen = HashSet::new();
-        for row in &state.edges {
+        for row in state.edges.iter().rev() {
             if self.retired_edges.contains(&row.edge_id) || !seen.insert(row.edge_id.clone()) {
                 continue;
             }
             if self.node_active(&row.src_node_id) && self.node_active(&row.dst_node_id) {
                 self.push_active_edge_back(row);
             }
+        }
+        self.active_edges.reverse();
+        for rows in self.edges_from.values_mut() {
+            rows.reverse();
+        }
+        for rows in self.edges_to.values_mut() {
+            rows.reverse();
         }
     }
 
@@ -143,16 +142,14 @@ impl GraphIndex {
                 self.retired_claims.insert(row.claim_id.clone());
             }
             if row.kind == K_LEASE {
-                self.claim_lease
-                    .entry(row.claim_id.clone())
-                    .or_insert_with(|| row.clone());
+                self.claim_lease.insert(row.claim_id.clone(), row.clone());
             }
             self.claim_history
                 .entry(row.node_id.clone())
                 .or_default()
                 .push(row.clone());
         }
-        for row in &state.claims {
+        for row in state.claims.iter().rev() {
             if self.lease_live(row) {
                 self.live_leases.push(row.clone());
                 self.leases_by_node
@@ -161,29 +158,33 @@ impl GraphIndex {
                     .push(row.clone());
             }
         }
+        self.live_leases.reverse();
+        for rows in self.leases_by_node.values_mut() {
+            rows.reverse();
+        }
     }
 
     fn rebuild_changes(&mut self, state: &GraphState) {
         let mut grouped: HashMap<u64, Vec<Change>> = HashMap::new();
-        for row in &state.vocab {
+        for row in vocab_wire(&state.vocab) {
             grouped
                 .entry(row.event_id)
                 .or_default()
                 .push(Change::Kind(kind_row(row)));
         }
-        for row in &state.nodes {
+        for row in state.nodes.iter().rev() {
             grouped
                 .entry(row.event_id)
                 .or_default()
                 .push(Change::Node(row.to_row()));
         }
-        for row in &state.edges {
+        for row in state.edges.iter().rev() {
             grouped
                 .entry(row.event_id)
                 .or_default()
                 .push(Change::Edge(row.to_row()));
         }
-        for row in &state.claims {
+        for row in state.claims.iter().rev() {
             grouped
                 .entry(row.event_id)
                 .or_default()
@@ -193,10 +194,6 @@ impl GraphIndex {
             changes.reverse();
         }
         self.changes_at = grouped;
-    }
-
-    fn kind_retired(&self, kind: &str) -> bool {
-        self.kinds.get(kind).copied().unwrap_or(false)
     }
 
     fn node_active(&self, nid: &str) -> bool {
@@ -209,24 +206,8 @@ impl GraphIndex {
             && !self.retired_nodes.contains(&row.node_id)
     }
 
-    fn push_active_node_back(&mut self, row: &NodeRec) {
-        self.active_nodes.push(row.clone());
-        self.active_nodes_by_id
-            .entry(row.node_id.clone())
-            .or_default()
-            .push(row.clone());
-        self.active_kinds_by_node
-            .entry(row.node_id.clone())
-            .or_default()
-            .insert(row.kind.clone());
-    }
-
     fn push_active_edge_back(&mut self, row: &EdgeRec) {
         self.active_edges.push(row.clone());
-        self.remember_active_edge(row);
-    }
-
-    fn remember_active_edge(&mut self, row: &EdgeRec) {
         self.active_edge_by_id
             .insert(row.edge_id.clone(), row.clone());
         self.edges_from
@@ -237,14 +218,6 @@ impl GraphIndex {
             .entry(row.dst_node_id.clone())
             .or_default()
             .push(row.clone());
-        self.edges_by_triple
-            .entry(row.src_node_id.clone())
-            .or_default()
-            .entry(row.dst_node_id.clone())
-            .or_default()
-            .entry(row.kind.clone())
-            .or_default()
-            .push(row.edge_id.clone());
     }
 
     pub fn note_event(&mut self, event: &EventRow) {
@@ -257,11 +230,9 @@ impl GraphIndex {
         match row.action {
             VocabAction::Add => {
                 self.kinds.insert(row.kind.clone(), false);
-                self.active_kinds.insert(0, row.kind.clone());
             }
             VocabAction::Retire => {
                 self.kinds.insert(row.kind.clone(), true);
-                self.active_kinds.retain(|kind| kind != &row.kind);
             }
         }
     }
@@ -273,7 +244,7 @@ impl GraphIndex {
         self.node_history
             .entry(row.node_id.clone())
             .or_default()
-            .insert(0, row.clone());
+            .push(row.clone());
         self.latest_node
             .entry(row.node_id.clone())
             .or_default()
@@ -289,7 +260,6 @@ impl GraphIndex {
         self.retired_nodes.insert(nid.to_string());
         self.active_nodes.retain(|row| row.node_id != nid);
         self.active_nodes_by_id.remove(nid);
-        self.active_kinds_by_node.remove(nid);
         self.drop_leases_for_node(nid);
         self.drop_edges_touching(nid);
     }
@@ -319,17 +289,13 @@ impl GraphIndex {
     fn bump_active_node(&mut self, row: &NodeRec) {
         self.active_nodes
             .retain(|item| !(item.node_id == row.node_id && item.kind == row.kind));
-        self.active_nodes.insert(0, row.clone());
+        self.active_nodes.push(row.clone());
         let list = self
             .active_nodes_by_id
             .entry(row.node_id.clone())
             .or_default();
         list.retain(|item| item.kind != row.kind);
-        list.insert(0, row.clone());
-        self.active_kinds_by_node
-            .entry(row.node_id.clone())
-            .or_default()
-            .insert(row.kind.clone());
+        list.push(row.clone());
     }
 
     pub fn note_edge(&mut self, row: &EdgeRec) {
@@ -338,7 +304,6 @@ impl GraphIndex {
             row.edge_id.clone(),
             (row.src_node_id.clone(), row.dst_node_id.clone()),
         );
-        self.latest_edge.insert(row.edge_id.clone(), row.clone());
         if row.kind == K_RETIRED {
             self.retired_edges.insert(row.edge_id.clone());
             self.drop_active_edge(&row.edge_id);
@@ -354,25 +319,17 @@ impl GraphIndex {
     }
 
     fn bump_active_edge(&mut self, row: &EdgeRec) {
-        self.active_edges.insert(0, row.clone());
+        self.active_edges.push(row.clone());
         self.active_edge_by_id
             .insert(row.edge_id.clone(), row.clone());
         self.edges_from
             .entry(row.src_node_id.clone())
             .or_default()
-            .insert(0, row.clone());
+            .push(row.clone());
         self.edges_to
             .entry(row.dst_node_id.clone())
             .or_default()
-            .insert(0, row.clone());
-        self.edges_by_triple
-            .entry(row.src_node_id.clone())
-            .or_default()
-            .entry(row.dst_node_id.clone())
-            .or_default()
-            .entry(row.kind.clone())
-            .or_default()
-            .insert(0, row.edge_id.clone());
+            .push(row.clone());
     }
 
     fn drop_active_edge(&mut self, edge_id: &str) {
@@ -386,19 +343,6 @@ impl GraphIndex {
         if let Some(list) = self.edges_to.get_mut(&row.dst_node_id) {
             list.retain(|item| item.edge_id != edge_id);
         }
-        self.drop_triple(&row);
-    }
-
-    fn drop_triple(&mut self, row: &EdgeRec) {
-        let Some(by_dst) = self.edges_by_triple.get_mut(&row.src_node_id) else {
-            return;
-        };
-        let Some(by_kind) = by_dst.get_mut(&row.dst_node_id) else {
-            return;
-        };
-        if let Some(ids) = by_kind.get_mut(&row.kind) {
-            ids.retain(|id| id != &row.edge_id);
-        }
     }
 
     pub fn note_claim(&mut self, row: &ClaimRec) {
@@ -406,30 +350,51 @@ impl GraphIndex {
         self.claim_history
             .entry(row.node_id.clone())
             .or_default()
-            .insert(0, row.clone());
+            .push(row.clone());
         if row.kind == K_LEASE {
             self.claim_lease.insert(row.claim_id.clone(), row.clone());
         }
         if row.kind == K_RETIRED {
             self.retired_claims.insert(row.claim_id.clone());
-            self.drop_live_lease(&row.claim_id);
+            self.drop_live_lease(&row.claim_id, &row.node_id);
             return;
         }
         if self.lease_live(row) {
-            self.live_leases.insert(0, row.clone());
+            self.live_leases.push(row.clone());
             self.leases_by_node
                 .entry(row.node_id.clone())
                 .or_default()
-                .insert(0, row.clone());
+                .push(row.clone());
         }
     }
 
-    fn drop_live_lease(&mut self, claim_id: &str) {
+    fn drop_live_lease(&mut self, claim_id: &str, node_id: &str) {
         self.live_leases.retain(|row| row.claim_id != claim_id);
-        for list in self.leases_by_node.values_mut() {
+        if let Some(list) = self.leases_by_node.get_mut(node_id) {
             list.retain(|row| row.claim_id != claim_id);
         }
     }
+}
+
+pub(crate) fn vocab_wire(vocab: &[VocabRow]) -> Vec<&VocabRow> {
+    let split = vocab
+        .iter()
+        .position(|row| row.event_id != 1)
+        .unwrap_or(vocab.len());
+    let mut out: Vec<&VocabRow> = vocab[split..].iter().rev().collect();
+    out.extend(vocab[..split].iter());
+    out
+}
+
+pub(crate) fn vocab_chrono(wire: Vec<VocabRow>) -> Vec<VocabRow> {
+    let split = wire
+        .iter()
+        .rposition(|row| row.event_id != 1)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let mut out = wire[split..].to_vec();
+    out.extend(wire[..split].iter().rev().cloned());
+    out
 }
 
 fn kind_row(row: &VocabRow) -> KindRow {
@@ -462,54 +427,74 @@ impl GraphState {
     }
 
     pub(crate) fn rebuild_index(&mut self) {
-        self.index = Box::new(GraphIndex::rebuild(self));
+        *self.index = GraphIndex::rebuild(self);
     }
 
     pub(crate) fn push_event_row(&mut self, event: EventRow) {
         self.index.note_event(&event);
-        self.events.insert(0, event);
+        self.events.push(event);
     }
 
     pub(crate) fn push_vocab_row(&mut self, row: VocabRow) {
         self.index.note_vocab(&row);
-        self.vocab.insert(0, row);
+        self.vocab.push(row);
         self.seal_changes();
     }
 
     pub(crate) fn push_node_row(&mut self, row: NodeRec) {
         self.index.note_node(&row);
-        self.nodes.insert(0, row);
+        self.nodes.push(row);
         self.seal_changes();
     }
 
     pub(crate) fn push_edge_row(&mut self, row: EdgeRec) {
         self.index.note_edge(&row);
-        self.edges.insert(0, row);
+        self.edges.push(row);
         self.seal_changes();
     }
 
     pub(crate) fn push_claim_row(&mut self, row: ClaimRec) {
         self.index.note_claim(&row);
-        self.claims.insert(0, row);
+        self.claims.push(row);
         self.seal_changes();
     }
 
     fn seal_changes(&mut self) {
-        let Some(event) = self.events.first() else {
+        let Some(event) = self.events.last() else {
             return;
         };
         let eid = event.event_id;
         let mut changes = Vec::new();
-        for row in self.vocab.iter().take_while(|row| row.event_id == eid) {
+        for row in self
+            .vocab
+            .iter()
+            .rev()
+            .take_while(|row| row.event_id == eid)
+        {
             changes.push(Change::Kind(kind_row(row)));
         }
-        for row in self.nodes.iter().take_while(|row| row.event_id == eid) {
+        for row in self
+            .nodes
+            .iter()
+            .rev()
+            .take_while(|row| row.event_id == eid)
+        {
             changes.push(Change::Node(row.to_row()));
         }
-        for row in self.edges.iter().take_while(|row| row.event_id == eid) {
+        for row in self
+            .edges
+            .iter()
+            .rev()
+            .take_while(|row| row.event_id == eid)
+        {
             changes.push(Change::Edge(row.to_row()));
         }
-        for row in self.claims.iter().take_while(|row| row.event_id == eid) {
+        for row in self
+            .claims
+            .iter()
+            .rev()
+            .take_while(|row| row.event_id == eid)
+        {
             changes.push(Change::Claim(row.to_row()));
         }
         changes.reverse();

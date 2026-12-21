@@ -110,12 +110,34 @@ pub struct VocabState {
 
 #[derive(Clone, Debug)]
 pub struct GraphState {
-    pub events: Vec<EventRow>,
-    pub vocab: Vec<VocabRow>,
-    pub nodes: Vec<NodeRec>,
-    pub edges: Vec<EdgeRec>,
-    pub claims: Vec<ClaimRec>,
+    pub(crate) events: Vec<EventRow>,
+    pub(crate) vocab: Vec<VocabRow>,
+    pub(crate) nodes: Vec<NodeRec>,
+    pub(crate) edges: Vec<EdgeRec>,
+    pub(crate) claims: Vec<ClaimRec>,
     pub(crate) index: Box<crate::index::GraphIndex>,
+}
+
+impl GraphState {
+    pub fn events(&self) -> &[EventRow] {
+        &self.events
+    }
+
+    pub fn vocab(&self) -> &[VocabRow] {
+        &self.vocab
+    }
+
+    pub fn nodes(&self) -> &[NodeRec] {
+        &self.nodes
+    }
+
+    pub fn edges(&self) -> &[EdgeRec] {
+        &self.edges
+    }
+
+    pub fn claims(&self) -> &[ClaimRec] {
+        &self.claims
+    }
 }
 
 impl PartialEq for GraphState {

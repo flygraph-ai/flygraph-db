@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
+use crate::index::vocab_wire;
 use crate::model::{
-    Change, ClaimRec, EdgeRec, EventId, GraphState, NodeRec, Recorded, VocabState, to_event_id,
+    Change, ClaimRec, EdgeRec, EventId, GraphState, NodeRec, Recorded, VocabAction, VocabState,
+    to_event_id,
 };
 
 fn max_ts(a: i64, b: i64) -> i64 {
@@ -10,15 +12,15 @@ fn max_ts(a: i64, b: i64) -> i64 {
 
 impl GraphState {
     pub fn last_event_id(&self) -> u64 {
-        self.events.first().map(|e| e.event_id).unwrap_or(0)
+        self.events.last().map(|e| e.event_id).unwrap_or(0)
     }
 
     pub fn last_recorded_at(&self) -> i64 {
-        self.events.first().map(|e| e.recorded_at).unwrap_or(0)
+        self.events.last().map(|e| e.recorded_at).unwrap_or(0)
     }
 
     pub fn vocab_version(&self) -> u64 {
-        self.vocab.first().map(|v| v.version).unwrap_or(0)
+        self.vocab.last().map(|v| v.version).unwrap_or(0)
     }
 
     pub fn kind_exists(&self, k: &str) -> bool {
@@ -77,7 +79,11 @@ impl GraphState {
     }
 
     pub fn active_vocabulary(&self) -> Vec<String> {
-        self.index.active_kinds.clone()
+        vocab_wire(&self.vocab)
+            .into_iter()
+            .filter(|v| v.action == VocabAction::Add && !self.kind_retired(&v.kind))
+            .map(|v| v.kind.clone())
+            .collect()
     }
 
     pub fn vocabulary(&self) -> VocabState {
@@ -88,25 +94,27 @@ impl GraphState {
     }
 
     pub fn active_nodes_rec(&self) -> Vec<NodeRec> {
-        self.index.active_nodes.clone()
+        self.index.active_nodes.iter().rev().cloned().collect()
     }
 
     pub fn active_nodes(&self) -> Vec<crate::model::NodeRow> {
         self.index
             .active_nodes
             .iter()
+            .rev()
             .map(NodeRec::to_row)
             .collect()
     }
 
     pub fn active_edges_rec(&self) -> Vec<EdgeRec> {
-        self.index.active_edges.clone()
+        self.index.active_edges.iter().rev().cloned().collect()
     }
 
     pub fn active_edges(&self) -> Vec<crate::model::EdgeRow> {
         self.index
             .active_edges
             .iter()
+            .rev()
             .map(EdgeRec::to_row)
             .collect()
     }
@@ -116,6 +124,7 @@ impl GraphState {
         self.index
             .live_leases
             .iter()
+            .rev()
             .filter(|c| clock < c.expires_at)
             .cloned()
             .collect()
@@ -141,7 +150,7 @@ impl GraphState {
         self.index
             .active_nodes_by_id
             .get(node_id)
-            .map(|rows| rows.iter().map(NodeRec::to_row).collect())
+            .map(|rows| rows.iter().rev().map(NodeRec::to_row).collect())
             .unwrap_or_default()
     }
 
@@ -156,6 +165,7 @@ impl GraphState {
         let clock = max_ts(self.last_recorded_at(), now);
         self.index.leases_by_node.get(node_id).and_then(|rows| {
             rows.iter()
+                .rev()
                 .find(|c| clock < c.expires_at)
                 .map(ClaimRec::to_row)
         })
@@ -186,6 +196,7 @@ impl GraphState {
             .index
             .active_nodes
             .iter()
+            .rev()
             .filter(|r| self.matches_kinds(all_of, none_of, &r.node_id))
             .map(|r| r.node_id.clone());
         let ids = distinct_ids(matching, limit as usize);
@@ -193,6 +204,7 @@ impl GraphState {
         self.index
             .active_nodes
             .iter()
+            .rev()
             .filter(|r| selected.contains(&r.node_id))
             .map(NodeRec::to_row)
             .collect()
@@ -205,16 +217,18 @@ impl GraphState {
         now: i64,
         limit: u32,
     ) -> Vec<crate::model::NodeRow> {
-        let unclaimed: Vec<String> =
-            distinct_ids(self.index.node_ids_oldest.iter().cloned(), usize::MAX)
-                .into_iter()
-                .filter(|nid| self.unclaimed_match(nid, all_of, none_of, now))
-                .take(limit as usize)
-                .collect();
-        unclaimed
-            .into_iter()
-            .flat_map(|nid| self.active_node(&nid))
-            .collect()
+        let mut out = Vec::new();
+        let mut taken = 0usize;
+        for nid in &self.index.node_ids_oldest {
+            if taken == limit as usize {
+                break;
+            }
+            if self.unclaimed_match(nid, all_of, none_of, now) {
+                out.extend(self.active_node(nid));
+                taken += 1;
+            }
+        }
+        out
     }
 
     fn unclaimed_match(&self, nid: &str, all_of: &[&str], none_of: &[&str], now: i64) -> bool {
@@ -227,7 +241,7 @@ impl GraphState {
         self.index
             .edges_from
             .get(node_id)
-            .map(|rows| rows.iter().map(EdgeRec::to_row).collect())
+            .map(|rows| rows.iter().rev().map(EdgeRec::to_row).collect())
             .unwrap_or_default()
     }
 
@@ -235,7 +249,7 @@ impl GraphState {
         self.index
             .edges_to
             .get(node_id)
-            .map(|rows| rows.iter().map(EdgeRec::to_row).collect())
+            .map(|rows| rows.iter().rev().map(EdgeRec::to_row).collect())
             .unwrap_or_default()
     }
 
@@ -249,6 +263,7 @@ impl GraphState {
             .get(node_id)
             .map(|rows| {
                 rows.iter()
+                    .rev()
                     .map(|r| Recorded {
                         event_id: to_event_id(r.event_id),
                         recorded_at: self.recorded_at(r.event_id),
@@ -265,6 +280,7 @@ impl GraphState {
             .get(node_id)
             .map(|rows| {
                 rows.iter()
+                    .rev()
                     .map(|c| Recorded {
                         event_id: to_event_id(c.event_id),
                         recorded_at: self.recorded_at(c.event_id),
@@ -277,14 +293,17 @@ impl GraphState {
 
     pub fn events_after(&self, after: EventId, limit: u32) -> Vec<Recorded<Change>> {
         let after = if after.0 < 0 { 0 } else { after.0 as u64 };
-        let last = self.last_event_id();
         let mut out = Vec::new();
         let mut taken = 0u32;
-        let mut eid = after.saturating_add(1);
-        while eid <= last && taken < limit {
-            self.push_event_changes(eid, &mut out);
+        for event in &self.events {
+            if event.event_id <= after {
+                continue;
+            }
+            if taken == limit {
+                break;
+            }
+            self.push_event_changes(event.event_id, &mut out);
             taken += 1;
-            eid += 1;
         }
         out
     }
@@ -307,6 +326,9 @@ impl GraphState {
 }
 
 fn distinct_ids(ids: impl Iterator<Item = String>, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for id in ids {

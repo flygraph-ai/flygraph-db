@@ -101,16 +101,21 @@ fn render_graph(s: &flygraph_db_graph::GraphState) -> Vec<String> {
         "graph {} {} {} {} {} {} {}",
         s.last_event_id(),
         s.last_recorded_at(),
-        s.events.len(),
-        s.vocab.len(),
-        s.nodes.len(),
-        s.edges.len(),
-        s.claims.len()
+        s.events().len(),
+        s.vocab().len(),
+        s.nodes().len(),
+        s.edges().len(),
+        s.claims().len()
     )];
-    for e in &s.events {
+    for e in s.events().iter().rev() {
         lines.push(format!("gevent {} {}", e.event_id, e.recorded_at));
     }
-    for v in &s.vocab {
+    let vocab = s.vocab();
+    let split = vocab
+        .iter()
+        .position(|row| row.event_id != 1)
+        .unwrap_or(vocab.len());
+    for v in vocab[split..].iter().rev().chain(vocab[..split].iter()) {
         let action = match v.action {
             flygraph_db_graph::VocabAction::Add => "add",
             flygraph_db_graph::VocabAction::Retire => "retire",
@@ -120,20 +125,20 @@ fn render_graph(s: &flygraph_db_graph::GraphState) -> Vec<String> {
             v.event_id, v.kind, action, v.version
         ));
     }
-    for n in &s.nodes {
+    for n in s.nodes().iter().rev() {
         let value = n.value.clone().unwrap_or_else(|| "-".into());
         lines.push(format!(
             "gnode {} {} {} {}",
             n.event_id, n.node_id, n.kind, value
         ));
     }
-    for e in &s.edges {
+    for e in s.edges().iter().rev() {
         lines.push(format!(
             "gedge {} {} {} {} {}",
             e.event_id, e.edge_id, e.src_node_id, e.dst_node_id, e.kind
         ));
     }
-    for c in &s.claims {
+    for c in s.claims().iter().rev() {
         lines.push(format!(
             "gclaim {} {} {} {} {} {}",
             c.event_id, c.claim_id, c.node_id, c.holder, c.kind, c.expires_at
