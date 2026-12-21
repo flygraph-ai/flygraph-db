@@ -3,6 +3,9 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
 use crate::codec::{
     FrameEvent, HEADER_LEN, StreamFrame, decode_exact_frame, decode_header, encode_header,
     encode_inputs, fill, read_frame_from,
@@ -82,12 +85,22 @@ struct IoState {
     scratch: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified_secs: i64,
+    modified_nsecs: u32,
+    dev: u64,
+    ino: u64,
+}
+
 struct Handle {
     io: Mutex<IoState>,
     durability: Durability,
     max_segment_bytes: u64,
     segments: Vec<SegmentMeta>,
     prefix_crc: u32,
+    stamp: FileStamp,
     poisoned: bool,
     writable: bool,
 }
@@ -411,18 +424,76 @@ fn open_active(path: &Path, writable: bool) -> Result<File, LogError> {
 
 fn open_lock_file(dir: &Path, create: bool) -> Result<File, LogError> {
     let lock_path = dir.join("LOCK");
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).truncate(false);
-    if create {
-        opts.create(true);
+    if !create {
+        return File::open(&lock_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                LogError::NotFound
+            } else {
+                io_err(err)
+            }
+        });
     }
-    opts.open(&lock_path).map_err(|err| {
-        if !create && err.kind() == std::io::ErrorKind::NotFound {
-            LogError::NotFound
-        } else {
-            io_err(err)
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(io_err)
+}
+
+fn crc_extend(prev: u32, bytes: &[u8]) -> u32 {
+    crc32c_update(prev ^ 0xFFFF_FFFF, bytes) ^ 0xFFFF_FFFF
+}
+
+fn stamp_from_meta(meta: &fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    {
+        FileStamp {
+            len: meta.len(),
+            modified_secs: meta.mtime(),
+            modified_nsecs: meta.mtime_nsec() as u32,
+            dev: meta.dev(),
+            ino: meta.ino(),
         }
-    })
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = meta.modified().ok();
+        let (modified_secs, modified_nsecs) = match modified {
+            Some(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+                Err(_) => (0, 0),
+            },
+            None => (0, 0),
+        };
+        FileStamp {
+            len: meta.len(),
+            modified_secs,
+            modified_nsecs,
+            dev: 0,
+            ino: 0,
+        }
+    }
+}
+
+fn stamp_of(storage: &Storage) -> Result<FileStamp, LogError> {
+    match storage {
+        Storage::Disk { active, .. } => {
+            let meta = active.metadata().map_err(io_err)?;
+            Ok(stamp_from_meta(&meta))
+        }
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            Ok(FileStamp {
+                len: mem.active.len() as u64,
+                modified_secs: mem.closed.len() as i64,
+                modified_nsecs: 0,
+                dev: 0,
+                ino: 0,
+            })
+        }
+    }
 }
 
 fn lock_exclusive(file: &File) -> Result<FileLockGuard<'_>, LogError> {
@@ -464,16 +535,6 @@ fn prefix_crc_of(storage: &mut Storage, len: u64) -> Result<u32, LogError> {
         Storage::Memory { store } => {
             let mem = lock_mem(store)?;
             crc_bytes_prefix(&mem.active, len)
-        }
-    }
-}
-
-fn file_len_of(storage: &mut Storage) -> Result<u64, LogError> {
-    match storage {
-        Storage::Disk { active, .. } => active.seek(SeekFrom::End(0)).map_err(io_err),
-        Storage::Memory { store } => {
-            let mem = lock_mem(store)?;
-            Ok(mem.active.len() as u64)
         }
     }
 }
@@ -643,16 +704,57 @@ fn check_prefix(
     cached: u64,
     prefix_crc: u32,
     writer: bool,
-) -> Result<u64, LogError> {
-    let file_len = file_len_of(storage)?;
+    stamp: FileStamp,
+) -> Result<(u64, FileStamp), LogError> {
+    let current = stamp_of(storage)?;
+    let file_len = current.len;
     if file_len < cached {
         return Err(LogError::ReopenRequired);
+    }
+    if file_len == cached && current == stamp {
+        return Ok((file_len, current));
     }
     let got = prefix_crc_of(storage, cached)?;
     if got != prefix_crc {
         return Err(prefix_mismatch(writer));
     }
-    Ok(file_len)
+    Ok((file_len, current))
+}
+
+fn crc_extend_range(
+    storage: &mut Storage,
+    start: u64,
+    end: u64,
+    prev: u32,
+) -> Result<u32, LogError> {
+    if end <= start {
+        return Ok(prev);
+    }
+    match storage {
+        Storage::Disk { active, .. } => {
+            active.seek(SeekFrom::Start(start)).map_err(io_err)?;
+            let mut crc = prev ^ 0xFFFF_FFFF;
+            let mut left = end - start;
+            let mut buf = [0u8; 8192];
+            while left > 0 {
+                let want = usize::try_from(left.min(8192)).map_err(|_| LogError::CorruptBody)?;
+                let got = fill(active, &mut buf[..want]).map_err(io_err)?;
+                if got != want {
+                    return Err(LogError::CorruptBody);
+                }
+                crc = crc32c_update(crc, &buf[..want]);
+                left -= want as u64;
+            }
+            Ok(crc ^ 0xFFFF_FFFF)
+        }
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            let s = usize::try_from(start).map_err(|_| LogError::CorruptBody)?;
+            let e = usize::try_from(end).map_err(|_| LogError::CorruptBody)?;
+            let slice = mem.active.get(s..e).ok_or(LogError::CorruptBody)?;
+            Ok(crc_extend(prev, slice))
+        }
+    }
 }
 
 fn scan_active_tail(
@@ -723,43 +825,69 @@ fn listed_seqs(storage: &Storage) -> Result<Vec<(u64, PathBuf)>, LogError> {
     }
 }
 
+fn old_active_crc(
+    storage: &Storage,
+    seq: u64,
+    cached: u64,
+    prefix_crc: u32,
+    writer: bool,
+) -> Result<(u64, Vec<u8>), LogError> {
+    match storage {
+        Storage::Disk { log_dir, .. } => {
+            let mut file = File::open(segment_path(log_dir, seq)).map_err(io_err)?;
+            let old_len = file.seek(SeekFrom::End(0)).map_err(io_err)?;
+            if old_len < cached {
+                return Err(LogError::ReopenRequired);
+            }
+            let got = crc_reader_prefix(&mut file, cached)?;
+            if got != prefix_crc {
+                return Err(prefix_mismatch(writer));
+            }
+            file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+            let mut bytes = vec![0u8; usize::try_from(old_len).map_err(|_| LogError::CorruptBody)?];
+            let n = fill(&mut file, &mut bytes).map_err(io_err)?;
+            if n != bytes.len() {
+                return Err(LogError::CorruptBody);
+            }
+            Ok((old_len, bytes))
+        }
+        Storage::Memory { store } => {
+            let mem = lock_mem(store)?;
+            let bytes = memory_bytes_for_seq(&mem, seq)?;
+            let old_len = bytes.len() as u64;
+            if old_len < cached {
+                return Err(LogError::ReopenRequired);
+            }
+            let got = crc_bytes_prefix(&bytes, cached)?;
+            if got != prefix_crc {
+                return Err(prefix_mismatch(writer));
+            }
+            Ok((old_len, bytes))
+        }
+    }
+}
+
 fn refresh_rotated(
     storage: &mut Storage,
     scratch: &mut Vec<u8>,
-    segments: &mut Vec<SegmentMeta>,
+    segments: &[SegmentMeta],
     files: &[(u64, PathBuf)],
     cached_closed: usize,
-) -> Result<(), LogError> {
+    prefix_crc: u32,
+    writer: bool,
+) -> Result<(Vec<SegmentMeta>, u32, FileStamp), LogError> {
     let old_active = segments.last().cloned().ok_or(LogError::CorruptHeader)?;
-    let old_len = match storage {
-        Storage::Disk { log_dir, .. } => {
-            let mut file =
-                File::open(segment_path(log_dir, old_active.first_seq)).map_err(io_err)?;
-            file.seek(SeekFrom::End(0)).map_err(io_err)?
-        }
-        Storage::Memory { store } => {
-            let mem = lock_mem(store)?;
-            let bytes = memory_bytes_for_seq(&mem, old_active.first_seq)?;
-            bytes.len() as u64
-        }
-    };
-    if old_len < old_active.write_offset {
-        return Err(LogError::ReopenRequired);
-    }
-    let tail = match storage {
-        Storage::Disk { log_dir, .. } => {
-            let mut file =
-                File::open(segment_path(log_dir, old_active.first_seq)).map_err(io_err)?;
-            scan_tail_io(&mut file, scratch, &old_active, old_len, false)?
-        }
-        Storage::Memory { store } => {
-            let mem = lock_mem(store)?;
-            let bytes = memory_bytes_for_seq(&mem, old_active.first_seq)?;
-            let mut cursor = Cursor::new(bytes);
-            scan_tail_io(&mut cursor, scratch, &old_active, old_len, false)?
-        }
-    };
-    if let Some(active) = segments.last_mut() {
+    let (old_len, old_bytes) = old_active_crc(
+        storage,
+        old_active.first_seq,
+        old_active.write_offset,
+        prefix_crc,
+        writer,
+    )?;
+    let mut cursor = Cursor::new(old_bytes);
+    let tail = scan_tail_io(&mut cursor, scratch, &old_active, old_len, false)?;
+    let mut next = segments.to_vec();
+    if let Some(active) = next.last_mut() {
         absorb_tail(active, tail);
     }
     let newer = files
@@ -767,14 +895,21 @@ fn refresh_rotated(
         .ok_or(LogError::CorruptHeader)?;
     for (seq, path) in newer {
         let meta = scan_named_storage(storage, scratch, *seq, path)?;
-        segments.push(meta);
+        next.push(meta);
     }
-    let new_seq = segments
+    verify_chain(&next)?;
+    let new_seq = next
         .last()
         .map(|seg| seg.first_seq)
         .ok_or(LogError::CorruptHeader)?;
     reopen_active(storage, new_seq)?;
-    verify_chain(segments)
+    let new_len = next
+        .last()
+        .map(|seg| seg.write_offset)
+        .ok_or(LogError::CorruptHeader)?;
+    let crc = prefix_crc_of(storage, new_len)?;
+    let stamp = stamp_of(storage)?;
+    Ok((next, crc, stamp))
 }
 
 fn refresh_same_active(
@@ -782,17 +917,19 @@ fn refresh_same_active(
     scratch: &mut Vec<u8>,
     segments: &mut [SegmentMeta],
     prefix_crc: &mut u32,
+    stamp: &mut FileStamp,
     writer: bool,
 ) -> Result<bool, LogError> {
     let active = segments.last().ok_or(LogError::CorruptHeader)?;
     let cached = active.write_offset;
     let before = active.events_kept;
-    let file_len = check_prefix(storage, cached, *prefix_crc, writer)?;
+    let (file_len, current) = check_prefix(storage, cached, *prefix_crc, writer, *stamp)?;
     if file_len == cached {
+        *stamp = current;
         return Ok(false);
     }
     let meta = segments.last().cloned().ok_or(LogError::CorruptHeader)?;
-    let tail = scan_active_tail(storage, scratch, &meta, file_len, writer)?;
+    let tail = scan_active_tail(storage, scratch, &meta, file_len, false)?;
     if let Some(active) = segments.last_mut() {
         absorb_tail(active, tail);
     }
@@ -800,7 +937,8 @@ fn refresh_same_active(
         .last()
         .map(|seg| seg.write_offset)
         .ok_or(LogError::CorruptHeader)?;
-    *prefix_crc = prefix_crc_of(storage, new_len)?;
+    *prefix_crc = crc_extend_range(storage, cached, new_len, *prefix_crc)?;
+    *stamp = stamp_of(storage)?;
     let after = segments.last().map(|seg| seg.events_kept).unwrap_or(before);
     Ok(after != before || new_len != cached)
 }
@@ -809,6 +947,7 @@ fn refresh_handle(
     io: &mut IoState,
     segments: &mut Vec<SegmentMeta>,
     prefix_crc: &mut u32,
+    stamp: &mut FileStamp,
     writer: bool,
 ) -> Result<bool, LogError> {
     let files = listed_seqs(&io.storage)?;
@@ -841,22 +980,23 @@ fn refresh_handle(
             &mut io.scratch,
             segments,
             prefix_crc,
+            stamp,
             writer,
         )
     } else {
         let before = segments.len();
-        refresh_rotated(
+        let (next, crc, next_stamp) = refresh_rotated(
             &mut io.storage,
             &mut io.scratch,
             segments,
             &files,
             cached_closed,
+            *prefix_crc,
+            writer,
         )?;
-        let new_len = segments
-            .last()
-            .map(|seg| seg.write_offset)
-            .ok_or(LogError::CorruptHeader)?;
-        *prefix_crc = prefix_crc_of(&mut io.storage, new_len)?;
+        *segments = next;
+        *prefix_crc = crc;
+        *stamp = next_stamp;
         Ok(segments.len() != before)
     }
 }
@@ -1104,6 +1244,7 @@ impl Handle {
             &mut io,
             &mut self.segments,
             &mut self.prefix_crc,
+            &mut self.stamp,
             self.writable,
         )
     }
@@ -1193,19 +1334,17 @@ impl Handle {
             payload: decoded.payload,
         }))
     }
-
-    fn observed_len(&self) -> usize {
-        self.segments.iter().map(|seg| seg.events_kept).sum()
-    }
 }
 
-fn finish_open_disk(
-    lock: File,
-    log_dir: PathBuf,
-    files: Vec<(u64, PathBuf)>,
-    max_segment_bytes: u64,
-    writable: bool,
-) -> Result<(Handle, File), LogError> {
+struct DiskScan {
+    segments: Vec<SegmentMeta>,
+    prefix_crc: u32,
+    active: File,
+    scratch: Vec<u8>,
+    stamp: FileStamp,
+}
+
+fn scan_disk_segments(files: Vec<(u64, PathBuf)>, writable: bool) -> Result<DiskScan, LogError> {
     let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
         return Err(LogError::CorruptHeader);
     };
@@ -1220,20 +1359,39 @@ fn finish_open_disk(
     segments.push(SegmentMeta::from_scan(scanned));
     verify_chain(&segments)?;
     let prefix_crc = crc_reader_prefix(&mut active, write_offset)?;
+    let stamp = stamp_from_meta(&active.metadata().map_err(io_err)?);
+    Ok(DiskScan {
+        segments,
+        prefix_crc,
+        active,
+        scratch,
+        stamp,
+    })
+}
+
+fn finish_open_disk(
+    lock: File,
+    log_dir: PathBuf,
+    files: Vec<(u64, PathBuf)>,
+    max_segment_bytes: u64,
+    writable: bool,
+) -> Result<(Handle, File), LogError> {
+    let scanned = scan_disk_segments(files, writable)?;
     Ok((
         Handle {
             io: Mutex::new(IoState {
                 storage: Storage::Disk {
                     log_dir,
-                    active,
+                    active: scanned.active,
                     writable,
                 },
-                scratch,
+                scratch: scanned.scratch,
             }),
             durability: Durability::Full,
             max_segment_bytes,
-            segments,
-            prefix_crc,
+            segments: scanned.segments,
+            prefix_crc: scanned.prefix_crc,
+            stamp: scanned.stamp,
             poisoned: false,
             writable,
         },
@@ -1268,6 +1426,9 @@ fn open_memory_handle(
     writable: bool,
 ) -> Result<Handle, LogError> {
     let (segments, prefix_crc, scratch) = scan_memory_store(&store)?;
+    let stamp = stamp_of(&Storage::Memory {
+        store: Arc::clone(&store),
+    })?;
     Ok(Handle {
         io: Mutex::new(IoState {
             storage: Storage::Memory { store },
@@ -1277,6 +1438,7 @@ fn open_memory_handle(
         max_segment_bytes,
         segments,
         prefix_crc,
+        stamp,
         poisoned: false,
         writable,
     })
@@ -1399,7 +1561,45 @@ impl EventLog {
             Err(err) => Err(err),
         }
     }
+}
 
+fn repair_dir_locked(dir: &Path) -> Result<RepairReport, LogError> {
+    let log_dir = log_dir(dir);
+    let files = discover_segments(&log_dir)?;
+    let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
+        return Err(LogError::NotFound);
+    };
+    let mut scratch = Vec::new();
+    let mut segments = scan_closed(closed_files, &mut scratch, true)?;
+    let mut active = open_active(active_path, true)?;
+    let file_len = active.seek(SeekFrom::End(0)).map_err(io_err)?;
+    let scanned = scan_rw(&mut active, &mut scratch, true)?;
+    if scanned.first_seq != *active_seq {
+        return Err(LogError::CorruptHeader);
+    }
+    let discarded = file_len.saturating_sub(scanned.write_offset);
+    let valid_bytes = scanned.write_offset;
+    segments.push(SegmentMeta::from_scan(scanned));
+    verify_chain(&segments)?;
+    if discarded > 0 {
+        active.set_len(valid_bytes).map_err(io_err)?;
+        active.sync_data().map_err(io_err)?;
+    }
+    remove_tmp_files(&log_dir)?;
+    let last_seq = match segments.last() {
+        Some(seg) => seg.last_seq(),
+        None => 0,
+    };
+    repair_snapshots(dir, last_seq)?;
+    let events_kept = segments.iter().map(|seg| seg.events_kept).sum();
+    Ok(RepairReport {
+        valid_bytes,
+        discarded_bytes: discarded,
+        events_kept,
+    })
+}
+
+impl EventLog {
     pub fn repair(dir: &Path) -> Result<RepairReport, LogError> {
         if !dir.exists() {
             return Err(LogError::NotFound);
@@ -1410,60 +1610,37 @@ impl EventLog {
         }
         let lock = open_lock_file(dir, true)?;
         let _guard = lock_exclusive(&lock)?;
-        let files = discover_segments(&log_dir)?;
-        let Some(((active_seq, active_path), closed_files)) = files.split_last() else {
-            return Err(LogError::NotFound);
-        };
-        let mut scratch = Vec::new();
-        let mut segments = scan_closed(closed_files, &mut scratch, true)?;
-        let mut active = open_active(active_path, true)?;
-        let file_len = active.seek(SeekFrom::End(0)).map_err(io_err)?;
-        let scanned = scan_rw(&mut active, &mut scratch, true)?;
-        if scanned.first_seq != *active_seq {
-            return Err(LogError::CorruptHeader);
-        }
-        let discarded = file_len.saturating_sub(scanned.write_offset);
-        let valid_bytes = scanned.write_offset;
-        segments.push(SegmentMeta::from_scan(scanned));
-        verify_chain(&segments)?;
-        if discarded > 0 {
-            active.set_len(valid_bytes).map_err(io_err)?;
-            active.sync_data().map_err(io_err)?;
-        }
-        remove_tmp_files(&log_dir)?;
-        let last_seq = match segments.last() {
-            Some(seg) => seg.last_seq(),
-            None => 0,
-        };
-        repair_snapshots(dir, last_seq)?;
-        let events_kept = segments.iter().map(|seg| seg.events_kept).sum();
-        Ok(RepairReport {
-            valid_bytes,
-            discarded_bytes: discarded,
-            events_kept,
-        })
+        repair_dir_locked(dir)
     }
 
     pub fn repair_in_place(&mut self) -> Result<RepairReport, LogError> {
         self.handle.check_poisoned()?;
-        let _guard = acquire_lock(&self.lock_file, true)?;
         let io = lock_io(&self.handle.io)?;
         match &io.storage {
             Storage::Memory { store } => {
                 let store = Arc::clone(store);
                 drop(io);
                 let report = repair_memory_store(&store)?;
-                drop(_guard);
                 self.rescan_locked()?;
                 Ok(report)
             }
             Storage::Disk { log_dir, .. } => {
                 let dir = store_dir(log_dir)?.to_path_buf();
                 drop(io);
-                drop(_guard);
-                let report = Self::repair(&dir)?;
-                self.rescan_locked()?;
-                Ok(report)
+                let lock = self
+                    .lock_file
+                    .as_ref()
+                    .ok_or_else(|| LogError::Io(String::from("missing lock")))?
+                    .try_clone()
+                    .map_err(io_err)?;
+                lock.lock().map_err(io_err)?;
+                let result = (|| {
+                    let report = repair_dir_locked(&dir)?;
+                    self.rescan_locked()?;
+                    Ok(report)
+                })();
+                let _ = lock.unlock();
+                result
             }
         }
     }
@@ -1538,7 +1715,7 @@ impl EventLog {
         let frame = encode_inputs(start, inputs).map_err(LogError::from)?;
         write_frame(&mut self.handle, &frame)?;
         let events = records_from(start, inputs);
-        commit_events(&mut self.handle, &events, frame.len() as u64);
+        commit_events(&mut self.handle, &events, &frame);
         Ok(events)
     }
 
@@ -1583,6 +1760,9 @@ impl EventLog {
                 let (segments, prefix_crc, scratch) = scan_memory_store(&store)?;
                 self.handle.segments = segments;
                 self.handle.prefix_crc = prefix_crc;
+                self.handle.stamp = stamp_of(&Storage::Memory {
+                    store: Arc::clone(&store),
+                })?;
                 let mut io = lock_io(&self.handle.io)?;
                 io.scratch = scratch;
                 Ok(())
@@ -1594,27 +1774,17 @@ impl EventLog {
                 let writable = *writable;
                 drop(io);
                 let files = discover_segments(&log_dir)?;
-                let dummy = open_lock_file(store_dir(&log_dir)?, false)?;
-                let (handle, _) = finish_open_disk(
-                    dummy,
-                    log_dir,
-                    files,
-                    self.handle.max_segment_bytes,
-                    writable,
-                )?;
-                self.handle.segments = handle.segments;
-                self.handle.prefix_crc = handle.prefix_crc;
+                let scanned = scan_disk_segments(files, writable)?;
+                self.handle.segments = scanned.segments;
+                self.handle.prefix_crc = scanned.prefix_crc;
+                self.handle.stamp = scanned.stamp;
                 let mut io = lock_io(&self.handle.io)?;
-                let mut new_io = lock_io(&handle.io)?;
-                io.scratch = std::mem::take(&mut new_io.scratch);
-                if let (
-                    Storage::Disk { active, .. },
-                    Storage::Disk {
-                        active: new_active, ..
-                    },
-                ) = (&mut io.storage, &mut new_io.storage)
+                io.scratch = scanned.scratch;
+                if let Storage::Disk {
+                    active: current, ..
+                } = &mut io.storage
                 {
-                    *active = new_active.try_clone().map_err(io_err)?;
+                    *current = scanned.active;
                 }
                 Ok(())
             }
@@ -1644,6 +1814,7 @@ fn write_frame(handle: &mut Handle, frame: &[u8]) -> Result<(), LogError> {
         rotate_storage(&mut io.storage, next)?;
         handle.segments.push(empty_meta(next));
         handle.prefix_crc = crc32c(&encode_header(next));
+        handle.stamp = stamp_of(&io.storage)?;
     }
     let offset = handle
         .segments
@@ -1661,7 +1832,8 @@ fn write_frame(handle: &mut Handle, frame: &[u8]) -> Result<(), LogError> {
     }
 }
 
-fn commit_events(handle: &mut Handle, events: &[EventRecord], byte_len: u64) {
+fn commit_events(handle: &mut Handle, events: &[EventRecord], frame: &[u8]) {
+    let byte_len = frame.len() as u64;
     let Some(active) = handle.segments.last_mut() else {
         return;
     };
@@ -1678,19 +1850,12 @@ fn commit_events(handle: &mut Handle, events: &[EventRecord], byte_len: u64) {
         .or(active.last_ts);
     active.events_kept = active.events_kept.saturating_add(events.len());
     active.write_offset = active.write_offset.saturating_add(byte_len);
-    if let Ok(mut io) = lock_io(&handle.io)
-        && let Ok(crc) = prefix_crc_of(
-            &mut io.storage,
-            handle
-                .segments
-                .last()
-                .map(|seg| seg.write_offset)
-                .unwrap_or(0),
-        )
+    handle.prefix_crc = crc_extend(handle.prefix_crc, frame);
+    if let Ok(io) = lock_io(&handle.io)
+        && let Ok(stamp) = stamp_of(&io.storage)
     {
-        handle.prefix_crc = crc;
+        handle.stamp = stamp;
     }
-    let _ = byte_len;
 }
 
 impl Handle {
@@ -1770,10 +1935,6 @@ impl EventLogReader {
     pub fn load_snapshot(&self) -> Result<Option<Snapshot>, LogError> {
         let _guard = acquire_lock(&self.lock_file, false)?;
         self.handle.load_snapshot()
-    }
-
-    pub fn observed_len(&self) -> usize {
-        self.handle.observed_len()
     }
 }
 

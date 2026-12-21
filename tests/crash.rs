@@ -168,6 +168,12 @@ fn leftover_tail_before_rotate_does_not_corrupt_closed_segment() {
     log.append(2, b"longer-payload")
         .unwrap_or_else(|e| panic!("{e:?}"));
     extend_active(&dir, 18);
+    let err = log.append(3, b"s");
+    assert!(matches!(err, Err(LogError::CorruptBody)));
+    drop(log);
+    EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut log = EventLog::open_existing_with_max_segment_bytes(&dir, 40)
+        .unwrap_or_else(|e| panic!("{e:?}"));
     log.append(3, b"s").unwrap_or_else(|e| panic!("{e:?}"));
     log.append(4, b"t").unwrap_or_else(|e| panic!("{e:?}"));
     drop(log);
@@ -175,8 +181,6 @@ fn leftover_tail_before_rotate_does_not_corrupt_closed_segment() {
     let events = reopened.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(events.len(), 4);
     assert_eq!(events[2].payload, b"s");
-    drop(reopened);
-    EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -186,6 +190,11 @@ fn leftover_tail_retry_keeps_single_segment_clean() {
     let mut log = EventLog::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
     log.append(1, b"first").unwrap_or_else(|e| panic!("{e:?}"));
     extend_active(&dir, 18);
+    let err = log.append(2, b"s");
+    assert!(matches!(err, Err(LogError::CorruptBody)));
+    drop(log);
+    EventLog::repair(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
     log.append(2, b"s").unwrap_or_else(|e| panic!("{e:?}"));
     drop(log);
     let reopened = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
