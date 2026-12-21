@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::hint::black_box;
@@ -217,8 +218,14 @@ struct Report {
 struct World {
     nodes: Vec<String>,
     node_kinds: Vec<Vec<String>>,
-    edges: Vec<(String, String, String)>,
+    node_pos: HashMap<String, usize>,
+    unclaimed: Vec<String>,
+    unclaimed_pos: HashMap<String, usize>,
+    claimed: Vec<String>,
+    claimed_pos: HashMap<String, usize>,
     claims: Vec<(String, String)>,
+    claim_pos: HashMap<String, usize>,
+    node_claim: HashMap<String, String>,
     next_node: u64,
     next_edge: u64,
     next_claim: u64,
@@ -606,13 +613,44 @@ fn seed_ops() -> Vec<Op> {
     ops
 }
 
+fn swap_remove_id(
+    ids: &mut Vec<String>,
+    pos: &mut HashMap<String, usize>,
+    idx: usize,
+) -> Option<String> {
+    let last = ids.len().checked_sub(1)?;
+    if idx > last {
+        return None;
+    }
+    ids.swap(idx, last);
+    let removed = ids.pop()?;
+    pos.remove(&removed);
+    if idx < ids.len()
+        && let Some(moved) = ids.get(idx)
+    {
+        pos.insert(moved.clone(), idx);
+    }
+    Some(removed)
+}
+
+fn push_id(ids: &mut Vec<String>, pos: &mut HashMap<String, usize>, id: String) {
+    pos.insert(id.clone(), ids.len());
+    ids.push(id);
+}
+
 impl World {
     fn new() -> Self {
         Self {
             nodes: Vec::new(),
             node_kinds: Vec::new(),
-            edges: Vec::new(),
+            node_pos: HashMap::new(),
+            unclaimed: Vec::new(),
+            unclaimed_pos: HashMap::new(),
+            claimed: Vec::new(),
+            claimed_pos: HashMap::new(),
             claims: Vec::new(),
+            claim_pos: HashMap::new(),
+            node_claim: HashMap::new(),
             next_node: 0,
             next_edge: 0,
             next_claim: 1,
@@ -625,16 +663,83 @@ impl World {
         self.now
     }
 
-    fn claimed(&self, node_id: &str) -> bool {
-        self.claims.iter().any(|(_, nid)| nid == node_id)
+    fn add_node(&mut self, node_id: String, kinds: Vec<String>) {
+        self.node_pos.insert(node_id.clone(), self.nodes.len());
+        self.nodes.push(node_id.clone());
+        self.node_kinds.push(kinds);
+        push_id(&mut self.unclaimed, &mut self.unclaimed_pos, node_id);
     }
 
-    fn unclaimed(&self) -> Vec<String> {
-        self.nodes
-            .iter()
-            .filter(|nid| !self.claimed(nid))
-            .cloned()
-            .collect()
+    fn swap_remove_node(&mut self, idx: usize) -> Option<String> {
+        let last = self.nodes.len().checked_sub(1)?;
+        if idx > last {
+            return None;
+        }
+        self.nodes.swap(idx, last);
+        self.node_kinds.swap(idx, last);
+        let node_id = self.nodes.pop()?;
+        self.node_kinds.pop();
+        self.node_pos.remove(&node_id);
+        if idx < self.nodes.len()
+            && let Some(moved) = self.nodes.get(idx)
+        {
+            self.node_pos.insert(moved.clone(), idx);
+        }
+        Some(node_id)
+    }
+
+    fn swap_remove_claim(&mut self, idx: usize) -> Option<(String, String)> {
+        let last = self.claims.len().checked_sub(1)?;
+        if idx > last {
+            return None;
+        }
+        self.claims.swap(idx, last);
+        let removed = self.claims.pop()?;
+        self.claim_pos.remove(&removed.0);
+        if idx < self.claims.len()
+            && let Some((moved_id, _)) = self.claims.get(idx)
+        {
+            self.claim_pos.insert(moved_id.clone(), idx);
+        }
+        Some(removed)
+    }
+
+    fn bind_claim(&mut self, claim_id: String, node_id: String) {
+        if let Some(idx) = self.unclaimed_pos.get(&node_id).copied() {
+            swap_remove_id(&mut self.unclaimed, &mut self.unclaimed_pos, idx);
+        }
+        push_id(&mut self.claimed, &mut self.claimed_pos, node_id.clone());
+        self.claim_pos.insert(claim_id.clone(), self.claims.len());
+        self.node_claim.insert(node_id.clone(), claim_id.clone());
+        self.claims.push((claim_id, node_id));
+    }
+
+    fn release_claim_at(&mut self, idx: usize) -> Option<(String, String)> {
+        let (claim_id, node_id) = self.swap_remove_claim(idx)?;
+        self.node_claim.remove(&node_id);
+        if let Some(cidx) = self.claimed_pos.get(&node_id).copied() {
+            swap_remove_id(&mut self.claimed, &mut self.claimed_pos, cidx);
+        }
+        Some((claim_id, node_id))
+    }
+
+    fn drop_claim_for_node(&mut self, node_id: &str) {
+        let Some(claim_id) = self.node_claim.get(node_id).cloned() else {
+            return;
+        };
+        if let Some(idx) = self.claim_pos.get(&claim_id).copied() {
+            let _ = self.release_claim_at(idx);
+        }
+    }
+
+    fn drop_node(&mut self, node_id: &str) {
+        self.drop_claim_for_node(node_id);
+        if let Some(idx) = self.unclaimed_pos.get(node_id).copied() {
+            swap_remove_id(&mut self.unclaimed, &mut self.unclaimed_pos, idx);
+        }
+        if let Some(idx) = self.node_pos.get(node_id).copied() {
+            self.swap_remove_node(idx);
+        }
     }
 }
 
@@ -646,6 +751,16 @@ fn generate_w1(seed: u64, events: u64) -> Vec<Op> {
     for _ in 0..events {
         ops.push(next_w1_op(&mut rng, &mut world));
     }
+    ops
+}
+
+fn timed_generate(label: &str, seed: u64, events: u64) -> Vec<Op> {
+    let start = Instant::now();
+    let ops = generate_w1(seed, events);
+    progress(&format!(
+        "{label} fixture generated in {} ms",
+        start.elapsed().as_millis()
+    ));
     ops
 }
 
@@ -688,8 +803,7 @@ fn op_record_node(rng: &mut Rng, world: &mut World) -> Op {
 fn new_node(rng: &mut Rng, world: &mut World, now: i64) -> Op {
     let node_id = format!("n{}", world.next_node);
     world.next_node += 1;
-    world.nodes.push(node_id.clone());
-    world.node_kinds.push(vec![NODE_KIND.to_string()]);
+    world.add_node(node_id.clone(), vec![NODE_KIND.to_string()]);
     Op::RecordNode {
         now,
         node_id,
@@ -721,9 +835,6 @@ fn op_record_edge(rng: &mut Rng, world: &mut World) -> Op {
     world.next_edge += 1;
     let src = world.nodes[src_i].clone();
     let dst = world.nodes[dst_i].clone();
-    world
-        .edges
-        .push((edge_id.clone(), src.clone(), dst.clone()));
     Op::RecordEdge {
         now,
         edge_id,
@@ -734,15 +845,14 @@ fn op_record_edge(rng: &mut Rng, world: &mut World) -> Op {
 }
 
 fn op_acquire(rng: &mut Rng, world: &mut World) -> Op {
-    let free = world.unclaimed();
-    if free.is_empty() {
+    if world.unclaimed.is_empty() {
         return op_record_node(rng, world);
     }
     let now = world.tick();
-    let node_id = free[rng.usize(free.len())].clone();
+    let node_id = world.unclaimed[rng.usize(world.unclaimed.len())].clone();
     let (claim_id, claim_uuid) = parsed_claim(world.next_claim);
     world.next_claim += 1;
-    world.claims.push((claim_id.clone(), node_id.clone()));
+    world.bind_claim(claim_id.clone(), node_id.clone());
     Op::AcquireClaim {
         now,
         node_id,
@@ -760,10 +870,14 @@ fn op_transfer(rng: &mut Rng, world: &mut World) -> Op {
     let now = world.tick();
     let idx = rng.usize(world.claims.len());
     let old = world.claims[idx].0.clone();
+    let node_id = world.claims[idx].1.clone();
     let old_claim_uuid = parse_uuid(&old);
     let (new_claim_id, new_claim_uuid) = parsed_claim(world.next_claim);
     world.next_claim += 1;
+    world.claim_pos.remove(&old);
     world.claims[idx].0 = new_claim_id.clone();
+    world.claim_pos.insert(new_claim_id.clone(), idx);
+    world.node_claim.insert(node_id, new_claim_id.clone());
     Op::TransferClaim {
         now,
         old_claim_id: old,
@@ -790,7 +904,13 @@ fn op_retire(rng: &mut Rng, world: &mut World) -> Op {
 
 fn retire_claim(world: &mut World) -> Op {
     let now = world.tick();
-    let (claim_id, _) = world.claims.remove(0);
+    let (claim_id, node_id) = match world.release_claim_at(0) {
+        Some(pair) => pair,
+        None => die("retire_claim on empty claims"),
+    };
+    if world.node_pos.contains_key(&node_id) {
+        push_id(&mut world.unclaimed, &mut world.unclaimed_pos, node_id);
+    }
     let claim_uuid = parse_uuid(&claim_id);
     Op::RetireClaim {
         now,
@@ -802,12 +922,8 @@ fn retire_claim(world: &mut World) -> Op {
 fn retire_node(rng: &mut Rng, world: &mut World) -> Op {
     let now = world.tick();
     let idx = rng.usize(world.nodes.len());
-    let node_id = world.nodes.remove(idx);
-    world.node_kinds.remove(idx);
-    world.claims.retain(|(_, nid)| nid != &node_id);
-    world
-        .edges
-        .retain(|(_, src, dst)| src != &node_id && dst != &node_id);
+    let node_id = world.nodes[idx].clone();
+    world.drop_node(&node_id);
     Op::RetireNode { now, node_id }
 }
 
@@ -1692,14 +1808,13 @@ fn core_change(change: &CoreChange) -> String {
     }
 }
 
-fn check_parity(fg: &mut Engine, core: &mut Engine, report: &mut Report) -> Parity {
+fn check_parity(fg: &mut Engine, core: &mut Engine) -> Parity {
     let now = query_now(fg).max(query_now(core));
     let left = observe(fg, now);
     let right = observe(core, now);
     if left == right {
         return Parity::Pass;
     }
-    let _ = report;
     dump_diff(&left, &right);
     Parity::Fail
 }
@@ -1963,8 +2078,8 @@ fn timed_populate(
 
 fn run_w1(cfg: &Config, root: &Path, report: &mut Report) {
     progress("W1 start");
-    let full_ops = generate_w1(cfg.seed, cfg.events);
-    let durable_ops = generate_w1(cfg.seed, cfg.durable_events);
+    let full_ops = timed_generate("W1", cfg.seed, cfg.events);
+    let durable_ops = timed_generate("W1-durable", cfg.seed, cfg.durable_events);
     for tier in [Tier::DurableSingle, Tier::BufferedSync, Tier::InMemory] {
         let ops = if tier == Tier::DurableSingle {
             durable_ops.as_slice()
@@ -1991,7 +2106,7 @@ fn run_w1_tier(cfg: &Config, root: &Path, report: &mut Report, ops: &[Op], tier:
     } else {
         let mut fg = Engine::open_existing_or_memory(EngineKind::Fg, tier, &fg_paths, ops);
         let mut core = Engine::open_existing_or_memory(EngineKind::Core, tier, &core_paths, ops);
-        check_parity(&mut fg, &mut core, report)
+        check_parity(&mut fg, &mut core)
     };
     let fg_stats = stats_of(&fg_sample);
     let core_stats = stats_of(&core_sample);
@@ -2035,7 +2150,7 @@ fn disk_for(tier: Tier, paths: &Paths, kind: EngineKind) -> u64 {
 
 fn run_w2(cfg: &Config, root: &Path, report: &mut Report) {
     progress("W2 start");
-    let ops = generate_w1(cfg.seed ^ 2, cfg.events);
+    let ops = timed_generate("W2", cfg.seed ^ 2, cfg.events);
     for tier in [Tier::DurableSingle, Tier::InMemory] {
         progress(&format!("W2/{} start", tier_name(tier)));
         run_w2_tier(cfg, root, report, &ops, tier);
@@ -2097,7 +2212,7 @@ fn run_w2_group_inner(group: &mut W2Group<'_>) {
     warmup_reads(group.fg, group.cfg, group.queries);
     warmup_reads(group.core, group.cfg, group.queries);
     let (fg_pass, core_pass) = abba_reads(group);
-    let parity = check_parity(group.fg, group.core, group.report);
+    let parity = check_parity(group.fg, group.core);
     let fg_stats = stats_of(&fg_pass.sample);
     let core_stats = stats_of(&core_pass.sample);
     let extra = extra_with_timeout(
@@ -2447,7 +2562,7 @@ fn read_core_named(store: &CoreStore, now: i64, nid: &str, eid: &str, name: &str
 
 fn run_w3(cfg: &Config, root: &Path, report: &mut Report) {
     progress("W3 start");
-    let seed_stream = generate_w1(cfg.seed ^ 3, cfg.events.min(1_000));
+    let seed_stream = timed_generate("W3", cfg.seed ^ 3, cfg.events.min(1_000));
     for tier in [Tier::DurableSingle, Tier::InMemory] {
         progress(&format!("W3/{} start", tier_name(tier)));
         run_w3_tier(cfg, root, report, &seed_stream, tier);
@@ -2519,7 +2634,7 @@ fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], 
             cfg,
             &nodes,
         );
-        check_parity(&mut fg, &mut core, report)
+        check_parity(&mut fg, &mut core)
     };
     let fg_stats = stats_of(&fg_merged);
     let core_stats = stats_of(&core_merged);
@@ -2649,7 +2764,7 @@ fn other_node(nodes: &[String], node_id: &str) -> Option<String> {
 
 fn run_w4(cfg: &Config, root: &Path, report: &mut Report) -> Fixture {
     progress("W4 start");
-    let ops = generate_w1(cfg.seed ^ 4, cfg.events);
+    let ops = timed_generate("W4", cfg.seed ^ 4, cfg.events);
     let tail = cfg
         .tail_events
         .clamp(1, cfg.events.saturating_sub(1).max(1));
@@ -2684,8 +2799,8 @@ fn run_w4(cfg: &Config, root: &Path, report: &mut Report) -> Fixture {
     let mut fg_cold = Engine::open_existing(EngineKind::Fg, &cold_paths_fg);
     let mut core = Engine::open_existing(EngineKind::Core, &cold_paths_core);
     let mut fg_warm = Engine::open_existing(EngineKind::Fg, &warm_paths);
-    let p1 = check_parity(&mut fg_cold, &mut core, report);
-    let p2 = check_parity(&mut fg_warm, &mut core, report);
+    let p1 = check_parity(&mut fg_cold, &mut core);
+    let p2 = check_parity(&mut fg_warm, &mut core);
     let cold_extra = extra_with_timeout(
         String::new(),
         cold_sample.timed_out || core_sample.timed_out,
@@ -2910,7 +3025,6 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
         skip_parity()
     } else {
         w5_parity(
-            report,
             &last_fg,
             &last_core,
             writers,
@@ -2975,7 +3089,6 @@ struct MpResult {
 }
 
 fn w5_parity(
-    report: &mut Report,
     last_fg: &Paths,
     last_core: &Paths,
     writers: u64,
@@ -3002,7 +3115,6 @@ fn w5_parity(
         dump_diff(&fg_ids, &core_ids);
         dump_diff(&expected_ids, &fg_ids);
     }
-    let _ = report;
     Parity::from_ok(ok)
 }
 
@@ -3463,7 +3575,7 @@ fn run_w6(cfg: &Config, fixture: &Fixture, report: &mut Report) {
     drop(fg);
     let mut fg = Engine::open_existing(EngineKind::Fg, &fixture.fg_paths);
     let mut core = Engine::open_existing(EngineKind::Core, &fixture.core_paths);
-    let parity = check_parity(&mut fg, &mut core, report);
+    let parity = check_parity(&mut fg, &mut core);
     let fg_disk = dir_bytes(&fixture.fg_paths.fg);
     let core_disk = sqlite_bytes(&fixture.core_paths.core);
     let logical = logical_bytes(&fixture.ops);
