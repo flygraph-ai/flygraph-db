@@ -15710,4 +15710,124 @@ theorem genesis_index_represents (t0 : Timestamp) :
     rw [hto]
     exact h.2.2.2
 
+theorem represents_compact [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : Nat → Option K)
+    (expected : List Nat) (hrep : RepresentsSlots slots keyOf expected) :
+    RepresentsSlots (slots.compact keyOf) keyOf expected := by
+  refine ⟨compact_preserves_wf slots keyOf hrep.wf, ?_, ?_⟩
+  · simpa [hrep.liveRows] using compact_liveRows slots keyOf
+  · intro k
+    rw [compact_preserves_offset slots keyOf k hrep.wf, hrep.lookup]
+
+theorem liveLeaseRows_lt (claims : List ClaimRow) (nr : NodeId → Bool) (r : Nat)
+    (h : r ∈ liveLeaseRows claims nr) : r < claims.length :=
+  List.mem_range.mp (List.mem_filter.mp h).1
+
+theorem liveLeaseRows_get (claims : List ClaimRow) (nr : NodeId → Bool) (r : Nat)
+    (h : r ∈ liveLeaseRows claims nr) :
+    ∃ row, listGet? claims r = some row ∧ row.kind = kLease ∧
+      claimRetiredIn claims row.claimId = false ∧ nr row.nodeId = false := by
+  have hf := List.mem_filter.mp h
+  have hlt : r < claims.length := List.mem_range.mp hf.1
+  have hlive := hf.2
+  cases hg : listGet? claims r with
+  | none =>
+    simp [leaseRowLive, hg] at hlive
+  | some row =>
+    simp [leaseRowLive, hg] at hlive
+    exact ⟨row, rfl, hlive.1.1, hlive.1.2, hlive.2⟩
+
+def leaseClaimIds (claims : List ClaimRow) (rows : List Nat) : List ClaimId :=
+  rows.filterMap fun i =>
+    match listGet? claims i with
+    | some row => some row.claimId
+    | none => none
+
+def tombstoneLeaseRows (slots : LiveSlots ClaimId) (claims : List ClaimRow) (rows : List Nat) :
+    LiveSlots ClaimId :=
+  rows.foldl
+    (fun acc i =>
+      match listGet? claims i with
+      | some row => acc.tombstone row.claimId
+      | none => acc)
+    slots
+
+theorem tombstoneLeaseRows_eq (slots : LiveSlots ClaimId) (claims : List ClaimRow)
+    (rows : List Nat) (h : ∀ i ∈ rows, ∃ row, listGet? claims i = some row) :
+    tombstoneLeaseRows slots claims rows = tombstoneKeys slots (leaseClaimIds claims rows) := by
+  induction rows generalizing slots with
+  | nil =>
+    simp [tombstoneLeaseRows, tombstoneKeys, leaseClaimIds]
+  | cons i rest ih =>
+    rcases h i (by simp) with ⟨row, hget⟩
+    have hrest : ∀ j ∈ rest, ∃ r, listGet? claims j = some r :=
+      fun j hj => h j (List.mem_cons_of_mem i hj)
+    simp [tombstoneLeaseRows, tombstoneKeys, leaseClaimIds, hget]
+    exact ih (slots.tombstone row.claimId) hrest
+
+theorem dropLeasesForNode_stable (idx : GraphIndex) (claims : List ClaimRow) (nid : NodeId) :
+    (dropLeasesForNode idx claims nid).kinds = idx.kinds ∧
+      (dropLeasesForNode idx claims nid).nodeExists = idx.nodeExists ∧
+        (dropLeasesForNode idx claims nid).retiredNodes = idx.retiredNodes ∧
+          (dropLeasesForNode idx claims nid).activeNodes = idx.activeNodes ∧
+            (dropLeasesForNode idx claims nid).activeNodesById = idx.activeNodesById ∧
+              (dropLeasesForNode idx claims nid).edgeExists = idx.edgeExists ∧
+                (dropLeasesForNode idx claims nid).retiredEdges = idx.retiredEdges ∧
+                  (dropLeasesForNode idx claims nid).activeEdges = idx.activeEdges ∧
+                    (dropLeasesForNode idx claims nid).edgesFrom = idx.edgesFrom ∧
+                      (dropLeasesForNode idx claims nid).edgesTo = idx.edgesTo ∧
+                        (dropLeasesForNode idx claims nid).claimExists = idx.claimExists ∧
+                          (dropLeasesForNode idx claims nid).retiredClaims = idx.retiredClaims ∧
+                            (dropLeasesForNode idx claims nid).claimLease = idx.claimLease ∧
+                              (dropLeasesForNode idx claims nid).claimHistory = idx.claimHistory ∧
+                                (dropLeasesForNode idx claims nid).changesAt = idx.changesAt := by
+  simp [dropLeasesForNode]
+
+theorem dropLeasesForNode_leasesByNode_self (idx : GraphIndex) (claims : List ClaimRow)
+    (nid : NodeId) :
+    mapLookup (dropLeasesForNode idx claims nid).leasesByNode nid = none := by
+  simp [dropLeasesForNode, mapLookup_remove_none]
+
+theorem dropLeasesForNode_leasesByNode_other (idx : GraphIndex) (claims : List ClaimRow)
+    (nid m : NodeId) (h : m ≠ nid) :
+    mapLookup (dropLeasesForNode idx claims nid).leasesByNode m =
+      mapLookup idx.leasesByNode m := by
+  simp [dropLeasesForNode, mapLookup_remove_ne _ _ _ h]
+
+theorem leaseNodeRows_retire_self (claims : List ClaimRow) (nr : NodeId → Bool) (nid : NodeId) :
+    leaseNodeRows claims (fun n => nr n || n == nid) nid = [] := by
+  apply List.filter_eq_nil_iff.mpr
+  intro r hr
+  have hlive := liveLeaseRows_retire_node claims nr nid
+  have hr' : r ∈ (liveLeaseRows claims nr).filter (fun r =>
+      match listGet? claims r with
+      | some c => !(c.nodeId == nid)
+      | none => false) := by
+    simpa [hlive] using hr
+  have hf := List.mem_filter.mp hr'
+  cases hg : listGet? claims r with
+  | none =>
+    simp [hg]
+  | some c =>
+    have hkeep := hf.2
+    simp [hg] at hkeep
+    simp [hg, hkeep]
+
+theorem leaseNodeRows_retire_other (claims : List ClaimRow) (nr : NodeId → Bool)
+    (nid m : NodeId) (h : m ≠ nid) :
+    leaseNodeRows claims (fun n => nr n || n == nid) m = leaseNodeRows claims nr m := by
+  have hlive := liveLeaseRows_retire_node claims nr nid
+  simp [leaseNodeRows, hlive, List.filter_filter]
+  apply List.filter_congr
+  intro r hr
+  have hlt := liveLeaseRows_lt claims nr r hr
+  cases hg : listGet? claims r with
+  | none =>
+    simp [hg]
+  | some c =>
+    by_cases hid : c.nodeId = nid
+    · have hnm : nid ≠ m := Ne.symm h
+      simp [hg, hid, beq_false_of_ne hnm]
+    · have hbeq : (c.nodeId == nid) = false := beq_false_of_ne hid
+      simp [hg, hbeq]
+
 end GraphIndexSpec
