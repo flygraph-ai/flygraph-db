@@ -1236,7 +1236,7 @@ def rebuildIndex (s : RecState) : GraphIndex :=
           else
             (key :: seen, p.2 :: rows, pushListMap byId p.1.nodeId p.2))
       ([], [], [])
-  let activeNodeRows := pickedNodes.2.1.reverse
+  let activeNodeRows := pickedNodes.2.1
   let activeNodesById := pickedNodes.2.2.map fun p => (p.1, p.2.reverse)
   let activeNodes :=
     LiveSlots.reindex { rows := activeNodeRows, live := [], pos := [] } (nodeSlotKey s.nodes)
@@ -1250,7 +1250,7 @@ def rebuildIndex (s : RecState) : GraphIndex :=
   let pickedEdges :=
     edgePickFold s.edges retiredEdges nodeActive s.edges.zipIdx.reverse ([], [], [], [])
   let activeEdges :=
-    LiveSlots.reindex { rows := pickedEdges.2.1.reverse, live := [], pos := [] } (edgeSlotKey s.edges)
+    LiveSlots.reindex { rows := pickedEdges.2.1, live := [], pos := [] } (edgeSlotKey s.edges)
   let edgesFrom := pickedEdges.2.2.1.map fun p => (p.1, p.2.reverse)
   let edgesTo := pickedEdges.2.2.2.map fun p => (p.1, p.2.reverse)
   let claimExists := s.claims.foldl (fun acc row => setInsert acc row.claimId) []
@@ -1264,7 +1264,7 @@ def rebuildIndex (s : RecState) : GraphIndex :=
   let pickedLeases :=
     leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])
   let liveLeases :=
-    LiveSlots.reindex { rows := pickedLeases.1.reverse, live := [], pos := [] } (leaseSlotKey s.claims)
+    LiveSlots.reindex { rows := pickedLeases.1, live := [], pos := [] } (leaseSlotKey s.claims)
   let leasesByNode := pickedLeases.2.map fun p => (p.1, p.2.reverse)
   let changesAt :=
     s.events.map fun ev =>
@@ -3819,14 +3819,10 @@ theorem rebuild_activeNode_keys_nodup (s : RecState) :
     exact nodeSlotKey_zip s.nodes p this
   have hinv := nodePick_keys_nodup s.nodes retired s.nodes.zipIdx.reverse [] [] []
     (by simp) (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip
-  have hrows : (rebuildIndex s).activeNodes.rows = picked.2.1.reverse := by
+  have hrows : (rebuildIndex s).activeNodes.rows = picked.2.1 := by
     simp [rebuildIndex, LiveSlots.reindex, picked, nodePickFold, nodePickStep, retired]
-  have hsome : ∀ r ∈ picked.2.1, (nodeSlotKey s.nodes r).isSome = true := by
-    intro r hr
-    rcases hinv.2.2 r hr with ⟨k, hk, _⟩
-    simp [hk]
-  rw [hrows, keysOfRows_reverse (nodeSlotKey s.nodes) picked.2.1 hsome]
-  exact nodup_reverse _ hinv.1
+  rw [hrows]
+  exact hinv.1
 
 theorem edgeSlotKey_zip (edges : List EdgeRow) (p : EdgeRow × Nat)
     (hp : p ∈ edges.zipIdx) :
@@ -3946,15 +3942,11 @@ theorem rebuild_activeEdge_keys_nodup (s : RecState) :
     exact edgeSlotKey_zip s.edges p this
   have hinv := edgePick_keys_nodup s.edges retired nodeActive s.edges.zipIdx.reverse [] [] [] []
     (by simp) (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip
-  have hrows : (rebuildIndex s).activeEdges.rows = picked.2.1.reverse := by
+  have hrows : (rebuildIndex s).activeEdges.rows = picked.2.1 := by
     simp [rebuildIndex, LiveSlots.reindex, picked, edgePickFold, edgePickStep, retired, nodeExists,
       retiredNodes, nodeActive]
-  have hsome : ∀ r ∈ picked.2.1, (edgeSlotKey s.edges r).isSome = true := by
-    intro r hr
-    rcases hinv.2.2 r hr with ⟨k, hk, _⟩
-    simp [hk]
-  rw [hrows, keysOfRows_reverse (edgeSlotKey s.edges) picked.2.1 hsome]
-  exact nodup_reverse _ hinv.1
+  rw [hrows]
+  exact hinv.1
 
 theorem rec_claims_nodup (s : RecState) (h : Reachable (toCore s)) : s.claims.Nodup := by
   have hn := (reachable_noDuplicateRows (toCore s) h).claims
@@ -4182,17 +4174,10 @@ theorem rebuild_liveLease_keys_nodup (s : RecState) (h : Reachable (toCore s)) :
     nodup_reverse _ (zipIdx_nodup s.claims)
   have hkeys := leasePick_keys_nodup s h retiredClaims retiredNodes s.claims.zipIdx.reverse [] []
     (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip (by intro p hp; simp) huniq hnd
-  have hrows : (rebuildIndex s).liveLeases.rows = picked.1.reverse := by
+  have hrows : (rebuildIndex s).liveLeases.rows = picked.1 := by
     simp [rebuildIndex, LiveSlots.reindex, picked, retiredClaims, retiredNodes]
-  have hsome : ∀ r ∈ picked.1, (leaseSlotKey s.claims r).isSome = true := by
-    intro r hr
-    rcases leasePick_row_source s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse [] [] r hr with
-      h | ⟨p, hp, heq⟩
-    · simp at h
-    · have hget := hzip p hp
-      simp [leaseSlotKey, ← heq, hget]
-  rw [hrows, keysOfRows_reverse (leaseSlotKey s.claims) picked.1 hsome]
-  exact nodup_reverse _ hkeys
+  rw [hrows]
+  exact hkeys
 
 theorem rebuild_activeNode_keys_allSome (s : RecState) :
     ∀ r ∈ (rebuildIndex s).activeNodes.rows, (nodeSlotKey s.nodes r).isSome = true := by
@@ -4207,11 +4192,10 @@ theorem rebuild_activeNode_keys_allSome (s : RecState) :
     exact nodeSlotKey_zip s.nodes p this
   have hinv := nodePick_keys_nodup s.nodes retired s.nodes.zipIdx.reverse [] [] []
     (by simp) (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip
-  have hrows : (rebuildIndex s).activeNodes.rows = picked.2.1.reverse := by
+  have hrows : (rebuildIndex s).activeNodes.rows = picked.2.1 := by
     simp [rebuildIndex, LiveSlots.reindex, picked, nodePickFold, nodePickStep, retired]
   have hr' : r ∈ picked.2.1 := by
-    have : r ∈ picked.2.1.reverse := by simpa [hrows] using hr
-    exact (List.mem_reverse.mp this)
+    simpa [hrows] using hr
   rcases hinv.2.2 r hr' with ⟨k, hk, _⟩
   simp [hk]
 
@@ -4231,9 +4215,10 @@ theorem rebuild_activeEdge_keys_allSome (s : RecState) :
     exact edgeSlotKey_zip s.edges p this
   have hinv := edgePick_keys_nodup s.edges retired nodeActive s.edges.zipIdx.reverse [] [] [] []
     (by simp) (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip
-  have hrows : (rebuildIndex s).activeEdges.rows = picked.2.1.reverse := by
+  have hrows : (rebuildIndex s).activeEdges.rows = picked.2.1 := by
     simp [rebuildIndex, LiveSlots.reindex, picked, retired, nodeExists, retiredNodes, nodeActive]
-  have hr' : r ∈ picked.2.1 := List.mem_reverse.mp (by simpa [hrows] using hr)
+  have hr' : r ∈ picked.2.1 := by
+    simpa [hrows] using hr
   rcases hinv.2.2 r hr' with ⟨k, hk, _⟩
   simp [hk]
 
@@ -4253,9 +4238,10 @@ theorem rebuild_liveLease_keys_allSome (s : RecState) :
     have hrow : s.claims[p.2] = p.1 := by simpa using h.2.2.symm
     have hget : listGet? s.claims p.2 = some s.claims[p.2] := List.getElem?_eq_getElem hi
     simp [hget, hrow]
-  have hrows : (rebuildIndex s).liveLeases.rows = picked.1.reverse := by
+  have hrows : (rebuildIndex s).liveLeases.rows = picked.1 := by
     simp [rebuildIndex, LiveSlots.reindex, picked, retiredClaims, retiredNodes]
-  have hr' : r ∈ picked.1 := List.mem_reverse.mp (by simpa [hrows] using hr)
+  have hr' : r ∈ picked.1 := by
+    simpa [hrows] using hr
   rcases leasePick_row_source s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse [] [] r hr' with
     h | ⟨p, hp, heq⟩
   · simp at h
