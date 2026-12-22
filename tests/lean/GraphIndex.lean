@@ -16793,4 +16793,183 @@ theorem retireNodeIndex_byId_other (idx : GraphIndex) (nodes : List NodeRow)
         activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).2.2.1
   simp [hlease, hedge, mapLookup_remove_ne _ _ _ h]
 
+theorem retireNodeIndex_slots_append (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (row : NodeRow)
+    (hkind : row.kind = kRetired)
+    (hrep : RepresentsSlots idx.activeNodes (nodeSlotKey nodes) (activeNodeRows nodes))
+    (hby : (mapLookup idx.activeNodesById row.nodeId).getD [] = nodeByIdRows nodes row.nodeId) :
+    RepresentsSlots (retireNodeIndex idx (nodes ++ [row]) edges claims row.nodeId).activeNodes
+      (nodeSlotKey (nodes ++ [row])) (activeNodeRows (nodes ++ [row])) := by
+  have happ := represents_node_append idx.activeNodes nodes row hrep
+  have hby' : (mapLookup idx.activeNodesById row.nodeId).getD [] =
+      nodeByIdRows nodes row.nodeId := hby
+  have htomb := retireNode_tombstone_slots idx nodes row.nodeId hrep hby'
+  have hkey : ∀ off ∈ activeNodeRows nodes,
+      nodeSlotKey (nodes ++ [row]) off = nodeSlotKey nodes off := by
+    intro off hoff
+    exact nodeSlotKey_append_lt nodes row off (activeNodeRows_lt nodes off hoff)
+  have hsome : ∀ i ∈ nodeByIdRows nodes row.nodeId,
+      (nodeSlotKey (nodes ++ [row]) i).isSome = true := by
+    intro i hi
+    rcases nodeByIdRows_keys nodes row.nodeId i hi with ⟨_, _, _, hk⟩
+    have hlt := activeNodeRows_lt nodes i (List.mem_filter.mp hi).1
+    have hk' := nodeSlotKey_append_lt nodes row i hlt
+    simp [hk', hk]
+  have htomb' := tombstoneNodeRows_eq idx.activeNodes (nodes ++ [row])
+    (nodeByIdRows nodes row.nodeId) hsome
+  have hkeysEq :
+      nodeSlotKeysOf (nodes ++ [row]) (nodeByIdRows nodes row.nodeId) =
+        nodeSlotKeysOf nodes (nodeByIdRows nodes row.nodeId) := by
+    unfold nodeSlotKeysOf
+    have hgen : ∀ rows : List Nat, (∀ i ∈ rows, i ∈ nodeByIdRows nodes row.nodeId) →
+        rows.filterMap (nodeSlotKey (nodes ++ [row])) =
+          rows.filterMap (nodeSlotKey nodes) := by
+      intro rows
+      induction rows with
+      | nil =>
+        intro _
+        rfl
+      | cons i rest ih =>
+        intro hmem
+        have hi := hmem i (by simp)
+        have hlt := activeNodeRows_lt nodes i (List.mem_filter.mp hi).1
+        have hk := nodeSlotKey_append_lt nodes row i hlt
+        have hrest : ∀ j ∈ rest, j ∈ nodeByIdRows nodes row.nodeId :=
+          fun j hj => hmem j (List.mem_cons_of_mem i hj)
+        simp [List.filterMap_cons, hk, ih hrest]
+    exact hgen _ (fun i hi => hi)
+  have hrepApp := represents_tombstoneKeys idx.activeNodes (nodeSlotKey (nodes ++ [row]))
+    (activeNodeRows nodes)
+    (nodeSlotKeysOf (nodes ++ [row]) (nodeByIdRows nodes row.nodeId)) happ
+  have hrowsNew := activeNodeRows_append_retired nodes row hkind
+  have hfilter :
+      (activeNodeRows nodes).filter (fun r =>
+          match nodeSlotKey (nodes ++ [row]) r with
+          | some key =>
+            !((nodeSlotKeysOf (nodes ++ [row]) (nodeByIdRows nodes row.nodeId)).contains key)
+          | none => true) =
+        activeNodeRows (nodes ++ [row]) := by
+    rw [hrowsNew]
+    apply List.filter_congr
+    intro off hoff
+    rcases activeNodeRows_get nodes off hoff with ⟨r, hget⟩
+    have hlt := activeNodeRows_lt nodes off hoff
+    have hget' : listGet? (nodes ++ [row]) off = some r := by
+      simpa [listGet?_append_lt nodes row off hlt] using hget
+    have hkeyOff : nodeSlotKey (nodes ++ [row]) off = some (r.nodeId, r.kind) := by
+      simp [nodeSlotKey, hget']
+    simp [hkeyOff, hget]
+    have hiff :
+        (r.nodeId, r.kind) ∈ nodeSlotKeysOf (nodes ++ [row]) (nodeByIdRows nodes row.nodeId) ↔
+          r.nodeId = row.nodeId := by
+      constructor
+      · intro hmem
+        rcases List.mem_filterMap.mp hmem with ⟨i, hi, hki⟩
+        rcases nodeByIdRows_keys nodes row.nodeId i hi with ⟨r', hgeti, hnid, hk⟩
+        have hlt' := activeNodeRows_lt nodes i (List.mem_filter.mp hi).1
+        have hkApp : nodeSlotKey (nodes ++ [row]) i = some (row.nodeId, r'.kind) := by
+          have := nodeSlotKey_append_lt nodes row i hlt'
+          simp [this, hk, hnid]
+        have hpair : (row.nodeId, r'.kind) = (r.nodeId, r.kind) :=
+          Option.some.inj (hkApp.symm.trans hki)
+        exact (congrArg Prod.fst hpair).symm
+      · intro hnid
+        have hmem : off ∈ nodeByIdRows nodes row.nodeId := by
+          apply List.mem_filter.mpr
+          refine ⟨hoff, ?_⟩
+          simp [hget, hnid]
+        apply List.mem_filterMap.mpr
+        exact ⟨off, hmem, by simp [hkeyOff, hnid]⟩
+    by_cases hnid : r.nodeId = row.nodeId
+    · have hmem := hiff.mpr hnid
+      simp [hnid] at hmem
+      simp [hnid, hmem]
+    · have hnin : (r.nodeId, r.kind) ∉
+          nodeSlotKeysOf (nodes ++ [row]) (nodeByIdRows nodes row.nodeId) :=
+        fun hmem => hnid (hiff.mp hmem)
+      have hne : (r.nodeId == row.nodeId) = false := beq_false_of_ne hnid
+      simp [hne, hnin]
+  have hlive :
+      (tombstoneNodeRows idx.activeNodes (nodes ++ [row])
+          ((mapLookup idx.activeNodesById row.nodeId).getD [])).liveRows =
+        activeNodeRows (nodes ++ [row]) := by
+    rw [hby', htomb', hrepApp.liveRows, hrowsNew]
+    apply List.filter_congr
+    intro off hoff
+    rcases activeNodeRows_get nodes off hoff with ⟨r, hget⟩
+    have hlt := activeNodeRows_lt nodes off hoff
+    have hget' : listGet? (nodes ++ [row]) off = some r := by
+      simpa [listGet?_append_lt nodes row off hlt] using hget
+    have hkeyOff : nodeSlotKey (nodes ++ [row]) off = some (r.nodeId, r.kind) := by
+      simp [nodeSlotKey, hget']
+    simp [hkeyOff, hget]
+    have hiff :
+        (r.nodeId, r.kind) ∈ nodeSlotKeysOf (nodes ++ [row]) (nodeByIdRows nodes row.nodeId) ↔
+          r.nodeId = row.nodeId := by
+      constructor
+      · intro hmem
+        rcases List.mem_filterMap.mp hmem with ⟨i, hi, hki⟩
+        rcases nodeByIdRows_keys nodes row.nodeId i hi with ⟨r', hgeti, hnid, hk⟩
+        have hlt' := activeNodeRows_lt nodes i (List.mem_filter.mp hi).1
+        have hkApp : nodeSlotKey (nodes ++ [row]) i = some (row.nodeId, r'.kind) := by
+          have := nodeSlotKey_append_lt nodes row i hlt'
+          simp [this, hk, hnid]
+        have hpair : (row.nodeId, r'.kind) = (r.nodeId, r.kind) :=
+          Option.some.inj (hkApp.symm.trans hki)
+        exact (congrArg Prod.fst hpair).symm
+      · intro hnid
+        have hmem : off ∈ nodeByIdRows nodes row.nodeId := by
+          apply List.mem_filter.mpr
+          refine ⟨hoff, ?_⟩
+          simp [hget, hnid]
+        apply List.mem_filterMap.mpr
+        exact ⟨off, hmem, by simp [hkeyOff, hnid]⟩
+    by_cases hnid : r.nodeId = row.nodeId
+    · have hmem := hiff.mpr hnid
+      simp [hnid] at hmem
+      simp [hnid, hmem]
+    · have hnin : (r.nodeId, r.kind) ∉
+          nodeSlotKeysOf (nodes ++ [row]) (nodeByIdRows nodes row.nodeId) :=
+        fun hmem => hnid (hiff.mp hmem)
+      have hne : (r.nodeId == row.nodeId) = false := beq_false_of_ne hnid
+      simp [hne, hnin]
+  have hact := retireNodeIndex_activeNodes idx (nodes ++ [row]) edges claims row.nodeId
+  have hslotsEq :
+      tombstoneNodeRows idx.activeNodes (nodes ++ [row])
+          ((mapLookup idx.activeNodesById row.nodeId).getD []) =
+        tombstoneKeys idx.activeNodes
+          (nodeSlotKeysOf (nodes ++ [row]) (nodeByIdRows nodes row.nodeId)) := by
+    rw [hby']
+    exact htomb'
+  rw [hact, hslotsEq]
+  refine ⟨compact_preserves_wf _ _ hrepApp.wf, ?_, ?_⟩
+  · rw [compact_liveRows, ← hslotsEq]
+    exact hlive
+  · intro k
+    rw [compact_preserves_offset _ _ k hrepApp.wf, hrepApp.lookup, ← hrepApp.liveRows]
+    have hliveT :
+        (tombstoneKeys idx.activeNodes
+            (nodeSlotKeysOf (nodes ++ [row]) (nodeByIdRows nodes row.nodeId))).liveRows =
+          activeNodeRows (nodes ++ [row]) := by
+      rw [← hslotsEq]
+      exact hlive
+    rw [hliveT]
+
+theorem retireNodeIndex_byId_append (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (row : NodeRow) (nid : NodeId)
+    (hkind : row.kind = kRetired)
+    (hby : ∀ m, (mapLookup idx.activeNodesById m).getD [] = nodeByIdRows nodes m) :
+    (mapLookup (retireNodeIndex idx (nodes ++ [row]) edges claims row.nodeId).activeNodesById
+        nid).getD [] =
+      nodeByIdRows (nodes ++ [row]) nid := by
+  have hnew := nodeByIdRows_append_retired nodes row nid hkind
+  by_cases hid : nid = row.nodeId
+  · subst hid
+    have hself := retireNodeIndex_byId_self idx (nodes ++ [row]) edges claims row.nodeId
+    simp [hself, hnew]
+  · have hother := retireNodeIndex_byId_other idx (nodes ++ [row]) edges claims row.nodeId nid
+      hid
+    have hbeq : (nid == row.nodeId) = false := beq_false_of_ne hid
+    simp [hother, hby nid, hnew, hbeq]
+
 end GraphIndexSpec
