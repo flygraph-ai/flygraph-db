@@ -1,19 +1,12 @@
 #![forbid(unsafe_code)]
+#[path = "../../../tests/tempdir/mod.rs"]
+mod tempdir;
+
 use std::fs;
-use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use flygraph_db_graph::{EventId, GraphStore};
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{e:?}"))
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("flygraph-db-graph-{tag}-{nanos}"));
-    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    dir
-}
+use tempdir::temp_dir;
 
 fn populate(store: &mut GraphStore, n: u32) {
     store

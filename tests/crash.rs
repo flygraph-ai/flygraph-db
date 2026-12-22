@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#[path = "open_files/mod.rs"]
+mod open_files;
 #[allow(dead_code)]
 #[allow(clippy::cognitive_complexity)]
 mod oracle;
@@ -9,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use flygraph_db::{Durability, EventId, EventLog, LogError};
+use open_files::open_handles;
 use oracle::{Snapshot, encode_header, encode_snapshot};
 use tempdir::temp_dir;
 
@@ -266,18 +269,9 @@ fn assert_corrupt_load(dir: &Path) {
 }
 
 fn snapshot_fd_open(dir: &Path) -> bool {
-    let published = snapshot_file(dir);
-    let tmp = snapshot_tmp(dir);
-    let entries = fs::read_dir("/proc/self/fd").unwrap_or_else(|e| panic!("{e:?}"));
-    for entry in entries {
-        let entry = entry.unwrap_or_else(|e| panic!("{e:?}"));
-        if let Ok(target) = fs::read_link(entry.path())
-            && (target == published || target == tmp)
-        {
-            return true;
-        }
-    }
-    false
+    let mut paths = vec![snapshot_file(dir)];
+    paths.extend(Some(snapshot_tmp(dir)).filter(|tmp| tmp.exists()));
+    open_handles(&paths) > 0
 }
 
 #[test]
@@ -462,6 +456,9 @@ fn snapshot_open_fds_stay_constant() {
     log.append(1, b"a").unwrap_or_else(|e| panic!("{e:?}"));
     log.write_snapshot(EventId(1), b"a")
         .unwrap_or_else(|e| panic!("{e:?}"));
+    let probe = fs::File::open(snapshot_file(&dir)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(snapshot_fd_open(&dir));
+    drop(probe);
     assert!(!snapshot_fd_open(&dir));
     for _ in 0..16 {
         let snap = log

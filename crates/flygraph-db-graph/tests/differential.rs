@@ -3,13 +3,14 @@
 #[allow(clippy::cognitive_complexity)]
 #[path = "../../../tests/oracle/mod.rs"]
 mod oracle;
+#[path = "../../../tests/tempdir/mod.rs"]
+mod tempdir;
 
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use flygraph_db_graph::{GraphReader, GraphStore, WriteOp, encode_graph_op};
 use oracle::graph::{
@@ -18,16 +19,7 @@ use oracle::graph::{
 };
 use oracle::{Input, LogState, step_append_batch};
 use proptest::prelude::*;
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{e:?}"))
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("flygraph-db-graph-{tag}-{nanos}"));
-    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    dir
-}
+use tempdir::temp_dir;
 
 fn hex_encode(bytes: &[u8]) -> String {
     if bytes.is_empty() {

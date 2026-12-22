@@ -1,25 +1,19 @@
 #![forbid(unsafe_code)]
+#[path = "../../../tests/tempdir/mod.rs"]
+mod tempdir;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use flygraph_db::{EventId, EventLog};
 use flygraph_db_graph::{
     GraphReader, GraphStore, StoreError, encode_graph_state, implicit_genesis,
 };
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{e:?}"))
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("flygraph-db-graph-{tag}-{nanos}"));
-    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    dir
-}
+use tempdir::temp_dir;
 
 fn spawn_worker(test: &str, dir: &Path, role: &str) -> std::process::Child {
     let exe = env::current_exe().unwrap_or_else(|e| panic!("{e:?}"));

@@ -3,10 +3,11 @@
 #[allow(clippy::cognitive_complexity)]
 #[path = "../../../tests/oracle/mod.rs"]
 mod oracle;
+#[path = "../../../tests/tempdir/mod.rs"]
+mod tempdir;
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use flygraph_db::{EventId as LogEventId, EventLog};
 use flygraph_db_graph::{
@@ -20,16 +21,7 @@ use oracle::graph::{
     implicit_genesis,
 };
 use proptest::prelude::*;
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{e:?}"))
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("flygraph-db-graph-{tag}-{nanos}"));
-    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    dir
-}
+use tempdir::temp_dir;
 
 fn apply_store(store: &mut GraphStore, now: i64, op: &WriteOp) {
     let _ = match op {

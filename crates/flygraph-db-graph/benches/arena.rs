@@ -139,6 +139,7 @@ enum Op {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Engine {
     Fg(GraphStore),
     Core(CoreStore),
