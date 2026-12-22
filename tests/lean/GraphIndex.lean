@@ -17437,4 +17437,48 @@ theorem retireNodeIndex_changesAt (idx : GraphIndex) (nodes : List NodeRow)
         activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).2.2.2.2.2.2
   simp [hlease, hedge]
 
+theorem dropLeasesForNode_congr (idx idx' : GraphIndex) (claims : List ClaimRow) (nid : NodeId)
+    (hleases : idx'.liveLeases = idx.liveLeases)
+    (hby : idx'.leasesByNode = idx.leasesByNode) :
+    (dropLeasesForNode idx' claims nid).liveLeases =
+        (dropLeasesForNode idx claims nid).liveLeases ∧
+      (dropLeasesForNode idx' claims nid).leasesByNode =
+        (dropLeasesForNode idx claims nid).leasesByNode := by
+  simp [dropLeasesForNode, hleases, hby]
+
+theorem edgeFromRows_append_retired_touch (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : NodeRow) (nid : NodeId) (hkind : row.kind = kRetired) :
+    edgeFromRows (nodes ++ [row]) edges nid =
+      (edgeFromRows nodes edges nid).filter fun off => !(edgeTouchPred edges row.nodeId off) := by
+  have h := edgeFromRows_append_node_retired nodes edges row nid hkind
+  rw [h]
+  apply List.filter_congr
+  intro off hoff
+  have hact : off ∈ activeEdgeRows nodes edges := (List.mem_filter.mp hoff).1
+  have ⟨e, hget⟩ := activeEdgeRows_get nodes edges off hact
+  simp [edgeTouchPred, hget]
+
+theorem edgeToRows_append_retired_touch (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : NodeRow) (nid : NodeId) (hkind : row.kind = kRetired) :
+    edgeToRows (nodes ++ [row]) edges nid =
+      (edgeToRows nodes edges nid).filter fun off => !(edgeTouchPred edges row.nodeId off) := by
+  have h := edgeToRows_append_node_retired nodes edges row nid hkind
+  rw [h]
+  apply List.filter_congr
+  intro off hoff
+  have hact : off ∈ activeEdgeRows nodes edges := (List.mem_filter.mp hoff).1
+  have ⟨e, hget⟩ := activeEdgeRows_get nodes edges off hact
+  simp [edgeTouchPred, hget]
+
+theorem activeEdgeRows_append_retired_touch (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : NodeRow) (hkind : row.kind = kRetired) :
+    activeEdgeRows (nodes ++ [row]) edges =
+      (activeEdgeRows nodes edges).filter fun off => !(edgeTouchPred edges row.nodeId off) := by
+  have h := activeEdgeRows_append_node_retired nodes edges row hkind
+  rw [h]
+  apply List.filter_congr
+  intro off hoff
+  have ⟨e, hget⟩ := activeEdgeRows_get nodes edges off hoff
+  simp [edgeTouchPred, hget]
+
 end GraphIndexSpec
