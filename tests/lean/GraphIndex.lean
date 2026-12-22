@@ -19248,6 +19248,402 @@ theorem checkOp_transferClaim_agrees (s : RecState) (now : Timestamp) (oldCid : 
             · simp [hle, CheckAgrees, checkErrToStore]
             · simp [hle, CheckAgrees, hid]
 
+theorem edgeFirstFold_lookup (edges : List EdgeRow) (xs : List (EdgeRow × Nat))
+    (acc : List (EdgeId × Nat)) (eid : EdgeId)
+    (hzip : ∀ p ∈ xs, listGet? edges p.2 = some p.1) :
+    mapLookup
+        (xs.foldl
+          (fun acc p =>
+            if mapLookup acc p.1.edgeId = none then mapInsert acc p.1.edgeId p.2 else acc)
+          acc)
+        eid =
+      match mapLookup acc eid with
+      | some i => some i
+      | none => (xs.find? fun p => p.1.edgeId == eid).map (·.2) := by
+  induction xs generalizing acc with
+  | nil =>
+    cases h : mapLookup acc eid <;> simp [h]
+  | cons p rest ih =>
+    have hrest : ∀ q ∈ rest, listGet? edges q.2 = some q.1 :=
+      fun q hq => hzip q (List.mem_cons_of_mem p hq)
+    simp [List.foldl_cons]
+    by_cases hseen : mapLookup acc p.1.edgeId = none
+    · simp [hseen]
+      have ih' := ih (mapInsert acc p.1.edgeId p.2) hrest
+      rw [ih']
+      by_cases hid : p.1.edgeId = eid
+      · subst hid
+        simp [mapLookup_insert_eq, hseen]
+      · have hne : eid ≠ p.1.edgeId := Ne.symm hid
+        have hbeq : (p.1.edgeId == eid) = false := beq_false_of_ne hid
+        simp [mapLookup_insert_ne _ _ _ _ hne, hbeq]
+    · have hsome : ∃ i, mapLookup acc p.1.edgeId = some i := by
+        cases hl : mapLookup acc p.1.edgeId with
+        | none => exact (hseen hl).elim
+        | some i => exact ⟨i, rfl⟩
+      simp [hseen]
+      have ih' := ih acc hrest
+      rw [ih']
+      by_cases hid : p.1.edgeId = eid
+      · subst hid
+        rcases hsome with ⟨i, hi⟩
+        simp [hi]
+      · have hbeq : (p.1.edgeId == eid) = false := beq_false_of_ne hid
+        simp [hbeq]
+
+theorem rebuild_edgeFirst_represent (s : RecState) :
+    EdgeFirstRepresent (rebuildIndex s) s.edges := by
+  intro eid
+  have hmap : (rebuildIndex s).edgeFirst =
+      s.edges.zipIdx.foldl
+        (fun acc p =>
+          if mapLookup acc p.1.edgeId = none then mapInsert acc p.1.edgeId p.2 else acc)
+        [] := by
+    simp [rebuildIndex]
+  have hzip : ∀ p ∈ s.edges.zipIdx, listGet? s.edges p.2 = some p.1 :=
+    fun p hp => zipIdx_get_claim_edge s.edges p hp
+  have hlook := edgeFirstFold_lookup s.edges s.edges.zipIdx [] eid hzip
+  rw [hmap, hlook]
+  simp [mapLookup, edgeFirstOffset]
+
+theorem genesis_edgeFirst_represent (t0 : Timestamp) :
+    EdgeFirstRepresent (genesisIndexed t0).index (genesisIndexed t0).edges := by
+  simpa [genesisIndexed] using rebuild_edgeFirst_represent (genesisRec t0)
+
+theorem noteEvent_edgeFirst (idx : GraphIndex) (ev : EventRow) :
+    (noteEvent idx ev).edgeFirst = idx.edgeFirst := by
+  unfold noteEvent
+  cases mapLookup idx.changesAt ev.eventId <;> rfl
+
+theorem sealChanges_edgeFirst (s : RecState) :
+    (sealChanges s).edgeFirst = s.index.edgeFirst := by
+  unfold sealChanges
+  cases s.events.getLast? <;> rfl
+
+theorem noteVocab_edgeFirst (idx : GraphIndex) (row : VocabRow) :
+    (noteVocab idx row).edgeFirst = idx.edgeFirst := by
+  unfold noteVocab
+  cases row.action <;> rfl
+
+theorem bumpActiveNode_edgeFirst (idx : GraphIndex) (nodes : List NodeRow) (i : Nat) :
+    (bumpActiveNode idx nodes i).edgeFirst = idx.edgeFirst := by
+  unfold bumpActiveNode
+  cases listGet? nodes i <;> rfl
+
+theorem dropActiveEdge_edgeFirst (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId) :
+    (dropActiveEdge idx edges eid).edgeFirst = idx.edgeFirst := by
+  unfold dropActiveEdge
+  cases hoff : idx.activeEdges.offset eid with
+  | none =>
+    rfl
+  | some off =>
+    cases hget : listGet? edges off <;> simp [hoff, hget]
+
+theorem dropEdgesTouching_edgeFirst (idx : GraphIndex) (edges : List EdgeRow) (nid : NodeId) :
+    (dropEdgesTouching idx edges nid).edgeFirst = idx.edgeFirst := by
+  unfold dropEdgesTouching
+  generalize touchingEdgeIds idx edges nid = ids
+  induction ids generalizing idx with
+  | nil =>
+    rfl
+  | cons eid rest ih =>
+    simp [List.foldl_cons]
+    have hdrop := dropActiveEdge_edgeFirst idx edges eid
+    simpa [hdrop] using ih (dropActiveEdge idx edges eid)
+
+theorem retireNodeIndex_edgeFirst (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).edgeFirst = idx.edgeFirst := by
+  unfold retireNodeIndex
+  simp [dropLeasesForNode, dropEdgesTouching_edgeFirst]
+
+theorem noteNode_edgeFirst (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (claims : List ClaimRow) (i : Nat) :
+    (noteNode idx nodes edges claims i).edgeFirst = idx.edgeFirst := by
+  unfold noteNode
+  cases hg : listGet? nodes i with
+  | none =>
+    rfl
+  | some row =>
+    simp [hg]
+    by_cases hr : row.kind = kRetired
+    · rw [if_pos hr]
+      exact retireNodeIndex_edgeFirst _ nodes edges claims row.nodeId
+    · rw [if_neg hr]
+      by_cases hret : listContains idx.retiredNodes row.nodeId = true
+      · rw [if_pos hret]
+      · have hret' : listContains idx.retiredNodes row.nodeId = false := by
+          cases hc : listContains idx.retiredNodes row.nodeId <;> simp_all
+        rw [if_neg]
+        · exact bumpActiveNode_edgeFirst _ nodes i
+        · simp [hret']
+
+theorem noteClaim_edgeFirst (idx : GraphIndex) (claims : List ClaimRow) (i : Nat) :
+    (noteClaim idx claims i).edgeFirst = idx.edgeFirst := by
+  unfold noteClaim
+  cases hg : listGet? claims i with
+  | none =>
+    rfl
+  | some row =>
+    simp [hg]
+    split
+    · simp [dropLiveLease]
+    · split
+      · split <;> rfl
+      · split <;> rfl
+
+theorem bumpActiveEdge_edgeFirst (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) :
+    (bumpActiveEdge idx edges i).edgeFirst = idx.edgeFirst := by
+  unfold bumpActiveEdge
+  cases listGet? edges i <;> rfl
+
+theorem noteEdge_edgeFirst (idx : GraphIndex) (edges : List EdgeRow) (i : Nat)
+    (row : EdgeRow) (hget : listGet? edges i = some row) :
+    (noteEdge idx edges i).edgeFirst =
+      if mapLookup idx.edgeFirst row.edgeId = none then
+        mapInsert idx.edgeFirst row.edgeId i
+      else
+        idx.edgeFirst := by
+  unfold noteEdge
+  rw [hget]
+  dsimp
+  by_cases hr : row.kind = kRetired
+  · have hb : (row.kind == kRetired) = true := by simp [hr]
+    rw [if_pos]
+    · exact dropActiveEdge_edgeFirst _ edges row.edgeId
+    · simp [hb]
+  · have hb : (row.kind == kRetired) = false := beq_false_of_ne hr
+    rw [if_neg]
+    · by_cases hret : listContains idx.retiredEdges row.edgeId = true
+      · rw [if_pos hret]
+      · have hret' : listContains idx.retiredEdges row.edgeId = false := by
+          cases hc : listContains idx.retiredEdges row.edgeId <;> simp_all
+        rw [if_neg]
+        · by_cases ha :
+              (nodeActiveIdx
+                  { idx with
+                    edgeExists := setInsert idx.edgeExists row.edgeId
+                    edgeFirst :=
+                      if mapLookup idx.edgeFirst row.edgeId = none then
+                        mapInsert idx.edgeFirst row.edgeId i
+                      else
+                        idx.edgeFirst }
+                  row.srcNodeId &&
+                nodeActiveIdx
+                  { idx with
+                    edgeExists := setInsert idx.edgeExists row.edgeId
+                    edgeFirst :=
+                      if mapLookup idx.edgeFirst row.edgeId = none then
+                        mapInsert idx.edgeFirst row.edgeId i
+                      else
+                        idx.edgeFirst }
+                  row.dstNodeId) = true
+          · rw [if_pos ha, bumpActiveEdge_edgeFirst, dropActiveEdge_edgeFirst]
+          · have ha' :
+                (nodeActiveIdx
+                    { idx with
+                      edgeExists := setInsert idx.edgeExists row.edgeId
+                      edgeFirst :=
+                        if mapLookup idx.edgeFirst row.edgeId = none then
+                          mapInsert idx.edgeFirst row.edgeId i
+                        else
+                          idx.edgeFirst }
+                    row.srcNodeId &&
+                  nodeActiveIdx
+                    { idx with
+                      edgeExists := setInsert idx.edgeExists row.edgeId
+                      edgeFirst :=
+                        if mapLookup idx.edgeFirst row.edgeId = none then
+                          mapInsert idx.edgeFirst row.edgeId i
+                        else
+                          idx.edgeFirst }
+                    row.dstNodeId) = false := by
+              cases hc : nodeActiveIdx
+                    { idx with
+                      edgeExists := setInsert idx.edgeExists row.edgeId
+                      edgeFirst :=
+                        if mapLookup idx.edgeFirst row.edgeId = none then
+                          mapInsert idx.edgeFirst row.edgeId i
+                        else
+                          idx.edgeFirst }
+                    row.srcNodeId &&
+                  nodeActiveIdx
+                    { idx with
+                      edgeExists := setInsert idx.edgeExists row.edgeId
+                      edgeFirst :=
+                        if mapLookup idx.edgeFirst row.edgeId = none then
+                          mapInsert idx.edgeFirst row.edgeId i
+                        else
+                          idx.edgeFirst }
+                    row.dstNodeId <;> simp_all
+            rw [if_neg]
+            · simp [ha']
+        · simp [hret']
+    · simp [hb]
+
+theorem edgeFirstOffset_append (edges : List EdgeRow) (row : EdgeRow) (eid : EdgeId) :
+    edgeFirstOffset (edges ++ [row]) eid =
+      match edgeFirstOffset edges eid with
+      | some i => some i
+      | none => if row.edgeId == eid then some edges.length else none := by
+  unfold edgeFirstOffset
+  have hzip : (edges ++ [row]).zipIdx = edges.zipIdx ++ [(row, edges.length)] := by
+    simp [List.zipIdx_append]
+  rw [hzip, List.find?_append]
+  cases hf : edges.zipIdx.find? fun p => p.1.edgeId == eid with
+  | some p =>
+    simp [hf]
+  | none =>
+    simp [hf]
+
+theorem noteEdge_preserves_edgeFirst (idx : GraphIndex) (edges : List EdgeRow) (row : EdgeRow)
+    (hfirst : EdgeFirstRepresent idx edges) :
+    EdgeFirstRepresent (noteEdge idx (edges ++ [row]) edges.length) (edges ++ [row]) := by
+  intro eid
+  have hget : listGet? (edges ++ [row]) edges.length = some row := listGet?_append_last edges row
+  have hnote := noteEdge_edgeFirst idx (edges ++ [row]) edges.length row hget
+  rw [hnote, edgeFirstOffset_append]
+  cases hf : mapLookup idx.edgeFirst row.edgeId with
+  | none =>
+    simp [hf]
+    by_cases hid : row.edgeId = eid
+    · have hnone : edgeFirstOffset edges eid = none := by
+        have hlook := hfirst eid
+        rw [← hid] at hlook
+        have := hlook.symm.trans hf
+        simpa [hid] using this
+      rw [hid]
+      simp [mapLookup_insert_eq, hnone]
+    · have hne : eid ≠ row.edgeId := Ne.symm hid
+      have hbeq : (row.edgeId == eid) = false := beq_false_of_ne hid
+      rw [mapLookup_insert_ne _ _ _ _ hne]
+      cases hoff : edgeFirstOffset edges eid with
+      | none =>
+        have := hfirst eid
+        simp [hoff] at this
+        simp [hid, this]
+      | some i =>
+        have := hfirst eid
+        simp [hoff] at this
+        exact this
+  | some i =>
+    rw [if_neg]
+    · have hsome : edgeFirstOffset edges row.edgeId = some i := by
+        have := hfirst row.edgeId
+        simpa using this.symm.trans hf
+      by_cases hid : row.edgeId = eid
+      · rw [hid] at hsome
+        rw [hid, hsome]
+        have := hfirst eid
+        simpa [hsome] using this
+      · have hbeq : (row.edgeId == eid) = false := beq_false_of_ne hid
+        simp [hbeq]
+        cases hoff : edgeFirstOffset edges eid with
+        | none =>
+          have := hfirst eid
+          simp [hoff] at this
+          simp [hid, this]
+        | some j =>
+          have := hfirst eid
+          simp [hoff] at this
+          exact this
+    · simp [hf]
+
+theorem edgeFirstRepresent_congr (idx idx' : GraphIndex) (edges edges' : List EdgeRow)
+    (hidx : idx'.edgeFirst = idx.edgeFirst) (hedges : edges' = edges)
+    (h : EdgeFirstRepresent idx edges) : EdgeFirstRepresent idx' edges' := by
+  intro eid
+  simpa [hidx, hedges] using h eid
+
+theorem applyChecked_preserves_edgeFirst (s : RecState) (now : Timestamp) (op : WriteOp)
+    (hfirst : EdgeFirstRepresent s.index s.edges) :
+    EdgeFirstRepresent (applyChecked s (nextEventRec s now) op).index
+      (applyChecked s (nextEventRec s now) op).edges := by
+  let ev := nextEventRec s now
+  cases op with
+  | addKind k =>
+    refine edgeFirstRepresent_congr s.index _ s.edges _ ?_ ?_ hfirst
+    · simp [applyChecked, sealChanges_edgeFirst, noteVocab_edgeFirst, noteEvent_edgeFirst]
+    · simp [applyChecked]
+  | retireKind k =>
+    refine edgeFirstRepresent_congr s.index _ s.edges _ ?_ ?_ hfirst
+    · simp [applyChecked, sealChanges_edgeFirst, noteVocab_edgeFirst, noteEvent_edgeFirst]
+    · simp [applyChecked]
+  | recordNode nid k val =>
+    refine edgeFirstRepresent_congr s.index _ s.edges _ ?_ ?_ hfirst
+    · simp [applyChecked, sealChanges_edgeFirst, noteNode_edgeFirst, noteEvent_edgeFirst]
+    · simp [applyChecked]
+  | recordEdge eid src dst k =>
+    let row : EdgeRow :=
+      { eventId := ev.eventId, edgeId := eid, srcNodeId := src, dstNodeId := dst, kind := k }
+    have h1 : (noteEvent s.index ev).edgeFirst = s.index.edgeFirst := noteEvent_edgeFirst s.index ev
+    have hfirst' : EdgeFirstRepresent (noteEvent s.index ev) s.edges :=
+      edgeFirstRepresent_congr s.index (noteEvent s.index ev) s.edges s.edges h1 rfl hfirst
+    have hnote := noteEdge_preserves_edgeFirst (noteEvent s.index ev) s.edges row hfirst'
+    have hedges : (applyChecked s ev (.recordEdge eid src dst k)).edges = s.edges ++ [row] := by
+      simp [applyChecked, row]
+    have hidx :
+        (applyChecked s ev (.recordEdge eid src dst k)).index.edgeFirst =
+          (noteEdge (noteEvent s.index ev) (s.edges ++ [row]) s.edges.length).edgeFirst := by
+      simp [applyChecked, sealChanges_edgeFirst, row]
+    exact edgeFirstRepresent_congr _ _ _ _ hidx hedges hnote
+  | acquireClaim nid holder exp cid =>
+    refine edgeFirstRepresent_congr s.index _ s.edges _ ?_ ?_ hfirst
+    · simp [applyChecked, sealChanges_edgeFirst, noteClaim_edgeFirst, noteEvent_edgeFirst]
+    · simp [applyChecked]
+  | retireClaim cid =>
+    have hQev :
+        claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } cid =
+          claimLeaseQ s cid :=
+      claimLeaseQ_noteEvent s ev cid
+    cases hQ : claimLeaseQ s cid with
+    | none =>
+      have happ : applyChecked s ev (.retireClaim cid) =
+          { s with events := s.events ++ [ev], index := noteEvent s.index ev } := by
+        unfold applyChecked
+        simp [hQev, hQ]
+      rw [happ]
+      exact edgeFirstRepresent_congr s.index (noteEvent s.index ev) s.edges s.edges
+        (noteEvent_edgeFirst s.index ev) rfl hfirst
+    | some old =>
+      have happ :
+          (applyChecked s ev (.retireClaim cid)).index.edgeFirst = s.index.edgeFirst ∧
+            (applyChecked s ev (.retireClaim cid)).edges = s.edges := by
+        unfold applyChecked
+        simp [hQev, hQ, sealChanges_edgeFirst, noteClaim_edgeFirst, noteEvent_edgeFirst]
+      exact edgeFirstRepresent_congr s.index _ s.edges _ happ.1 happ.2 hfirst
+  | transferClaim oldCid newHolder newExp newCid =>
+    have hQev :
+        claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } oldCid =
+          claimLeaseQ s oldCid :=
+      claimLeaseQ_noteEvent s ev oldCid
+    cases hQ : claimLeaseQ s oldCid with
+    | none =>
+      have happ : applyChecked s ev (.transferClaim oldCid newHolder newExp newCid) =
+          { s with events := s.events ++ [ev], index := noteEvent s.index ev } := by
+        unfold applyChecked
+        simp [hQev, hQ]
+      rw [happ]
+      exact edgeFirstRepresent_congr s.index (noteEvent s.index ev) s.edges s.edges
+        (noteEvent_edgeFirst s.index ev) rfl hfirst
+    | some old =>
+      have happ :
+          (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.edgeFirst =
+              s.index.edgeFirst ∧
+            (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).edges = s.edges := by
+        unfold applyChecked
+        simp [hQev, hQ, sealChanges_edgeFirst, noteClaim_edgeFirst, noteEvent_edgeFirst]
+      exact edgeFirstRepresent_congr s.index _ s.edges _ happ.1 happ.2 hfirst
+
+theorem indexedTrace_edgeFirst (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    EdgeFirstRepresent s.index s.edges := by
+  induction h with
+  | genesis =>
+    exact genesis_edgeFirst_represent t0
+  | step ops s now op eid g' hs hstep ih =>
+    exact applyChecked_preserves_edgeFirst s now op ih
+
 theorem checkOp_agrees (s : RecState) (now : Timestamp) (op : WriteOp)
     (hreach : Reachable (toCore s)) (hrep : IndexRepresents s)
     (hfirst : EdgeFirstRepresent s.index s.edges) :
