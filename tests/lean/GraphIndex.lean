@@ -19367,14 +19367,14 @@ theorem noteNode_edgeFirst (idx : GraphIndex) (nodes : List NodeRow) (edges : Li
   | some row =>
     simp [hg]
     by_cases hr : row.kind = kRetired
-    · rw [if_pos hr]
+    · rw [ite_eq_left hr]
       exact retireNodeIndex_edgeFirst _ nodes edges claims row.nodeId
-    · rw [if_neg hr]
+    · rw [ite_eq_right hr]
       by_cases hret : listContains idx.retiredNodes row.nodeId = true
-      · rw [if_pos hret]
+      · rw [ite_eq_left hret]
       · have hret' : listContains idx.retiredNodes row.nodeId = false := by
           cases hc : listContains idx.retiredNodes row.nodeId <;> simp_all
-        rw [if_neg]
+        rw [ite_eq_right]
         · exact bumpActiveNode_edgeFirst _ nodes i
         · simp [hret']
 
@@ -19409,16 +19409,16 @@ theorem noteEdge_edgeFirst (idx : GraphIndex) (edges : List EdgeRow) (i : Nat)
   dsimp
   by_cases hr : row.kind = kRetired
   · have hb : (row.kind == kRetired) = true := by simp [hr]
-    rw [if_pos]
+    rw [ite_eq_left]
     · exact dropActiveEdge_edgeFirst _ edges row.edgeId
     · simp [hb]
   · have hb : (row.kind == kRetired) = false := beq_false_of_ne hr
-    rw [if_neg]
+    rw [ite_eq_right]
     · by_cases hret : listContains idx.retiredEdges row.edgeId = true
-      · rw [if_pos hret]
+      · rw [ite_eq_left hret]
       · have hret' : listContains idx.retiredEdges row.edgeId = false := by
           cases hc : listContains idx.retiredEdges row.edgeId <;> simp_all
-        rw [if_neg]
+        rw [ite_eq_right]
         · by_cases ha :
               (nodeActiveIdx
                   { idx with
@@ -19438,7 +19438,7 @@ theorem noteEdge_edgeFirst (idx : GraphIndex) (edges : List EdgeRow) (i : Nat)
                       else
                         idx.edgeFirst }
                   row.dstNodeId) = true
-          · rw [if_pos ha, bumpActiveEdge_edgeFirst, dropActiveEdge_edgeFirst]
+          · rw [ite_eq_left ha, bumpActiveEdge_edgeFirst, dropActiveEdge_edgeFirst]
           · have ha' :
                 (nodeActiveIdx
                     { idx with
@@ -19476,7 +19476,7 @@ theorem noteEdge_edgeFirst (idx : GraphIndex) (edges : List EdgeRow) (i : Nat)
                         else
                           idx.edgeFirst }
                     row.dstNodeId <;> simp_all
-            rw [if_neg]
+            rw [ite_eq_right]
             · simp [ha']
         · simp [hret']
     · simp [hb]
@@ -19527,7 +19527,7 @@ theorem noteEdge_preserves_edgeFirst (idx : GraphIndex) (edges : List EdgeRow) (
         simp [hoff] at this
         exact this
   | some i =>
-    rw [if_neg]
+    rw [ite_eq_right]
     · have hsome : edgeFirstOffset edges row.edgeId = some i := by
         have := hfirst row.edgeId
         simpa using this.symm.trans hf

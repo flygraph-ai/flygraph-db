@@ -330,10 +330,16 @@ fn assert_graph_index_decls() {
                 || trimmed.starts_with("private ")
                 || trimmed.starts_with("protected "))
         {
-            panic!("GraphIndex.lean:{}: declaration is not at column 0", idx + 1);
+            panic!(
+                "GraphIndex.lean:{}: declaration is not at column 0",
+                idx + 1
+            );
         }
         if line.starts_with("private ") || line.starts_with("protected ") {
-            panic!("GraphIndex.lean:{}: private or protected declaration", idx + 1);
+            panic!(
+                "GraphIndex.lean:{}: private or protected declaration",
+                idx + 1
+            );
         }
         let words: Vec<&str> = line
             .split(|c: char| !c.is_alphanumeric() && c != '_')
