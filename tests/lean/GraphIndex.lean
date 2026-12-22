@@ -10577,6 +10577,34 @@ theorem activeEdgeList_eq_core (s : RecState) (hreach : Reachable (toCore s)) :
     (activeEdges_nodup (toCore s) hnd) (activeEdgeList_mem_core s)
   simpa [toCore] using activeEdgeList_sublist s.nodes s.edges
 
+theorem liveRev_eq_reverse_liveRows {K : Type} (slots : LiveSlots K) :
+    slots.liveRev = slots.liveRows.reverse := by
+  simp [LiveSlots.liveRev, liveRevOf, LiveSlots.liveRows]
+
+theorem activeNodesQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) :
+    activeNodesQ s = (toCore s).activeNodes := by
+  have hslots := hrep.2.1.1
+  have hlive : s.index.activeNodes.liveRows = activeNodeRows s.nodes := hslots.liveRows
+  have hrev : s.index.activeNodes.liveRev = (activeNodeRows s.nodes).reverse := by
+    simp [liveRev_eq_reverse_liveRows, hlive]
+  have : activeNodesQ s = activeNodeList s.nodes := by
+    simp [activeNodesQ, liveNodesRevQ, activeNodeList, hrev]
+  rw [this]
+  exact activeNodeList_eq_core s hreach
+
+theorem activeEdgesQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) :
+    activeEdgesQ s = (toCore s).activeEdges := by
+  have hslots := hrep.2.1.2
+  have hlive : s.index.activeEdges.liveRows = activeEdgeRows s.nodes s.edges := hslots.liveRows
+  have hrev : s.index.activeEdges.liveRev = (activeEdgeRows s.nodes s.edges).reverse := by
+    simp [liveRev_eq_reverse_liveRows, hlive]
+  have : activeEdgesQ s = activeEdgeList s.nodes s.edges := by
+    simp [activeEdgesQ, liveEdgesRevQ, activeEdgeList, hrev]
+  rw [this]
+  exact activeEdgeList_eq_core s hreach
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
