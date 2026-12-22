@@ -19,6 +19,11 @@ use flygraph_db_graph::{
     Change, ClaimRow, EdgeRow, EventId, GraphReader, GraphStore, NodeRow, WriteOp, encode_graph_op,
 };
 
+#[path = "arena/sqlite_fullsync.rs"]
+mod sqlite_fullsync;
+
+use sqlite_fullsync::FullSyncStore;
+
 const DEFAULT_EVENTS: u64 = 10_000;
 const DEFAULT_SEGMENT_BYTES: u64 = 67_108_864;
 const DEFAULT_TAIL: u64 = 500;
@@ -79,6 +84,7 @@ struct Config {
 enum EngineKind {
     Fg,
     Core,
+    CoreFullSync,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,7 +143,12 @@ enum Op {
 
 enum Engine {
     Fg(GraphStore),
-    Core(CoreStore),
+    Core(CoreHandle),
+}
+
+enum CoreHandle {
+    Default(CoreStore),
+    FullSync(FullSyncStore),
 }
 
 struct Rng {
@@ -307,6 +318,7 @@ fn engine_tag(kind: EngineKind) -> &'static str {
     match kind {
         EngineKind::Fg => "fg",
         EngineKind::Core => "core",
+        EngineKind::CoreFullSync => "corefs",
     }
 }
 
@@ -380,6 +392,7 @@ fn main() {
     let fixture = run_w4(&cfg, &root, &mut report);
     run_w5(&cfg, &root, &mut report);
     run_w6(&cfg, &fixture, &mut report);
+    run_fullsync_durable(&cfg, &root, &mut report);
     print_scorecard(&report);
     if let Some(path) = &cfg.json {
         write_json(path, &cfg, &report);
@@ -551,12 +564,46 @@ fn comparison_label() -> &'static str {
     }
 }
 
+fn fullsync_comparison_label() -> &'static str {
+    if apple_os() {
+        "comparison=sqlite_fullfsync fullfsync=ON checkpoint_fullfsync=ON sqlite_sync=F_FULLFSYNC fg_sync=F_FULLFSYNC like_for_like=yes"
+    } else if env::consts::OS == "linux" {
+        "comparison=sqlite_fullfsync fullfsync=ON checkpoint_fullfsync=ON sqlite_sync=fdatasync fg_sync=fdatasync like_for_like=yes fullfsync_has_effect=no"
+    } else {
+        "comparison=sqlite_fullfsync"
+    }
+}
+
+fn fullfsync_platform_note() -> &'static str {
+    if env::consts::OS == "linux" {
+        "PRAGMA fullfsync has no effect on Linux."
+    } else if apple_os() {
+        "On macOS, PRAGMA fullfsync=ON makes SQLite use F_FULLFSYNC."
+    } else {
+        "PRAGMA fullfsync changes the sync call only on platforms that support F_FULLFSYNC."
+    }
+}
+
+fn sqlite_fullsync_method() -> &'static str {
+    if apple_os() {
+        "fcntl_F_FULLFSYNC"
+    } else if env::consts::OS == "linux" {
+        "fdatasync"
+    } else {
+        "platform_default"
+    }
+}
+
+fn like_for_like_durable_fullsync() -> bool {
+    apple_os() || env::consts::OS == "linux"
+}
+
 fn workload_note() -> &'static str {
     "PR #16 changed the generated operation sequence (swap_remove in World), so runs before and after it are not op-for-op identical"
 }
 
 fn like_for_like_note() -> &'static str {
-    "durable_single keeps the default SQLite result so earlier runs stay comparable. On macOS that default is PRAGMA fullfsync=OFF with fsync, which is not like-for-like with flygraph-db F_FULLFSYNC. A like-for-like SQLite PRAGMA fullfsync=ON row is omitted because flygraph-core 1.1.0 GraphStore keeps its rusqlite Connection private, sets synchronous=FULL, and exposes no pragma or connection API. On Linux both engines use fdatasync, so the default durable_single comparison is like-for-like at the sync syscall."
+    "durable_single keeps the default SQLite result so earlier runs stay comparable. On macOS that default is PRAGMA fullfsync=OFF with fsync, which is not like-for-like with flygraph-db F_FULLFSYNC. The harness also reports a second SQLite durable result with PRAGMA fullfsync=ON and PRAGMA checkpoint_fullfsync=ON. The harness reads those pragmas back and stops if they did not take effect. On macOS that second result uses F_FULLFSYNC, like flygraph-db. On Linux both engines use fdatasync, and PRAGMA fullfsync has no effect, so a Linux difference between the default SQLite result and the fullfsync SQLite result is not meaningful."
 }
 
 fn sync_disclosure() -> String {
@@ -570,6 +617,8 @@ fn sync_disclosure() -> String {
          cache; F_FULLFSYNC asks the drive to flush that cache. On Linux that SQLite default issues \
          fdatasync. Tier 1 durable_single is production defaults: flygraph-db-graph Durability::Full \
          vs flygraph-core 1.1.0 WAL+synchronous=FULL with SQLite default PRAGMA fullfsync=OFF. {like} \
+         Durable write workloads that time SQLite FULL commits also report a matching SQLite \
+         fullfsync result: W1 durable_single, W1 buffered_sync, W3 durable_single, and W5. {fs} \
          Tier 2 compares flygraph-db-graph buffered writes plus a final sync against the same default \
          SQLite FULL reference to show flush cost; GraphStore public open currently records through \
          EventLog Durability::Full and does not export set_durability/sync, so Tier 2 GraphStore \
@@ -577,6 +626,7 @@ fn sync_disclosure() -> String {
          writes through EventLog Durability::Buffered plus a final sync of identical encoded graph \
          ops. Tier 3 is open_in_memory on both engines. GraphStore also opens EventLog at the 64 MiB \
          default segment size; --segment-bytes is recorded in meta.",
+        fs = fullfsync_platform_note(),
         like = like_for_like_note()
     )
 }
@@ -585,6 +635,8 @@ fn print_banner(cfg: &Config) {
     println!("flygraph head-to-head arena");
     println!("{}", sync_disclosure());
     println!("{}", comparison_label());
+    println!("{}", fullsync_comparison_label());
+    println!("{}", fullfsync_platform_note());
     println!("{}", workload_note());
     println!(
         "events={} durable_events={} read_iters={} view_iters={} phase_timeout_secs={} segment_bytes={} tail_events={} workers={} seed={}",
@@ -1046,18 +1098,269 @@ fn logical_bytes(ops: &[Op]) -> u64 {
     ops.iter().map(op_payload_bytes).sum()
 }
 
+impl CoreHandle {
+    fn open_default(path: PathBuf) -> Result<Self, flygraph_core::StoreError> {
+        CoreStore::open(path).map(Self::Default)
+    }
+
+    fn open_default_in_memory() -> Result<Self, flygraph_core::StoreError> {
+        CoreStore::open_in_memory().map(Self::Default)
+    }
+
+    fn open_default_existing(path: PathBuf) -> Result<Self, flygraph_core::StoreError> {
+        CoreStore::open_existing(path).map(Self::Default)
+    }
+
+    fn open_fullsync(path: PathBuf) -> Result<Self, flygraph_core::StoreError> {
+        FullSyncStore::open(path).map(Self::FullSync)
+    }
+
+    fn open_fullsync_existing(path: PathBuf) -> Result<Self, flygraph_core::StoreError> {
+        FullSyncStore::open_existing(path).map(Self::FullSync)
+    }
+
+    fn add_kind(&mut self, now: i64, kind: &str) -> Result<CoreEventId, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.add_kind(now, kind),
+            Self::FullSync(store) => store.add_kind(now, kind),
+        }
+    }
+
+    fn record_node(
+        &mut self,
+        now: i64,
+        node_id: &str,
+        kind: &str,
+        value: Option<&str>,
+    ) -> Result<CoreEventId, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.record_node(now, node_id, kind, value),
+            Self::FullSync(store) => store.record_node(now, node_id, kind, value),
+        }
+    }
+
+    fn record_edge(
+        &mut self,
+        now: i64,
+        edge_id: &str,
+        src: &str,
+        dst: &str,
+        kind: &str,
+    ) -> Result<CoreEventId, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.record_edge(now, edge_id, src, dst, kind),
+            Self::FullSync(store) => store.record_edge(now, edge_id, src, dst, kind),
+        }
+    }
+
+    fn retire_node(
+        &mut self,
+        now: i64,
+        node_id: &str,
+    ) -> Result<CoreEventId, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.retire_node(now, node_id),
+            Self::FullSync(store) => store.retire_node(now, node_id),
+        }
+    }
+
+    fn acquire_claim(
+        &mut self,
+        now: i64,
+        node_id: &str,
+        holder: &str,
+        expires_at: i64,
+        claim_id: flygraph_core::Uuid,
+    ) -> Result<CoreEventId, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.acquire_claim(now, node_id, holder, expires_at, claim_id),
+            Self::FullSync(store) => {
+                store.acquire_claim(now, node_id, holder, expires_at, claim_id)
+            }
+        }
+    }
+
+    fn retire_claim(
+        &mut self,
+        now: i64,
+        claim_id: flygraph_core::Uuid,
+    ) -> Result<CoreEventId, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.retire_claim(now, claim_id),
+            Self::FullSync(store) => store.retire_claim(now, claim_id),
+        }
+    }
+
+    fn transfer_claim(
+        &mut self,
+        now: i64,
+        old_claim_id: flygraph_core::Uuid,
+        new_holder: &str,
+        new_expires_at: i64,
+        new_claim_id: flygraph_core::Uuid,
+    ) -> Result<CoreEventId, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => {
+                store.transfer_claim(now, old_claim_id, new_holder, new_expires_at, new_claim_id)
+            }
+            Self::FullSync(store) => {
+                store.transfer_claim(now, old_claim_id, new_holder, new_expires_at, new_claim_id)
+            }
+        }
+    }
+
+    fn vocabulary(&self) -> Result<flygraph_core::VocabState, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.vocabulary(),
+            Self::FullSync(store) => store.vocabulary(),
+        }
+    }
+
+    fn active_nodes(&self) -> Result<Vec<CoreNode>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.active_nodes(),
+            Self::FullSync(store) => store.active_nodes(),
+        }
+    }
+
+    fn active_edges(&self) -> Result<Vec<CoreEdge>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.active_edges(),
+            Self::FullSync(store) => store.active_edges(),
+        }
+    }
+
+    fn active_claims(&self, now: i64) -> Result<Vec<CoreClaim>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.active_claims(now),
+            Self::FullSync(store) => store.active_claims(now),
+        }
+    }
+
+    fn last_recorded_at(&self) -> Result<i64, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.last_recorded_at(),
+            Self::FullSync(store) => store.last_recorded_at(),
+        }
+    }
+
+    fn active_node(&self, node_id: &str) -> Result<Vec<CoreNode>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.active_node(node_id),
+            Self::FullSync(store) => store.active_node(node_id),
+        }
+    }
+
+    fn active_edge(&self, edge_id: &str) -> Result<Option<CoreEdge>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.active_edge(edge_id),
+            Self::FullSync(store) => store.active_edge(edge_id),
+        }
+    }
+
+    fn active_lease(
+        &self,
+        node_id: &str,
+        now: i64,
+    ) -> Result<Option<CoreClaim>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.active_lease(node_id, now),
+            Self::FullSync(store) => store.active_lease(node_id, now),
+        }
+    }
+
+    fn nodes_by_kinds(
+        &self,
+        all_of: &[&str],
+        none_of: &[&str],
+        limit: u32,
+    ) -> Result<Vec<CoreNode>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.nodes_by_kinds(all_of, none_of, limit),
+            Self::FullSync(store) => store.nodes_by_kinds(all_of, none_of, limit),
+        }
+    }
+
+    fn unclaimed_nodes(
+        &self,
+        all_of: &[&str],
+        none_of: &[&str],
+        now: i64,
+        limit: u32,
+    ) -> Result<Vec<CoreNode>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.unclaimed_nodes(all_of, none_of, now, limit),
+            Self::FullSync(store) => store.unclaimed_nodes(all_of, none_of, now, limit),
+        }
+    }
+
+    fn edges_from(&self, node_id: &str) -> Result<Vec<CoreEdge>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.edges_from(node_id),
+            Self::FullSync(store) => store.edges_from(node_id),
+        }
+    }
+
+    fn edges_to(&self, node_id: &str) -> Result<Vec<CoreEdge>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.edges_to(node_id),
+            Self::FullSync(store) => store.edges_to(node_id),
+        }
+    }
+
+    fn node_history(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<flygraph_core::Recorded<CoreNode>>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.node_history(node_id),
+            Self::FullSync(store) => store.node_history(node_id),
+        }
+    }
+
+    fn claim_history(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<flygraph_core::Recorded<CoreClaim>>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.claim_history(node_id),
+            Self::FullSync(store) => store.claim_history(node_id),
+        }
+    }
+
+    fn events_after(
+        &self,
+        after: CoreEventId,
+        limit: u32,
+    ) -> Result<Vec<flygraph_core::Recorded<CoreChange>>, flygraph_core::StoreError> {
+        match self {
+            Self::Default(store) => store.events_after(after, limit),
+            Self::FullSync(store) => store.events_after(after, limit),
+        }
+    }
+}
+
 impl Engine {
     fn open(kind: EngineKind, tier: Tier, paths: &Paths) -> Self {
         match (kind, tier) {
             (EngineKind::Fg, Tier::InMemory) => Engine::Fg(must(GraphStore::open_in_memory())),
-            (EngineKind::Core, Tier::InMemory) => Engine::Core(must(CoreStore::open_in_memory())),
+            (EngineKind::Core, Tier::InMemory) => {
+                Engine::Core(must(CoreHandle::open_default_in_memory()))
+            }
+            (EngineKind::CoreFullSync, Tier::InMemory) => Engine::Core(must(
+                FullSyncStore::open_in_memory().map(CoreHandle::FullSync),
+            )),
             (EngineKind::Fg, _) => {
                 must(fs::create_dir_all(&paths.fg));
                 Engine::Fg(must(GraphStore::open(&paths.fg)))
             }
             (EngineKind::Core, _) => {
                 must(fs::create_dir_all(&paths.core));
-                Engine::Core(must(CoreStore::open(paths.core.join("graph.db"))))
+                Engine::Core(must(CoreHandle::open_default(paths.core.join("graph.db"))))
+            }
+            (EngineKind::CoreFullSync, _) => {
+                must(fs::create_dir_all(&paths.core));
+                Engine::Core(must(CoreHandle::open_fullsync(paths.core.join("graph.db"))))
             }
         }
     }
@@ -1065,9 +1368,12 @@ impl Engine {
     fn open_existing(kind: EngineKind, paths: &Paths) -> Self {
         match kind {
             EngineKind::Fg => Engine::Fg(must(GraphStore::open_existing(&paths.fg))),
-            EngineKind::Core => {
-                Engine::Core(must(CoreStore::open_existing(paths.core.join("graph.db"))))
-            }
+            EngineKind::Core => Engine::Core(must(CoreHandle::open_default_existing(
+                paths.core.join("graph.db"),
+            ))),
+            EngineKind::CoreFullSync => Engine::Core(must(CoreHandle::open_fullsync_existing(
+                paths.core.join("graph.db"),
+            ))),
         }
     }
 
@@ -1143,7 +1449,7 @@ fn apply_fg(store: &mut GraphStore, op: &Op) -> Result<i64, String> {
     result.map(|id| id.0).map_err(|err| err.to_string())
 }
 
-fn apply_core(store: &mut CoreStore, op: &Op) -> Result<i64, String> {
+fn apply_core(store: &mut CoreHandle, op: &Op) -> Result<i64, String> {
     let result = match op {
         Op::AddKind { now, kind } => store.add_kind(*now, kind),
         Op::RecordNode {
@@ -1395,7 +1701,7 @@ fn observe_fg(store: &mut GraphStore, now: i64) -> Vec<String> {
     lines
 }
 
-fn observe_core(store: &CoreStore, now: i64) -> Vec<String> {
+fn observe_core(store: &CoreHandle, now: i64) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!("clock {}", must(store.last_recorded_at())));
     let vocab = must(store.vocabulary());
@@ -1586,7 +1892,7 @@ fn push_fg_queries(store: &mut GraphStore, now: i64, lines: &mut Vec<String>) {
     push_fg_events(store, lines);
 }
 
-fn push_core_queries(store: &CoreStore, now: i64, lines: &mut Vec<String>) {
+fn push_core_queries(store: &CoreHandle, now: i64, lines: &mut Vec<String>) {
     let (nids, eids) = {
         let nodes = must(store.active_nodes());
         let edges = must(store.active_edges());
@@ -1733,7 +2039,7 @@ fn push_fg_node_queries(store: &mut GraphStore, nid: &str, now: i64, lines: &mut
     }
 }
 
-fn push_core_node_queries(store: &CoreStore, nid: &str, now: i64, lines: &mut Vec<String>) {
+fn push_core_node_queries(store: &CoreHandle, nid: &str, now: i64, lines: &mut Vec<String>) {
     push_core_nodes_named(
         lines,
         &format!("active_node {nid}"),
@@ -1802,7 +2108,7 @@ fn push_fg_events(store: &mut GraphStore, lines: &mut Vec<String>) {
     }
 }
 
-fn push_core_events(store: &CoreStore, lines: &mut Vec<String>) {
+fn push_core_events(store: &CoreHandle, lines: &mut Vec<String>) {
     for rec in must(store.events_after(CoreEventId(0), u32::MAX)) {
         lines.push(format!(
             "event {} {} {}",
@@ -2042,21 +2348,17 @@ fn abba_writes(
     root: &Path,
     ops: &[Op],
     tag: &str,
+    core_kind: EngineKind,
 ) -> (Sample, Sample, Paths, Paths) {
     let warm_n = warmup_count(cfg.events) as usize;
     let warm = &ops[..ops.len().min(warm_n + KIND_COUNT)];
     progress(&format!("{tag} warmup fg"));
     warmup_engine(EngineKind::Fg, tier, root, &format!("{tag}-wfg"), warm);
     progress(&format!("{tag} warmup core"));
-    warmup_engine(EngineKind::Core, tier, root, &format!("{tag}-wcore"), warm);
+    warmup_engine(core_kind, tier, root, &format!("{tag}-wcore"), warm);
     let mut fg_parts = Vec::new();
     let mut core_parts = Vec::new();
-    let order = [
-        EngineKind::Fg,
-        EngineKind::Core,
-        EngineKind::Core,
-        EngineKind::Fg,
-    ];
+    let order = [EngineKind::Fg, core_kind, core_kind, EngineKind::Fg];
     let mut last_fg = pair_paths(root, &format!("{tag}-fg-last"));
     let mut last_core = pair_paths(root, &format!("{tag}-core-last"));
     for (round, kind) in order.iter().enumerate() {
@@ -2074,7 +2376,7 @@ fn abba_writes(
                 fg_parts.push(sample);
                 last_fg = paths;
             }
-            EngineKind::Core => {
+            EngineKind::Core | EngineKind::CoreFullSync => {
                 core_parts.push(sample);
                 last_core = paths;
             }
@@ -2142,31 +2444,48 @@ fn run_w1(cfg: &Config, root: &Path, report: &mut Report) {
             tier_name(tier),
             ops.len().saturating_sub(KIND_COUNT)
         ));
-        run_w1_tier(cfg, root, report, ops, tier);
+        run_w1_tier(
+            cfg,
+            root,
+            report,
+            ops,
+            tier,
+            EngineKind::Core,
+            tier_name(tier),
+        );
         progress(&format!("W1/{} done", tier_name(tier)));
     }
     progress("W1 done");
 }
 
-fn run_w1_tier(cfg: &Config, root: &Path, report: &mut Report, ops: &[Op], tier: Tier) {
-    let tag = format!("w1-{}", tier_name(tier));
-    let (fg_sample, core_sample, fg_paths, core_paths) = abba_writes(cfg, tier, root, ops, &tag);
+fn run_w1_tier(
+    cfg: &Config,
+    root: &Path,
+    report: &mut Report,
+    ops: &[Op],
+    tier: Tier,
+    core_kind: EngineKind,
+    tier_label: &str,
+) {
+    let tag = format!("w1-{tier_label}");
+    let (fg_sample, core_sample, fg_paths, core_paths) =
+        abba_writes(cfg, tier, root, ops, &tag, core_kind);
     let timed_out = fg_sample.timed_out || core_sample.timed_out;
     let parity = if timed_out {
         skip_parity()
     } else {
         let mut fg = Engine::open_existing_or_memory(EngineKind::Fg, tier, &fg_paths, ops);
-        let mut core = Engine::open_existing_or_memory(EngineKind::Core, tier, &core_paths, ops);
+        let mut core = Engine::open_existing_or_memory(core_kind, tier, &core_paths, ops);
         check_parity(&mut fg, &mut core)
     };
     let fg_stats = stats_of(&fg_sample);
     let core_stats = stats_of(&core_sample);
     report.rows.push(Row {
         workload: "W1".into(),
-        tier: tier_name(tier).into(),
+        tier: tier_label.into(),
         speedup: speedup(&fg_stats, &core_stats),
         fg_disk: disk_for(tier, &fg_paths, EngineKind::Fg),
-        core_disk: disk_for(tier, &core_paths, EngineKind::Core),
+        core_disk: disk_for(tier, &core_paths, core_kind),
         extra: extra_timeout_ops(
             format!("p99.9 fg={} core={}", fg_stats.p999, core_stats.p999),
             timed_out,
@@ -2195,7 +2514,7 @@ fn disk_for(tier: Tier, paths: &Paths, kind: EngineKind) -> u64 {
     }
     match kind {
         EngineKind::Fg => dir_bytes(&paths.fg),
-        EngineKind::Core => sqlite_bytes(&paths.core),
+        EngineKind::Core | EngineKind::CoreFullSync => sqlite_bytes(&paths.core),
     }
 }
 
@@ -2312,7 +2631,7 @@ fn abba_reads(group: &mut W2Group<'_>) -> (ReadPass, ReadPass) {
         progress(&format!("{label} ..."));
         let pass = match kind {
             EngineKind::Fg => time_reads(group.fg, group.cfg, group.iters, group.queries, &label),
-            EngineKind::Core => {
+            EngineKind::Core | EngineKind::CoreFullSync => {
                 time_reads(group.core, group.cfg, group.iters, group.queries, &label)
             }
         };
@@ -2329,7 +2648,7 @@ fn abba_reads(group: &mut W2Group<'_>) -> (ReadPass, ReadPass) {
                 fg_means.add_from(&pass.means, EngineKind::Fg);
                 fg_parts.push(pass.sample);
             }
-            EngineKind::Core => {
+            EngineKind::Core | EngineKind::CoreFullSync => {
                 core_means.add_from(&pass.means, EngineKind::Core);
                 core_parts.push(pass.sample);
             }
@@ -2365,7 +2684,7 @@ impl QueryMeans {
                 self.fg_ns[idx] = self.fg_ns[idx].saturating_add(ns);
                 self.fg_n[idx] = self.fg_n[idx].saturating_add(1);
             }
-            EngineKind::Core => {
+            EngineKind::Core | EngineKind::CoreFullSync => {
                 self.core_ns[idx] = self.core_ns[idx].saturating_add(ns);
                 self.core_n[idx] = self.core_n[idx].saturating_add(1);
             }
@@ -2379,7 +2698,7 @@ impl QueryMeans {
                     self.fg_ns[i] = self.fg_ns[i].saturating_add(other.fg_ns[i]);
                     self.fg_n[i] = self.fg_n[i].saturating_add(other.fg_n[i]);
                 }
-                EngineKind::Core => {
+                EngineKind::Core | EngineKind::CoreFullSync => {
                     self.core_ns[i] = self.core_ns[i].saturating_add(other.core_ns[i]);
                     self.core_n[i] = self.core_n[i].saturating_add(other.core_n[i]);
                 }
@@ -2390,7 +2709,7 @@ impl QueryMeans {
     fn mean_ms(&self, kind: EngineKind, idx: usize) -> f64 {
         let (total, n) = match kind {
             EngineKind::Fg => (self.fg_ns[idx], self.fg_n[idx]),
-            EngineKind::Core => (self.core_ns[idx], self.core_n[idx]),
+            EngineKind::Core | EngineKind::CoreFullSync => (self.core_ns[idx], self.core_n[idx]),
         };
         if n == 0 {
             0.0
@@ -2560,7 +2879,7 @@ fn read_fg_named(store: &mut GraphStore, now: i64, nid: &str, eid: &str, name: &
     }
 }
 
-fn read_core_named(store: &CoreStore, now: i64, nid: &str, eid: &str, name: &str) {
+fn read_core_named(store: &CoreHandle, now: i64, nid: &str, eid: &str, name: &str) {
     match name {
         "last_recorded_at" => {
             black_box(must(store.last_recorded_at()));
@@ -2616,7 +2935,15 @@ fn run_w3(cfg: &Config, root: &Path, report: &mut Report) {
     let seed_stream = timed_generate("W3", cfg.seed ^ 3, cfg.events.min(1_000));
     for tier in [Tier::DurableSingle, Tier::InMemory] {
         progress(&format!("W3/{} start", tier_name(tier)));
-        run_w3_tier(cfg, root, report, &seed_stream, tier);
+        run_w3_tier(
+            cfg,
+            root,
+            report,
+            &seed_stream,
+            tier,
+            EngineKind::Core,
+            tier_name(tier),
+        );
         progress(&format!("W3/{} done", tier_name(tier)));
     }
     progress("W3 done");
@@ -2626,26 +2953,28 @@ fn w3_loops(tier: Tier) -> u64 {
     if tier == Tier::InMemory { 200 } else { 50 }
 }
 
-fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], tier: Tier) {
+fn run_w3_tier(
+    cfg: &Config,
+    root: &Path,
+    report: &mut Report,
+    seed_ops: &[Op],
+    tier: Tier,
+    core_kind: EngineKind,
+    tier_label: &str,
+) {
     let loops = w3_loops(tier);
     let nodes = seeded_node_ids(seed_ops);
     let mut fg_parts = Vec::new();
     let mut core_parts = Vec::new();
-    let mut last_fg = pair_paths(root, &format!("w3-fg-last-{}", tier_name(tier)));
-    let mut last_core = pair_paths(root, &format!("w3-core-last-{}", tier_name(tier)));
-    for (round, kind) in [
-        EngineKind::Fg,
-        EngineKind::Core,
-        EngineKind::Core,
-        EngineKind::Fg,
-    ]
-    .into_iter()
-    .enumerate()
+    let mut last_fg = pair_paths(root, &format!("w3-fg-last-{tier_label}"));
+    let mut last_core = pair_paths(root, &format!("w3-core-last-{tier_label}"));
+    for (round, kind) in [EngineKind::Fg, core_kind, core_kind, EngineKind::Fg]
+        .into_iter()
+        .enumerate()
     {
-        let paths = pair_paths(root, &format!("w3-{}-r{round}", tier_name(tier)));
+        let paths = pair_paths(root, &format!("w3-{tier_label}-r{round}"));
         let label = format!(
-            "W3/{} pass {}/4 ({})",
-            tier_name(tier),
+            "W3/{tier_label} pass {}/4 ({})",
             round + 1,
             engine_tag(kind)
         );
@@ -2663,7 +2992,7 @@ fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], 
                 fg_parts.push(sample);
                 last_fg = paths;
             }
-            EngineKind::Core => {
+            EngineKind::Core | EngineKind::CoreFullSync => {
                 core_parts.push(sample);
                 last_core = paths;
             }
@@ -2676,25 +3005,17 @@ fn run_w3_tier(cfg: &Config, root: &Path, report: &mut Report, seed_ops: &[Op], 
         skip_parity()
     } else {
         let mut fg = reopen_w3(EngineKind::Fg, tier, &last_fg, seed_ops, loops, cfg, &nodes);
-        let mut core = reopen_w3(
-            EngineKind::Core,
-            tier,
-            &last_core,
-            seed_ops,
-            loops,
-            cfg,
-            &nodes,
-        );
+        let mut core = reopen_w3(core_kind, tier, &last_core, seed_ops, loops, cfg, &nodes);
         check_parity(&mut fg, &mut core)
     };
     let fg_stats = stats_of(&fg_merged);
     let core_stats = stats_of(&core_merged);
     report.rows.push(Row {
         workload: "W3".into(),
-        tier: tier_name(tier).into(),
+        tier: tier_label.into(),
         speedup: speedup(&fg_stats, &core_stats),
         fg_disk: disk_for(tier, &last_fg, EngineKind::Fg),
-        core_disk: disk_for(tier, &last_core, EngineKind::Core),
+        core_disk: disk_for(tier, &last_core, core_kind),
         extra: extra_timeout_ops("loops/s".into(), timed_out, fg_merged.ops, core_merged.ops),
         fg: fg_stats,
         core: core_stats,
@@ -2919,7 +3240,9 @@ fn abba_opens(
         progress(&format!("{label} ..."));
         let sample = match kind {
             EngineKind::Fg => time_opens(cfg, EngineKind::Fg, fg_paths, iters, &label),
-            EngineKind::Core => time_opens(cfg, EngineKind::Core, core_paths, iters, &label),
+            EngineKind::Core | EngineKind::CoreFullSync => {
+                time_opens(cfg, kind, core_paths, iters, &label)
+            }
         };
         progress(&format!(
             "{label} done in {} ms{}",
@@ -2928,7 +3251,7 @@ fn abba_opens(
         ));
         match kind {
             EngineKind::Fg => fg_parts.push(sample),
-            EngineKind::Core => core_parts.push(sample),
+            EngineKind::Core | EngineKind::CoreFullSync => core_parts.push(sample),
         }
     }
     (merge_samples(&fg_parts), merge_samples(&core_parts))
@@ -3017,6 +3340,17 @@ fn w5_counts(workers: u64) -> (u64, u64) {
 }
 
 fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
+    run_w5_kind(cfg, root, report, EngineKind::Core, "durable_single", "w5");
+}
+
+fn run_w5_kind(
+    cfg: &Config,
+    root: &Path,
+    report: &mut Report,
+    core_kind: EngineKind,
+    tier_label: &str,
+    tag: &str,
+) {
     progress("W5 start");
     let (writers, readers) = w5_counts(cfg.workers);
     let ops_each = (cfg.durable_events / writers).max(1);
@@ -3024,22 +3358,17 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
     let mut core_writer_parts = Vec::new();
     let mut fg_reader_parts = Vec::new();
     let mut core_reader_parts = Vec::new();
-    let mut last_fg = pair_paths(root, "w5-fg-last");
-    let mut last_core = pair_paths(root, "w5-core-last");
+    let mut last_fg = pair_paths(root, &format!("{tag}-fg-last"));
+    let mut last_core = pair_paths(root, &format!("{tag}-core-last"));
     let mut fg_retries = 0;
     let mut core_retries = 0;
     let mut fg_errors = 0;
     let mut core_errors = 0;
-    for (round, kind) in [
-        EngineKind::Fg,
-        EngineKind::Core,
-        EngineKind::Core,
-        EngineKind::Fg,
-    ]
-    .into_iter()
-    .enumerate()
+    for (round, kind) in [EngineKind::Fg, core_kind, core_kind, EngineKind::Fg]
+        .into_iter()
+        .enumerate()
     {
-        let paths = pair_paths(root, &format!("w5-r{round}"));
+        let paths = pair_paths(root, &format!("{tag}-r{round}"));
         let label = format!("W5 pass {}/4 ({})", round + 1, engine_tag(kind));
         progress(&format!("{label} ..."));
         seed_w5(kind, &paths);
@@ -3057,7 +3386,7 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
                 fg_errors += result.errors;
                 last_fg = paths;
             }
-            EngineKind::Core => {
+            EngineKind::Core | EngineKind::CoreFullSync => {
                 core_writer_parts.push(result.writer);
                 core_reader_parts.push(result.reader);
                 core_retries += result.retries;
@@ -3082,6 +3411,7 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
             ops_each,
             fg_errors,
             core_errors,
+            core_kind,
         )
     };
     let reader_parity = if writer_timed_out || reader_timed_out {
@@ -3095,7 +3425,7 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
     let core_reader = stats_of(&core_readers);
     report.rows.push(Row {
         workload: "W5".into(),
-        tier: "durable_single".into(),
+        tier: tier_label.into(),
         speedup: speedup(&fg_stats, &core_stats),
         fg_disk: dir_bytes(&last_fg.fg),
         core_disk: sqlite_bytes(&last_core.core),
@@ -3114,7 +3444,7 @@ fn run_w5(cfg: &Config, root: &Path, report: &mut Report) {
     });
     report.rows.push(Row {
         workload: "W5-readers".into(),
-        tier: "durable_single".into(),
+        tier: tier_label.into(),
         speedup: speedup(&fg_reader, &core_reader),
         fg_disk: dir_bytes(&last_fg.fg),
         core_disk: sqlite_bytes(&last_core.core),
@@ -3146,13 +3476,14 @@ fn w5_parity(
     ops_each: u64,
     fg_errors: u64,
     core_errors: u64,
+    core_kind: EngineKind,
 ) -> Parity {
     let expected_ids = expected_w5_nodes(writers, ops_each);
     let fg_ids = reopen_node_ids(EngineKind::Fg, last_fg);
-    let core_ids = reopen_node_ids(EngineKind::Core, last_core);
+    let core_ids = reopen_node_ids(core_kind, last_core);
     let expected_events = 2 + writers * ops_each;
     let fg_events = reopen_events(EngineKind::Fg, last_fg);
-    let core_events = reopen_events(EngineKind::Core, last_core);
+    let core_events = reopen_events(core_kind, last_core);
     let ok = fg_ids == expected_ids
         && core_ids == expected_ids
         && fg_events == expected_events
@@ -3187,11 +3518,12 @@ fn run_w5_engine(
 ) -> MpResult {
     let dir = match kind {
         EngineKind::Fg => paths.fg.clone(),
-        EngineKind::Core => paths.core.clone(),
+        EngineKind::Core | EngineKind::CoreFullSync => paths.core.clone(),
     };
     let engine = match kind {
         EngineKind::Fg => "fg",
         EngineKind::Core => "core",
+        EngineKind::CoreFullSync => "corefs",
     };
     let mut writers_h = Vec::new();
     let mut readers_h = Vec::new();
@@ -3426,7 +3758,7 @@ fn field_u64(line: &str, key: &str) -> u64 {
     0
 }
 
-fn core_last_event(store: &CoreStore) -> u64 {
+fn core_last_event(store: &CoreHandle) -> u64 {
     must(store.events_after(CoreEventId(0), u32::MAX))
         .iter()
         .map(|rec| rec.event_id.0 as u64)
@@ -3538,7 +3870,9 @@ fn write_with_retry(engine: &mut Engine, op: &Op, retries: &mut u64, errors: &mu
 
 fn open_worker_engine(cfg: &Config) -> Engine {
     if cfg.engine == "core" {
-        Engine::Core(must(CoreStore::open(cfg.dir.join("graph.db"))))
+        Engine::Core(must(CoreHandle::open_default(cfg.dir.join("graph.db"))))
+    } else if cfg.engine == "corefs" {
+        Engine::Core(must(CoreHandle::open_fullsync(cfg.dir.join("graph.db"))))
     } else {
         Engine::Fg(must(GraphStore::open(&cfg.dir)))
     }
@@ -3550,7 +3884,10 @@ fn worker_reader(cfg: &Config) {
     let mut retries = 0u64;
     let mut errors = 0u64;
     let (seen, timed_out) = if cfg.engine == "core" {
-        let store = must(CoreStore::open_existing(cfg.dir.join("graph.db")));
+        let store = must(CoreHandle::open_default_existing(cfg.dir.join("graph.db")));
+        reader_loop_core(&store, &cfg.dir, &mut errors, cfg)
+    } else if cfg.engine == "corefs" {
+        let store = must(CoreHandle::open_fullsync_existing(cfg.dir.join("graph.db")));
         reader_loop_core(&store, &cfg.dir, &mut errors, cfg)
     } else {
         let mut reader = must(GraphReader::open_dir(&cfg.dir));
@@ -3598,7 +3935,7 @@ fn reader_loop_fg(
     (seen, false)
 }
 
-fn reader_loop_core(store: &CoreStore, dir: &Path, errors: &mut u64, cfg: &Config) -> (u64, bool) {
+fn reader_loop_core(store: &CoreHandle, dir: &Path, errors: &mut u64, cfg: &Config) -> (u64, bool) {
     let mut seen = 0;
     let deadline = phase_deadline(cfg);
     for _ in 0..10_000 {
@@ -3655,9 +3992,72 @@ fn run_w6(cfg: &Config, fixture: &Fixture, report: &mut Report) {
     progress("W6 done");
 }
 
+fn run_fullsync_durable(cfg: &Config, root: &Path, report: &mut Report) {
+    progress("fullsync durable start");
+    let full_ops = timed_generate("W1", cfg.seed, cfg.events);
+    let durable_ops = timed_generate("W1-durable", cfg.seed, cfg.durable_events);
+    progress(&format!(
+        "W1/durable_single_fullsync start events={}",
+        durable_ops.len().saturating_sub(KIND_COUNT)
+    ));
+    run_w1_tier(
+        cfg,
+        root,
+        report,
+        durable_ops.as_slice(),
+        Tier::DurableSingle,
+        EngineKind::CoreFullSync,
+        "durable_single_fullsync",
+    );
+    progress("W1/durable_single_fullsync done");
+    progress(&format!(
+        "W1/buffered_sync_fullsync start events={}",
+        full_ops.len().saturating_sub(KIND_COUNT)
+    ));
+    run_w1_tier(
+        cfg,
+        root,
+        report,
+        full_ops.as_slice(),
+        Tier::BufferedSync,
+        EngineKind::CoreFullSync,
+        "buffered_sync_fullsync",
+    );
+    progress("W1/buffered_sync_fullsync done");
+    let seed_stream = timed_generate("W3", cfg.seed ^ 3, cfg.events.min(1_000));
+    progress("W3/durable_single_fullsync start");
+    run_w3_tier(
+        cfg,
+        root,
+        report,
+        &seed_stream,
+        Tier::DurableSingle,
+        EngineKind::CoreFullSync,
+        "durable_single_fullsync",
+    );
+    progress("W3/durable_single_fullsync done");
+    run_w5_kind(
+        cfg,
+        root,
+        report,
+        EngineKind::CoreFullSync,
+        "durable_single_fullsync",
+        "w5fs",
+    );
+    progress("fullsync durable done");
+}
+
+fn core_engine_name(row: &Row) -> &'static str {
+    if row.tier.ends_with("_fullsync") {
+        "flygraph-core-fullsync"
+    } else {
+        "flygraph-core"
+    }
+}
+
 fn print_scorecard(report: &Report) {
     println!(
-        "{:<10} {:<16} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>8} {:>8} {:>6}",
+        "{:<10} {:<24} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>8} {:>8} {:>6}",
         "workload",
         "tier",
         "fg_p50us",
@@ -3685,7 +4085,7 @@ fn print_row(row: &Row) {
     );
     let parity = row.parity.label();
     println!(
-        "{:<10} {:<16} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>8.2} {:>12} {:>6}",
+        "{:<10} {:<24} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>8.2} {:>12} {:>6}",
         row.workload,
         row.tier,
         us(row.fg.p50),
@@ -3760,6 +4160,22 @@ fn push_meta(out: &mut String, cfg: &Config, report: &Report) {
         "    \"like_for_like_durable_single\": {},\n",
         like_for_like_durable()
     ));
+    out.push_str("    \"sqlite_fullsync_pragma_fullfsync\": \"on\",\n");
+    out.push_str("    \"sqlite_fullsync_pragma_checkpoint_fullfsync\": \"on\",\n");
+    out.push_str(&format!(
+        "    \"sqlite_fullsync_sync\": {},\n",
+        json_str(sqlite_fullsync_method())
+    ));
+    out.push_str(&format!("    \"fullfsync_has_effect\": {},\n", apple_os()));
+    out.push_str(&format!(
+        "    \"fullfsync_platform_note\": {},\n",
+        json_str(fullfsync_platform_note())
+    ));
+    out.push_str("    \"durable_fullsync_comparison\": \"sqlite_fullfsync\",\n");
+    out.push_str(&format!(
+        "    \"like_for_like_durable_fullsync\": {},\n",
+        like_for_like_durable_fullsync()
+    ));
     out.push_str(&format!("    \"rss_bytes\": {},\n", rss_bytes()));
     out.push_str(&format!(
         "    \"parity\": {}\n",
@@ -3771,7 +4187,7 @@ fn push_results(out: &mut String, report: &Report) {
     for (i, row) in report.rows.iter().enumerate() {
         push_result_row(out, row, "flygraph-db-graph", &row.fg, row.fg_disk);
         out.push_str(",\n");
-        push_result_row(out, row, "flygraph-core", &row.core, row.core_disk);
+        push_result_row(out, row, core_engine_name(row), &row.core, row.core_disk);
         if i + 1 != report.rows.len() {
             out.push_str(",\n");
         } else {

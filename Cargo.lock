@@ -181,6 +181,7 @@ dependencies = [
  "flygraph-core",
  "flygraph-db",
  "proptest",
+ "rusqlite",
 ]
 
 [[package]]
