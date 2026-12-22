@@ -16166,4 +16166,300 @@ theorem dropEdgeIds_from (idx : GraphIndex) (edges : List EdgeRow) (ids : List E
     rw [hfilter] at this
     exact this
 
+theorem dropEdgeIds_to (idx : GraphIndex) (edges : List EdgeRow) (ids : List EdgeId)
+    (expected : List Nat)
+    (hrep : RepresentsSlots idx.activeEdges (edgeSlotKey edges) expected)
+    (hvalid : ∀ r ∈ expected, r < edges.length)
+    (hto : ∀ n, (mapLookup idx.edgesTo n).getD [] = expectedTo edges expected n)
+    (himm : ∀ e1 ∈ edges, ∀ e2 ∈ edges, e1.edgeId = e2.edgeId →
+      e1.srcNodeId = e2.srcNodeId ∧ e1.dstNodeId = e2.dstNodeId) :
+    ∀ n, (mapLookup (ids.foldl (fun acc eid => dropActiveEdge acc edges eid) idx).edgesTo n).getD
+        [] =
+      expectedTo edges
+        (expected.filter fun r =>
+          match edgeSlotKey edges r with
+          | some eid => !(ids.contains eid)
+          | none => true)
+        n := by
+  induction ids generalizing idx expected with
+  | nil =>
+    intro n
+    have hfilter :
+        (expected.filter fun r =>
+            match edgeSlotKey edges r with
+            | some eid => !(List.contains ([] : List EdgeId) eid)
+            | none => true) = expected := by
+      apply List.filter_eq_self.mpr
+      intro r _
+      cases edgeSlotKey edges r <;> simp
+    have hkeep :
+        (mapLookup idx.edgesTo n).getD [] =
+          expectedTo edges
+            (expected.filter fun r =>
+              match edgeSlotKey edges r with
+              | some eid => !(List.contains ([] : List EdgeId) eid)
+              | none => true)
+            n := by
+      rw [hfilter]
+      exact hto n
+    exact hkeep
+  | cons eid rest ih =>
+    have hdropSlots := dropActiveEdge_slots_of idx edges eid expected hrep hvalid
+    have hvalid' : ∀ r ∈ expected.filter (edgeIdPred edges eid), r < edges.length :=
+      fun r hr => hvalid r (List.mem_filter.mp hr).1
+    have hto' : ∀ n,
+        (mapLookup (dropActiveEdge idx edges eid).edgesTo n).getD [] =
+          expectedTo edges (expected.filter (edgeIdPred edges eid)) n := by
+      intro n
+      have hdrop := dropActiveEdge_to_of idx edges eid expected n hrep hvalid hto himm
+      rw [hdrop, hto n, expectedTo_filter_edge edges expected eid n hvalid]
+    have hih := ih (dropActiveEdge idx edges eid) (expected.filter (edgeIdPred edges eid))
+      hdropSlots hvalid' hto'
+    intro n
+    have hfilter :
+        ((expected.filter (edgeIdPred edges eid)).filter fun r =>
+            match edgeSlotKey edges r with
+            | some key => !(rest.contains key)
+            | none => true) =
+          expected.filter fun r =>
+            match edgeSlotKey edges r with
+            | some key => !((eid :: rest).contains key)
+            | none => true := by
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro r hr
+      have ⟨row, hget⟩ := expected_valid_get edges expected r hvalid hr
+      simp [edgeSlotKey, edgeIdPred, hget, List.contains_cons]
+      by_cases hid : row.edgeId = eid
+      · simp [hid]
+      · simp [hid]
+    rw [List.foldl_cons]
+    have := hih n
+    rw [hfilter] at this
+    exact this
+
+def edgeTouchPred (edges : List EdgeRow) (nid : NodeId) (off : Nat) : Bool :=
+  match listGet? edges off with
+  | some e => e.srcNodeId == nid || e.dstNodeId == nid
+  | none => false
+
+theorem touchingFromIds_mem (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (nid : NodeId) (eid : EdgeId)
+    (hfrom : ∀ n, (mapLookup idx.edgesFrom n).getD [] = edgeFromRows nodes edges n) :
+    eid ∈ (((mapLookup idx.edgesFrom nid).getD []).filterMap fun i =>
+        match listGet? edges i with
+        | some row => some row.edgeId
+        | none => none) ↔
+      ∃ off, off ∈ edgeFromRows nodes edges nid ∧
+        ∃ row, listGet? edges off = some row ∧ row.edgeId = eid := by
+  constructor
+  · intro h
+    rcases List.mem_filterMap.mp h with ⟨off, hoff, hsome⟩
+    have hoff' : off ∈ edgeFromRows nodes edges nid := by
+      simpa [hfrom nid] using hoff
+    cases hg : listGet? edges off with
+    | none =>
+      simp [hg] at hsome
+    | some row =>
+      simp [hg] at hsome
+      exact ⟨off, hoff', row, hg, hsome⟩
+  · intro ⟨off, hoff, row, hget, hid⟩
+    apply List.mem_filterMap.mpr
+    refine ⟨off, ?_, ?_⟩
+    · simpa [hfrom nid] using hoff
+    · simp [hget, hid]
+
+theorem touchingToIds_mem (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (nid : NodeId) (eid : EdgeId)
+    (hto : ∀ n, (mapLookup idx.edgesTo n).getD [] = edgeToRows nodes edges n) :
+    eid ∈ (((mapLookup idx.edgesTo nid).getD []).filterMap fun i =>
+        match listGet? edges i with
+        | some row => some row.edgeId
+        | none => none) ↔
+      ∃ off, off ∈ edgeToRows nodes edges nid ∧
+        ∃ row, listGet? edges off = some row ∧ row.edgeId = eid := by
+  constructor
+  · intro h
+    rcases List.mem_filterMap.mp h with ⟨off, hoff, hsome⟩
+    have hoff' : off ∈ edgeToRows nodes edges nid := by
+      simpa [hto nid] using hoff
+    cases hg : listGet? edges off with
+    | none =>
+      simp [hg] at hsome
+    | some row =>
+      simp [hg] at hsome
+      exact ⟨off, hoff', row, hg, hsome⟩
+  · intro ⟨off, hoff, row, hget, hid⟩
+    apply List.mem_filterMap.mpr
+    refine ⟨off, ?_, ?_⟩
+    · simpa [hto nid] using hoff
+    · simp [hget, hid]
+
+theorem touchingEdgeIds_contains (idx : GraphIndex) (edges : List EdgeRow) (nid : NodeId)
+    (eid : EdgeId) :
+    listContains (touchingEdgeIds idx edges nid) eid =
+      ((((mapLookup idx.edgesFrom nid).getD []).filterMap fun i =>
+          match listGet? edges i with
+          | some row => some row.edgeId
+          | none => none) ++
+        (((mapLookup idx.edgesTo nid).getD []).filterMap fun i =>
+          match listGet? edges i with
+          | some row => some row.edgeId
+          | none => none)).any fun x => x == eid := by
+  have hfold := setFold_contains (fun x : EdgeId => x)
+    ((((mapLookup idx.edgesFrom nid).getD []).filterMap fun i =>
+        match listGet? edges i with
+        | some row => some row.edgeId
+        | none => none) ++
+      (((mapLookup idx.edgesTo nid).getD []).filterMap fun i =>
+        match listGet? edges i with
+        | some row => some row.edgeId
+        | none => none))
+    [] eid
+  simpa [touchingEdgeIds, listContains] using hfold
+
+theorem touchingEdgeIds_iff (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (nid : NodeId) (eid : EdgeId)
+    (hfrom : ∀ n, (mapLookup idx.edgesFrom n).getD [] = edgeFromRows nodes edges n)
+    (hto : ∀ n, (mapLookup idx.edgesTo n).getD [] = edgeToRows nodes edges n) :
+    listContains (touchingEdgeIds idx edges nid) eid = true ↔
+      ∃ off, off ∈ activeEdgeRows nodes edges ∧
+        ∃ row, listGet? edges off = some row ∧ row.edgeId = eid ∧
+          (row.srcNodeId = nid ∨ row.dstNodeId = nid) := by
+  have hcontains := touchingEdgeIds_contains idx edges nid eid
+  constructor
+  · intro h
+    have hany : ((((mapLookup idx.edgesFrom nid).getD []).filterMap fun i =>
+          match listGet? edges i with
+          | some row => some row.edgeId
+          | none => none) ++
+        (((mapLookup idx.edgesTo nid).getD []).filterMap fun i =>
+          match listGet? edges i with
+          | some row => some row.edgeId
+          | none => none)).any (fun x => x == eid) = true := by
+      simpa [hcontains] using h
+    have hmem : eid ∈
+        (((mapLookup idx.edgesFrom nid).getD []).filterMap fun i =>
+            match listGet? edges i with
+            | some row => some row.edgeId
+            | none => none) ++
+          (((mapLookup idx.edgesTo nid).getD []).filterMap fun i =>
+            match listGet? edges i with
+            | some row => some row.edgeId
+            | none => none) := by
+      have := List.any_eq_true.mp hany
+      rcases this with ⟨x, hx, hbeq⟩
+      have : x = eid := beq_iff_eq.mp hbeq
+      simpa [this] using hx
+    rcases List.mem_append.mp hmem with hfromMem | htoMem
+    · rcases (touchingFromIds_mem idx nodes edges nid eid hfrom).mp hfromMem with
+        ⟨off, hoff, row, hget, hid⟩
+      have hmemFrom := (edgeFromRows_mem nodes edges nid off).mp hoff
+      rcases hmemFrom.2 with ⟨row', hget', hsrc⟩
+      have heq : row' = row := Option.some.inj (hget'.symm.trans hget)
+      rw [heq] at hsrc
+      exact ⟨off, hmemFrom.1, row, hget, hid, Or.inl hsrc⟩
+    · rcases (touchingToIds_mem idx nodes edges nid eid hto).mp htoMem with
+        ⟨off, hoff, row, hget, hid⟩
+      have hmemTo := (edgeToRows_mem nodes edges nid off).mp hoff
+      rcases hmemTo.2 with ⟨row', hget', hdst⟩
+      have heq : row' = row := Option.some.inj (hget'.symm.trans hget)
+      rw [heq] at hdst
+      exact ⟨off, hmemTo.1, row, hget, hid, Or.inr hdst⟩
+  · intro ⟨off, hact, row, hget, hid, htouch⟩
+    have hany :
+        ((((mapLookup idx.edgesFrom nid).getD []).filterMap fun i =>
+            match listGet? edges i with
+            | some row => some row.edgeId
+            | none => none) ++
+          (((mapLookup idx.edgesTo nid).getD []).filterMap fun i =>
+            match listGet? edges i with
+            | some row => some row.edgeId
+            | none => none)).any (fun x => x == eid) = true := by
+      apply List.any_eq_true.mpr
+      rcases htouch with hsrc | hdst
+      · have hoff : off ∈ edgeFromRows nodes edges nid :=
+          (edgeFromRows_mem nodes edges nid off).mpr ⟨hact, row, hget, hsrc⟩
+        have hmem := (touchingFromIds_mem idx nodes edges nid eid hfrom).mpr
+          ⟨off, hoff, row, hget, hid⟩
+        exact ⟨eid, List.mem_append.mpr (Or.inl hmem), by simp⟩
+      · have hoff : off ∈ edgeToRows nodes edges nid :=
+          (edgeToRows_mem nodes edges nid off).mpr ⟨hact, row, hget, hdst⟩
+        have hmem := (touchingToIds_mem idx nodes edges nid eid hto).mpr
+          ⟨off, hoff, row, hget, hid⟩
+        exact ⟨eid, List.mem_append.mpr (Or.inr hmem), by simp⟩
+    simpa [hcontains] using hany
+
+theorem dropEdgesTouching_eq_ids (idx : GraphIndex) (edges : List EdgeRow) (nid : NodeId) :
+    dropEdgesTouching idx edges nid =
+      (touchingEdgeIds idx edges nid).foldl (fun acc eid => dropActiveEdge acc edges eid) idx :=
+  rfl
+
+theorem dropEdgesTouching_slots (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (nid : NodeId)
+    (hrep : RepresentsSlots idx.activeEdges (edgeSlotKey edges) (activeEdgeRows nodes edges))
+    (hfrom : ∀ n, (mapLookup idx.edgesFrom n).getD [] = edgeFromRows nodes edges n)
+    (hto : ∀ n, (mapLookup idx.edgesTo n).getD [] = edgeToRows nodes edges n) :
+    RepresentsSlots (dropEdgesTouching idx edges nid).activeEdges (edgeSlotKey edges)
+      ((activeEdgeRows nodes edges).filter fun off => !(edgeTouchPred edges nid off)) := by
+  have hvalid : ∀ r ∈ activeEdgeRows nodes edges, r < edges.length :=
+    fun r hr => activeEdgeRows_lt nodes edges r hr
+  have hdrop := dropEdgeIds_slots idx edges (touchingEdgeIds idx edges nid)
+    (activeEdgeRows nodes edges) hrep hvalid
+  have hfilter :
+      (activeEdgeRows nodes edges).filter (fun r =>
+          match edgeSlotKey edges r with
+          | some eid => !((touchingEdgeIds idx edges nid).contains eid)
+          | none => true) =
+        (activeEdgeRows nodes edges).filter fun off => !(edgeTouchPred edges nid off) := by
+    apply List.filter_congr
+    intro off hoff
+    have ⟨row, hget⟩ := activeEdgeRows_get nodes edges off hoff
+    have hkey : edgeSlotKey edges off = some row.edgeId := by
+      simp [edgeSlotKey, hget]
+    have hiff :
+        row.edgeId ∈ touchingEdgeIds idx edges nid ↔
+          row.srcNodeId = nid ∨ row.dstNodeId = nid := by
+      constructor
+      · intro hmem
+        have hcon : listContains (touchingEdgeIds idx edges nid) row.edgeId = true := by
+          simpa [listContains, List.contains_eq_mem] using hmem
+        rcases (touchingEdgeIds_iff idx nodes edges nid row.edgeId hfrom hto).mp hcon with
+          ⟨off', hact', row', hget', hid', htouch'⟩
+        have hkey' : edgeSlotKey edges off' = some row.edgeId := by
+          simp [edgeSlotKey, hget', hid']
+        have hoffEq := represents_key_unique idx.activeEdges (edgeSlotKey edges)
+          (activeEdgeRows nodes edges) hrep off' row.edgeId hact' hkey'
+        have hoffEq' := represents_key_unique idx.activeEdges (edgeSlotKey edges)
+          (activeEdgeRows nodes edges) hrep off row.edgeId hoff hkey
+        have : off' = off := Option.some.inj (hoffEq.symm.trans hoffEq')
+        subst this
+        have : row' = row := Option.some.inj (hget'.symm.trans hget)
+        subst this
+        exact htouch'
+      · intro ht
+        have hcon := (touchingEdgeIds_iff idx nodes edges nid row.edgeId hfrom hto).mpr
+          ⟨off, hoff, row, hget, rfl, ht⟩
+        simpa [listContains, List.contains_eq_mem] using hcon
+    simp [hkey, edgeTouchPred, hget, List.contains_eq_mem]
+    by_cases ht : row.srcNodeId = nid ∨ row.dstNodeId = nid
+    · have hs : (row.srcNodeId == nid || row.dstNodeId == nid) = true := by
+        rcases ht with hsrc | hdst
+        · simp [hsrc]
+        · simp [hdst]
+      simp [hiff.mpr ht, hs]
+    · have hs : (row.srcNodeId == nid) = false := by
+        cases hb : row.srcNodeId == nid
+        · rfl
+        · exact (ht (Or.inl (beq_iff_eq.mp hb))).elim
+      have hd : (row.dstNodeId == nid) = false := by
+        cases hb : row.dstNodeId == nid
+        · rfl
+        · exact (ht (Or.inr (beq_iff_eq.mp hb))).elim
+      have hnin : row.edgeId ∉ touchingEdgeIds idx edges nid :=
+        fun hmem => ht (hiff.mp hmem)
+      simp [hs, hd, hnin]
+  rw [dropEdgesTouching_eq_ids]
+  exact hfilter ▸ hdrop
+
 end GraphIndexSpec
