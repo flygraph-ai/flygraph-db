@@ -21102,4 +21102,190 @@ theorem claimHistoryQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
   intro c hc
   simp [hrec]
 
+def firstSeenList (ids : List NodeId) : List NodeId :=
+  ids.foldl (fun acc x => if listContains acc x then acc else acc ++ [x]) []
+
+theorem fold_nodes_eq_fold_ids (nodes : List NodeRow) (acc : List NodeId) :
+    nodes.foldl (fun acc row => if listContains acc row.nodeId then acc else acc ++ [row.nodeId]) acc =
+      (nodes.map (·.nodeId)).foldl (fun acc x => if listContains acc x then acc else acc ++ [x]) acc := by
+  induction nodes generalizing acc with
+  | nil =>
+    rfl
+  | cons row rest ih =>
+    simp [List.foldl_cons, ih]
+
+theorem firstSeenIds_eq_list (nodes : List NodeRow) :
+    firstSeenIds nodes = firstSeenList (nodes.map (·.nodeId)) := by
+  simpa [firstSeenIds, firstSeenList] using fold_nodes_eq_fold_ids nodes []
+
+theorem fold_firstSeen_eq_distinct (ids : List NodeId) (acc : List NodeId) :
+    ids.foldl (fun acc x => if listContains acc x then acc else acc ++ [x]) acc =
+      acc ++ (distinctIds ids).filter fun y => !listContains acc y := by
+  induction ids generalizing acc with
+  | nil =>
+    simp [distinctIds]
+  | cons x xs ih =>
+    simp [List.foldl_cons, distinctIds]
+    by_cases hx : listContains acc x = true
+    · simp [hx, ih]
+      apply List.filter_congr
+      intro y hy
+      by_cases hyx : y = x
+      · subst hyx
+        simp [hx]
+      · have hne : (y != x) = true := by
+          simp [hyx]
+        simp [hne]
+    · have hx' : listContains acc x = false := by
+        cases hb : listContains acc x <;> simp_all
+      simp [hx', ih]
+      have hxacc : listContains (acc ++ [x]) x = true := by
+        simp [listContains]
+      apply List.filter_congr
+      intro y hy
+      by_cases hyx : y = x
+      · subst hyx
+        simp [listContains, hx']
+      · have hne : (y == x) = false := beq_false_of_ne hyx
+        have hne' : (y != x) = true := by
+          simp [hyx]
+        simp [listContains, List.contains_append, hne, hne', hyx]
+
+theorem distinctIds_eq_firstSeenList (ids : List NodeId) :
+    distinctIds ids = firstSeenList ids := by
+  have h := fold_firstSeen_eq_distinct ids []
+  have hfilter : (distinctIds ids).filter (fun y => !listContains [] y) = distinctIds ids := by
+    apply List.filter_eq_self.mpr
+    intro y hy
+    simp [listContains]
+  simpa [firstSeenList, hfilter] using h.symm
+
+theorem distinctIds_eq_firstSeenIds (nodes : List NodeRow) :
+    distinctIds (nodes.map (·.nodeId)) = firstSeenIds nodes := by
+  rw [distinctIds_eq_firstSeenList, ← firstSeenIds_eq_list]
+
+theorem rebuild_nodeIdsOldest_eq (s : RecState) :
+    (rebuildIndex s).nodeIdsOldest = firstSeenIds s.nodes := by
+  simp [rebuildIndex, firstSeenIds]
+
+theorem unclaimedMatchQ_eq_core (s : RecState) (hrep : IndexRepresents s)
+    (hcar : CarriedKindsRepresent s.index s.nodes)
+    (nid : NodeId) (allOf noneOf : List Kind) (now : Timestamp) :
+    unclaimedMatchQ s nid allOf noneOf now =
+      ((toCore s).nodeActive nid && (toCore s).matchesKinds allOf noneOf nid &&
+        !(toCore s).nodeHasActiveClaim nid now) := by
+  simp [unclaimedMatchQ, nodeActiveQ_eq_core s hrep nid,
+    matchesKindsQ_eq_core s hrep hcar allOf noneOf nid,
+    nodeHasActiveClaimQ_eq_core s nid now hrep]
+
+theorem unclaimedGo_eq (s : RecState) (allOf noneOf : List Kind) (now : Timestamp)
+    (limit taken : Nat) (ids : List NodeId) (hle : taken ≤ limit) :
+    unclaimedNodesQ.go s allOf noneOf now limit taken ids =
+      ((ids.filter fun nid => unclaimedMatchQ s nid allOf noneOf now).take (limit - taken)).flatMap
+        (activeNodeQ s) := by
+  induction ids generalizing taken with
+  | nil =>
+    simp [unclaimedNodesQ.go]
+  | cons nid rest ih =>
+    by_cases heq : taken = limit
+    · simp [unclaimedNodesQ.go, heq]
+    · have hlt : taken < limit := Nat.lt_of_le_of_ne hle heq
+      have hne : (taken == limit) = false := by
+        simp [heq]
+      simp [unclaimedNodesQ.go, hne]
+      by_cases hm : unclaimedMatchQ s nid allOf noneOf now = true
+      · have hle' : taken + 1 ≤ limit := Nat.succ_le_of_lt hlt
+        have hsub : limit - taken = (limit - (taken + 1)).succ := by
+          omega
+        simp [hm, ih (taken + 1) hle', hsub, List.take_succ_cons]
+      · have hm' : unclaimedMatchQ s nid allOf noneOf now = false := by
+          cases hb : unclaimedMatchQ s nid allOf noneOf now <;> simp_all
+        simp [hm', ih taken hle]
+
+theorem changesAtQ_eq_core (s : RecState) (hrep : IndexRepresents s) (eid : EventId) :
+    (mapLookup s.index.changesAt eid).getD [] = (toCore s).changesAt eid :=
+  hrep.2.2.1 eid
+
+theorem eventsAfterGo_eq (s : RecState) (hrep : IndexRepresents s)
+    (after : EventId) (limit taken : Nat) (events : List EventRow) (hle : taken ≤ limit) :
+    eventsAfterQ.go s after limit taken events =
+      ((events.filter fun e => after < e.eventId).take (limit - taken)).flatMap fun e =>
+        ((mapLookup s.index.changesAt e.eventId).getD []).map fun c => (e.recordedAt, c) := by
+  induction events generalizing taken with
+  | nil =>
+    simp [eventsAfterQ.go]
+  | cons event rest ih =>
+    by_cases hleId : event.eventId ≤ after
+    · have hnot : ¬ after < event.eventId := Nat.not_lt_of_ge hleId
+      simp [eventsAfterQ.go, hleId, hnot, ih taken hle]
+    · have hltId : after < event.eventId := Nat.lt_of_not_ge hleId
+      by_cases heq : taken = limit
+      · simp [eventsAfterQ.go, hleId, heq]
+      · have hlt : taken < limit := Nat.lt_of_le_of_ne hle heq
+        have hne : (taken == limit) = false := by simp [heq]
+        have hle' : taken + 1 ≤ limit := Nat.succ_le_of_lt hlt
+        have hsub : limit - taken = (limit - (taken + 1)).succ := by
+          omega
+        simp [eventsAfterQ.go, hleId, hltId, hne]
+        cases hl : mapLookup s.index.changesAt event.eventId with
+        | none =>
+          simp [hl, ih (taken + 1) hle', hsub, List.take_succ_cons]
+        | some changes =>
+          simp [hl, ih (taken + 1) hle', hsub, List.take_succ_cons]
+
+theorem unclaimedNodesQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) (hcar : CarriedKindsRepresent s.index s.nodes)
+    (hids : NodeIdsOldestRepresent s.index s.nodes)
+    (allOf noneOf : List Kind) (now : Timestamp) (limit : Nat) :
+    unclaimedNodesQ s allOf noneOf now limit =
+      (toCore s).unclaimedNodes allOf noneOf now limit := by
+  have hmatch : ∀ nid, unclaimedMatchQ s nid allOf noneOf now =
+      ((toCore s).nodeActive nid && (toCore s).matchesKinds allOf noneOf nid &&
+        !(toCore s).nodeHasActiveClaim nid now) :=
+    fun nid => unclaimedMatchQ_eq_core s hrep hcar nid allOf noneOf now
+  have hfun :
+      (fun nid => unclaimedMatchQ s nid allOf noneOf now) =
+        (fun nid =>
+          (toCore s).nodeActive nid && (toCore s).matchesKinds allOf noneOf nid &&
+            !(toCore s).nodeHasActiveClaim nid now) :=
+    funext hmatch
+  have hnode : ∀ nid, activeNodeQ s nid = (toCore s).nodeById nid :=
+    fun nid => activeNodeQ_eq_core s hreach hrep nid
+  have hids' : s.index.nodeIdsOldest = distinctIds (s.nodes.map (·.nodeId)) := by
+    rw [hids, ← distinctIds_eq_firstSeenIds]
+  have hcoreIds :
+      distinctIds (((toCore s).nodes.map (·.nodeId)).reverse) =
+        distinctIds (s.nodes.map (·.nodeId)) := by
+    simp [toCore, List.map_reverse]
+  unfold unclaimedNodesQ GraphState.unclaimedNodes
+  rw [unclaimedGo_eq s allOf noneOf now limit 0 s.index.nodeIdsOldest (Nat.zero_le _)]
+  simp [hids', hfun, hcoreIds]
+  let ids :=
+    ((distinctIds (s.nodes.map (·.nodeId))).filter fun nid =>
+        (toCore s).nodeActive nid && (toCore s).matchesKinds allOf noneOf nid &&
+          !(toCore s).nodeHasActiveClaim nid now).take limit
+  change ids.flatMap (activeNodeQ s) = ids.flatMap (toCore s).nodeById
+  induction ids with
+  | nil =>
+    simp
+  | cons nid rest ih =>
+    simp [List.flatMap_cons, hnode nid, ih]
+
+theorem eventsAfterQ_eq_core (s : RecState) (hrep : IndexRepresents s)
+    (after : EventId) (limit : Nat) :
+    eventsAfterQ s after limit = (toCore s).eventsAfter after limit := by
+  unfold eventsAfterQ GraphState.eventsAfter
+  rw [eventsAfterGo_eq s hrep after limit 0 s.events (Nat.zero_le _)]
+  simp [toCore]
+  let evs := (s.events.filter fun e => after < e.eventId).take limit
+  change
+      evs.flatMap (fun e =>
+          ((mapLookup s.index.changesAt e.eventId).getD []).map fun c => (e.recordedAt, c)) =
+        evs.flatMap (fun e => ((toCore s).changesAt e.eventId).map fun c => (e.recordedAt, c))
+  induction evs with
+  | nil =>
+    simp
+  | cons e rest ih =>
+    simp [List.flatMap_cons, changesAtQ_eq_core s hrep e.eventId, ih]
+
 end GraphIndexSpec
