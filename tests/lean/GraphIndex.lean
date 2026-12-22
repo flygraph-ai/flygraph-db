@@ -19757,6 +19757,79 @@ theorem nodeActiveQ_eq_core (s : RecState) (hrep : IndexRepresents s) (nid : Nod
   simp [nodeActiveQ, GraphState.nodeActive, nodeExistsQ_eq_core s hrep nid,
     nodeRetiredQ_eq_core s hrep nid]
 
+theorem represented_lookup_eq_rebuild (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) :
+    (∀ k, kindExistsQ s k = kindExistsQ (rebuiltState s) k) ∧
+      (∀ nid, nodeExistsQ s nid = nodeExistsQ (rebuiltState s) nid) ∧
+        (∀ eid, edgeExistsQ s eid = edgeExistsQ (rebuiltState s) eid) ∧
+          (∀ cid, claimLeaseQ s cid = claimLeaseQ (rebuiltState s) cid) ∧
+            activeNodesQ s = activeNodesQ (rebuiltState s) ∧
+              activeEdgesQ s = activeEdgesQ (rebuiltState s) := by
+  have hreb := rebuild_index_represents s hreach
+  have hreach' : Reachable (toCore (rebuiltState s)) := by
+    simpa [rebuiltState_toCore] using hreach
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro k
+    rw [kindExistsQ_eq_core s hrep k, kindExistsQ_eq_core (rebuiltState s) hreb k,
+      rebuiltState_toCore]
+  · intro nid
+    rw [nodeExistsQ_eq_core s hrep nid, nodeExistsQ_eq_core (rebuiltState s) hreb nid,
+      rebuiltState_toCore]
+  · intro eid
+    rw [edgeExistsQ_eq_core s hrep eid, edgeExistsQ_eq_core (rebuiltState s) hreb eid,
+      rebuiltState_toCore]
+  · intro cid
+    rw [claimLeaseQ_eq_core s hrep cid, claimLeaseQ_eq_core (rebuiltState s) hreb cid,
+      rebuiltState_toCore]
+  · rw [activeNodesQ_eq_core s hreach hrep, activeNodesQ_eq_core (rebuiltState s) hreach' hreb,
+      rebuiltState_toCore]
+  · rw [activeEdgesQ_eq_core s hreach hrep, activeEdgesQ_eq_core (rebuiltState s) hreach' hreb,
+      rebuiltState_toCore]
+
+def runChecked : RecState → List (Timestamp × WriteOp) → RecState
+  | s, [] => s
+  | s, (now, op) :: rest => runChecked (applyChecked s (nextEventRec s now) op) rest
+
+theorem runCoreOps_concat (g : GraphState) (pre tail : List (Timestamp × WriteOp)) :
+    runCoreOps g (pre ++ tail) =
+      match runCoreOps g pre with
+      | none => none
+      | some g1 => runCoreOps g1 tail := by
+  induction pre generalizing g with
+  | nil =>
+    simp [runCoreOps]
+  | cons p rest ih =>
+    cases p with
+    | mk now op =>
+      simp [runCoreOps]
+      cases hst : step g now op with
+      | error err =>
+        simp [runCoreOps]
+      | ok pair =>
+        simp [runCoreOps]
+        exact ih pair.2
+
+theorem snapshot_tail_toCore (t0 : Timestamp) (pre tail : List (Timestamp × WriteOp))
+    (s s' : RecState)
+    (hpre : IndexedTrace t0 pre s)
+    (htail : IndexedFrom (rebuiltState s) tail s') :
+    runCoreOps (GraphState.init t0) (pre ++ tail) = some (toCore s') := by
+  have hcorePre := indexedTrace_toCore t0 pre s hpre
+  rw [runCoreOps_concat, hcorePre]
+  have htailCore : ∀ ops s0, IndexedFrom (rebuiltState s) ops s0 →
+      runCoreOps (toCore (rebuiltState s)) ops = some (toCore s0) := by
+    intro ops s0 hfrom
+    induction hfrom with
+    | start =>
+      simp [runCoreOps]
+    | step ops s0 now op eid g' hs hstep ih =>
+      have hrep := rebuilt_from_represents s (indexedTrace_represents t0 pre s hpre).2 ops s0 hs
+      have hpres := applyChecked_preserves s0 now op eid g' hrep.2 hrep.1 hstep
+      rw [runCoreOps_append, ih]
+      simp [hstep, hpres.2]
+  have := htailCore tail s' htail
+  simpa [rebuiltState_toCore] using this
+
 theorem activeNodeQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
     (hrep : IndexRepresents s) (nid : NodeId) :
     activeNodeQ s nid = (toCore s).nodeById nid := by
