@@ -2459,4 +2459,309 @@ theorem compact_preserves_offset [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf 
         simp [this, heq]
       simp [LiveSlots.offset, hlook, hrow, hpos, hcoff]
 
+theorem liveRowsOf_kill (rows : List Nat) (live : List Bool) (i : Nat)
+    (hlen : rows.length = live.length) (hi : i < rows.length) :
+    liveRowsOf rows (listSet live i false) =
+      liveRowsOf (rows.take i) (live.take i) ++
+        liveRowsOf (rows.drop (i + 1)) (live.drop (i + 1)) := by
+  induction rows generalizing live i with
+  | nil =>
+    cases hi
+  | cons r rs ih =>
+    cases live with
+    | nil =>
+      simp at hlen
+    | cons b bs =>
+      have hlen' : rs.length = bs.length := Nat.succ.inj hlen
+      cases i with
+      | zero =>
+        simp [listSet, liveRowsOf_cons_false, liveRowsOf, zipLive]
+      | succ j =>
+        have hj : j < rs.length := Nat.lt_of_succ_lt_succ hi
+        have ih' := ih bs j hlen' hj
+        cases b with
+        | false =>
+          simp [listSet, liveRowsOf_cons_false, List.take_succ_cons, List.drop_succ_cons, ih']
+        | true =>
+          simp [listSet, liveRowsOf_cons_true, List.take_succ_cons, List.drop_succ_cons, ih']
+
+theorem liveRowsOf_split_live (rows : List Nat) (live : List Bool) (i : Nat)
+    (hlen : rows.length = live.length) (hi : i < rows.length)
+    (hlive : (listGet? live i).getD false = true) :
+    liveRowsOf rows live =
+      liveRowsOf (rows.take i) (live.take i) ++
+        rows[i] :: liveRowsOf (rows.drop (i + 1)) (live.drop (i + 1)) := by
+  induction rows generalizing live i with
+  | nil =>
+    cases hi
+  | cons r rs ih =>
+    cases live with
+    | nil =>
+      simp at hlen
+    | cons b bs =>
+      have hlen' : rs.length = bs.length := Nat.succ.inj hlen
+      cases i with
+      | zero =>
+        have hb : b = true := by simpa [listGet?] using hlive
+        subst hb
+        simp [liveRowsOf_cons_true, liveRowsOf, zipLive]
+      | succ j =>
+        have hj : j < rs.length := Nat.lt_of_succ_lt_succ hi
+        have hlive' : (listGet? bs j).getD false = true := by
+          simpa [listGet?] using hlive
+        have ih' := ih bs j hlen' hj hlive'
+        cases b with
+        | false =>
+          simp [liveRowsOf_cons_false, List.take_succ_cons, List.drop_succ_cons, ih']
+        | true =>
+          simp [liveRowsOf_cons_true, List.take_succ_cons, List.drop_succ_cons, ih']
+
+theorem tombstone_liveRows [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (key : K) (i : Nat) (hwf : LiveSlotsWF s keyOf)
+    (hlook : mapLookup s.pos key = some i) :
+    (s.tombstone key).liveRows =
+      liveRowsOf (s.rows.take i) (s.live.take i) ++
+        liveRowsOf (s.rows.drop (i + 1)) (s.live.drop (i + 1)) := by
+  have hs := hwf.posSound key i hlook
+  simp [LiveSlots.tombstone, LiveSlots.liveRows, hlook]
+  exact liveRowsOf_kill s.rows s.live i hwf.lenEq hs.1
+
+def edgeObsFrom (idx : GraphIndex) (nid : NodeId) : List Nat :=
+  (mapLookup idx.edgesFrom nid).getD []
+
+def edgeObsTo (idx : GraphIndex) (nid : NodeId) : List Nat :=
+  (mapLookup idx.edgesTo nid).getD []
+
+def EdgeObsEq (a b : GraphIndex) : Prop :=
+  a.activeEdges.liveRev = b.activeEdges.liveRev ∧
+    (∀ eid, a.activeEdges.offset eid = b.activeEdges.offset eid) ∧
+      (∀ nid, edgeObsFrom a nid = edgeObsFrom b nid) ∧
+        (∀ nid, edgeObsTo a nid = edgeObsTo b nid)
+
+theorem dropActiveEdge_absent (idx : GraphIndex) (edges : List EdgeRow) (edgeId : EdgeId)
+    (h : idx.activeEdges.offset edgeId = none) :
+    dropActiveEdge idx edges edgeId = idx := by
+  simp [dropActiveEdge, h]
+
+theorem dropActiveEdge_preserves_wf (idx : GraphIndex) (edges : List EdgeRow) (edgeId : EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges)) :
+    LiveSlotsWF (dropActiveEdge idx edges edgeId).activeEdges (edgeSlotKey edges) := by
+  unfold dropActiveEdge
+  cases h : idx.activeEdges.offset edgeId with
+  | none =>
+    simpa [h] using hwf
+  | some off =>
+    cases hrow : listGet? edges off with
+    | none =>
+      simpa [h, hrow] using hwf
+    | some row =>
+      simp [h, hrow]
+      exact compact_preserves_wf _ _ (tombstone_preserves_wf _ _ _ hwf)
+
+theorem live_offsets_unique [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) (i j : Nat)
+    (hi : i < s.rows.length) (hj : j < s.rows.length)
+    (hli : slotLive s i = true) (hlj : slotLive s j = true)
+    (hrow : s.rows[i] = s.rows[j]) : i = j := by
+  have hgeti : listGet? s.rows i = some s.rows[i] := List.getElem?_eq_getElem hi
+  have hgetj : listGet? s.rows j = some s.rows[j] := List.getElem?_eq_getElem hj
+  have hkeyi := (hwf.liveMapped i hi hli).choose_spec.2
+  have hkeyj := (hwf.liveMapped j hj hlj).choose_spec.2
+  have : keyOf ((listGet? s.rows i).getD 0) = keyOf ((listGet? s.rows j).getD 0) := by
+    simp [hgeti, hgetj, hrow]
+  rcases hwf.liveMapped i hi hli with ⟨ki, _, hki⟩
+  rcases hwf.liveMapped j hj hlj with ⟨kj, _, hkj⟩
+  have hkeq : ki = kj := by
+    have : some ki = some kj := by
+      rw [← hki, ← hkj, this]
+    exact Option.some.inj this
+  subst hkeq
+  exact live_same_key_same_slot s keyOf hwf i j ki hi hj hli hlj hki hkj
+
+def dropEdgeIds (idx : GraphIndex) (edges : List EdgeRow) (ids : List EdgeId) : GraphIndex :=
+  ids.foldl (fun acc eid => dropActiveEdge acc edges eid) idx
+
+theorem dropEdgeIds_preserves_wf (idx : GraphIndex) (edges : List EdgeRow) (ids : List EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges)) :
+    LiveSlotsWF (dropEdgeIds idx edges ids).activeEdges (edgeSlotKey edges) := by
+  induction ids generalizing idx with
+  | nil =>
+    simpa [dropEdgeIds] using hwf
+  | cons eid rest ih =>
+    simp [dropEdgeIds]
+    exact ih _ (dropActiveEdge_preserves_wf idx edges eid hwf)
+
+def keepEdgeId (edges : List EdgeRow) (ids : List EdgeId) (off : Nat) : Bool :=
+  match edgeSlotKey edges off with
+  | some eid => !ids.contains eid
+  | none => true
+
+theorem tombstone_offset_ne [BEq K] [LawfulBEq K] (s : LiveSlots K) (key k : K)
+    (hne : k ≠ key) :
+    (s.tombstone key).offset k = s.offset k := by
+  cases hlook : mapLookup s.pos key with
+  | none =>
+    simp [LiveSlots.tombstone, hlook]
+  | some i =>
+    simp [LiveSlots.offset, LiveSlots.tombstone, hlook, tombstone_rows,
+      mapLookup_remove_ne s.pos key k hne]
+
+theorem dropActiveEdge_offset_ne (idx : GraphIndex) (edges : List EdgeRow)
+    (edgeId other : EdgeId) (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hne : other ≠ edgeId) :
+    (dropActiveEdge idx edges edgeId).activeEdges.offset other =
+      idx.activeEdges.offset other := by
+  unfold dropActiveEdge
+  cases h : idx.activeEdges.offset edgeId with
+  | none =>
+    simp [h]
+  | some off =>
+    cases hrow : listGet? edges off with
+    | none =>
+      simp [h, hrow]
+    | some row =>
+      simp [h, hrow]
+      have hwfT := tombstone_preserves_wf idx.activeEdges (edgeSlotKey edges) edgeId hwf
+      rw [compact_preserves_offset _ _ other hwfT]
+      exact tombstone_offset_ne idx.activeEdges edgeId other hne
+
+theorem dropActiveEdge_offset_self (idx : GraphIndex) (edges : List EdgeRow) (edgeId : EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ off, idx.activeEdges.offset edgeId = some off → off < edges.length) :
+    (dropActiveEdge idx edges edgeId).activeEdges.offset edgeId = none := by
+  unfold dropActiveEdge
+  cases h : idx.activeEdges.offset edgeId with
+  | none =>
+    simp [h]
+  | some off =>
+    have hoff : off < edges.length := hrowOk off h
+    have hrow : listGet? edges off = some edges[off] := List.getElem?_eq_getElem hoff
+    simp [h, hrow]
+    have hwfT := tombstone_preserves_wf idx.activeEdges (edgeSlotKey edges) edgeId hwf
+    rw [compact_preserves_offset _ _ edgeId hwfT]
+    have hlook : mapLookup idx.activeEdges.pos edgeId = none ∨
+        ∃ i, mapLookup idx.activeEdges.pos edgeId = some i := by
+      cases mapLookup idx.activeEdges.pos edgeId <;> simp
+    cases hlook with
+    | inl hnone =>
+      have : idx.activeEdges.offset edgeId = none := by
+        simp [LiveSlots.offset, hnone]
+      simp [this] at h
+    | inr hex =>
+      rcases hex with ⟨i, hi⟩
+      simp [LiveSlots.offset, LiveSlots.tombstone, hi, mapLookup_remove_eq _ _ hwf.keysNodup]
+
+theorem mem_liveRows_take_slot [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) (i : Nat) (hi : i < s.rows.length)
+    (hlive : slotLive s i = true) (item : Nat)
+    (hitem : item ∈ liveRowsOf (s.rows.take i) (s.live.take i)) :
+    item ≠ s.rows[i] := by
+  intro heq
+  have hlenTake : (s.rows.take i).length = (s.live.take i).length := by
+    simp [hwf.lenEq, Nat.min_eq_left (Nat.le_of_lt hi)]
+  rcases live_index_of_mem_liveRows (s.rows.take i) (s.live.take i) item hlenTake hitem with
+    ⟨j, hj, hgetj, hlj⟩
+  have htakeLen : (s.rows.take i).length = i := by
+    simp [Nat.min_eq_left (Nat.le_of_lt hi)]
+  have hjlt : j < i := by simpa [htakeLen] using hj
+  have hjrow : j < s.rows.length := Nat.lt_trans hjlt hi
+  have hlivej : slotLive s j = true := by
+    simpa [slotLive, listGet?, List.getElem?_take_of_lt hjlt] using hlj
+  have hrowj : s.rows[j] = s.rows[i] := by
+    have hget : listGet? s.rows j = some s.rows[j] := List.getElem?_eq_getElem hjrow
+    have hgetTake : listGet? (s.rows.take i) j = some item := hgetj
+    have : listGet? s.rows j = some item := by
+      simpa [listGet?, List.getElem?_take_of_lt hjlt] using hgetTake
+    have : s.rows[j] = item := Option.some.inj (hget.symm.trans this)
+    simpa [heq] using this
+  have : j = i := live_offsets_unique s keyOf hwf j i hjrow hi hlivej hlive hrowj
+  exact Nat.ne_of_lt hjlt this
+
+theorem mem_liveRows_drop_slot [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) (i : Nat) (hi : i < s.rows.length)
+    (hlive : slotLive s i = true) (item : Nat)
+    (hitem : item ∈ liveRowsOf (s.rows.drop (i + 1)) (s.live.drop (i + 1))) :
+    item ≠ s.rows[i] := by
+  intro heq
+  have hlenDrop : (s.rows.drop (i + 1)).length = (s.live.drop (i + 1)).length := by
+    simp [hwf.lenEq]
+  rcases live_index_of_mem_liveRows (s.rows.drop (i + 1)) (s.live.drop (i + 1)) item hlenDrop hitem with
+    ⟨j, hj, hgetj, hlj⟩
+  have hidx : i + 1 + j < s.rows.length := by
+    have : j < s.rows.length - (i + 1) := by simpa [List.length_drop] using hj
+    omega
+  have hlivej : slotLive s (i + 1 + j) = true := by
+    simpa [slotLive, listGet?, List.getElem?_drop] using hlj
+  have hrowj : s.rows[i + 1 + j] = s.rows[i] := by
+    have hget : listGet? s.rows (i + 1 + j) = some s.rows[i + 1 + j] :=
+      List.getElem?_eq_getElem hidx
+    have : listGet? s.rows (i + 1 + j) = some item := by
+      simpa [listGet?, List.getElem?_drop] using hgetj
+    have : s.rows[i + 1 + j] = item := Option.some.inj (hget.symm.trans this)
+    simpa [heq] using this
+  have : i + 1 + j = i :=
+    live_offsets_unique s keyOf hwf (i + 1 + j) i hidx hi hlivej hlive hrowj
+  omega
+
+theorem tombstone_liveRows_filter [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (key : K) (i : Nat) (hwf : LiveSlotsWF s keyOf)
+    (hlook : mapLookup s.pos key = some i) :
+    (s.tombstone key).liveRows =
+      s.liveRows.filter fun item => item != (listGet? s.rows i).getD 0 := by
+  have hs := hwf.posSound key i hlook
+  have hget : listGet? s.rows i = some s.rows[i] := List.getElem?_eq_getElem hs.1
+  have hrow : (listGet? s.rows i).getD 0 = s.rows[i] := by simp [hget]
+  have hkill := tombstone_liveRows s keyOf key i hwf hlook
+  have hsplit := liveRowsOf_split_live s.rows s.live i hwf.lenEq hs.1 hs.2.1
+  rw [hkill, LiveSlots.liveRows, hsplit]
+  have hpref : ∀ item ∈ liveRowsOf (s.rows.take i) (s.live.take i),
+      (item != (listGet? s.rows i).getD 0) = true := by
+    intro item hitem
+    have hne := mem_liveRows_take_slot s keyOf hwf i hs.1 hs.2.1 item hitem
+    simp [hrow, hne]
+  have hsuf : ∀ item ∈ liveRowsOf (s.rows.drop (i + 1)) (s.live.drop (i + 1)),
+      (item != (listGet? s.rows i).getD 0) = true := by
+    intro item hitem
+    have hne := mem_liveRows_drop_slot s keyOf hwf i hs.1 hs.2.1 item hitem
+    simp [hrow, hne]
+  have hrowNe : (s.rows[i] != (listGet? s.rows i).getD 0) = false := by
+    simp [hrow]
+  simp [List.filter_append, List.filter_eq_self.mpr hpref, List.filter_eq_self.mpr hsuf, hrowNe]
+
+theorem dropActiveEdge_liveRev (idx : GraphIndex) (edges : List EdgeRow) (edgeId : EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ off, idx.activeEdges.offset edgeId = some off → off < edges.length) :
+    (dropActiveEdge idx edges edgeId).activeEdges.liveRev =
+      idx.activeEdges.liveRev.filter fun off =>
+        match idx.activeEdges.offset edgeId with
+        | none => true
+        | some dropped => off != dropped := by
+  cases h : idx.activeEdges.offset edgeId with
+  | none =>
+    have hdrop := dropActiveEdge_absent idx edges edgeId h
+    simp [hdrop, List.filter_eq_self.mpr (fun _ _ => rfl)]
+  | some dropped =>
+    have hlt : dropped < edges.length := hrowOk dropped h
+    have hrow : listGet? edges dropped = some edges[dropped] := List.getElem?_eq_getElem hlt
+    have hlook : ∃ i, mapLookup idx.activeEdges.pos edgeId = some i := by
+      unfold LiveSlots.offset at h
+      cases hl : mapLookup idx.activeEdges.pos edgeId with
+      | none => simp [hl] at h
+      | some i => exact ⟨i, rfl⟩
+    rcases hlook with ⟨i, hiLook⟩
+    have hs := hwf.posSound edgeId i hiLook
+    have hrowi : (listGet? idx.activeEdges.rows i).getD 0 = dropped := by
+      have hget : listGet? idx.activeEdges.rows i = some dropped := by
+        simpa [LiveSlots.offset, hiLook] using h
+      simp [hget]
+    have hfilter := tombstone_liveRows_filter idx.activeEdges (edgeSlotKey edges) edgeId i hwf hiLook
+    have hliveRev :
+        (dropActiveEdge idx edges edgeId).activeEdges.liveRev =
+          ((idx.activeEdges.tombstone edgeId).liveRows).reverse := by
+      simp [dropActiveEdge, h, hrow, LiveSlots.liveRev, liveRevOf, LiveSlots.liveRows]
+      have := compact_preserves_liveRev (idx.activeEdges.tombstone edgeId) (edgeSlotKey edges)
+      simpa [LiveSlots.liveRev, liveRevOf, LiveSlots.liveRows] using this
+    rw [hliveRev, hfilter, hrowi]
+    simp [LiveSlots.liveRev, liveRevOf, LiveSlots.liveRows, List.filter_reverse]
+
 end GraphIndexSpec
