@@ -20282,4 +20282,74 @@ theorem activeClaimsQ_eq_core (s : RecState) (hrep : IndexRepresents s) (now : T
         cases h4 : decide (maxTs (toCore s).lastRecordedAt now < c.expiresAt) <;>
           simp [h1, h2, h3, h4]
 
+theorem find?_filter_comm {α : Type} (xs : List α) (p q : α → Bool) :
+    (xs.filter p).find? q = (xs.filter q).find? p := by
+  induction xs with
+  | nil =>
+    simp
+  | cons x rest ih =>
+    cases hp : p x <;> cases hq : q x <;> simp [hp, hq, ih]
+
+theorem filterMap_filter_node (claims : List ClaimRow) (xs : List Nat) (nid : NodeId) :
+    (xs.filter fun i =>
+        match listGet? claims i with
+        | some row => row.nodeId == nid
+        | none => false).filterMap (fun i => listGet? claims i) =
+      (xs.filterMap fun i => listGet? claims i).filter fun c => c.nodeId == nid := by
+  induction xs with
+  | nil =>
+    simp
+  | cons i rest ih =>
+    cases hg : listGet? claims i with
+    | none =>
+      simp [hg, ih]
+    | some c =>
+      by_cases hn : c.nodeId = nid
+      · simp [hg, hn, ih]
+      · have hbeq : (c.nodeId == nid) = false := beq_false_of_ne hn
+        simp [hg, hbeq, ih]
+
+theorem leaseNodeRows_filterMap (claims : List ClaimRow) (nr : NodeId → Bool) (nid : NodeId) :
+    (leaseNodeRows claims nr nid).filterMap (fun i => listGet? claims i) =
+      (claims.filter (liveLeasePred claims nr)).filter fun c => c.nodeId == nid := by
+  have hrows := liveLeaseRows_filterMap claims nr
+  have hmap := filterMap_filter_node claims (liveLeaseRows claims nr) nid
+  simpa [leaseNodeRows, hrows] using hmap
+
+theorem liveLeaseNodeRevQ_eq (s : RecState) (hrep : IndexRepresents s) (nid : NodeId) :
+    ((mapLookup s.index.leasesByNode nid).getD []).reverse.filterMap
+        (fun i => listGet? s.claims i) =
+      (liveLeasesRevQ s).filter fun c => c.nodeId == nid := by
+  have hleases := hrep.2.2.2.2.1.2.2.2.2.2.2 nid
+  have hlive := liveLeasesRevQ_eq_filter s hrep
+  have hmap := leaseNodeRows_filterMap s.claims (toCore s).nodeRetired nid
+  simp [hleases, List.filterMap_reverse, hmap, hlive, List.filter_reverse]
+
+theorem activeLeaseQ_eq_core (s : RecState) (hrep : IndexRepresents s)
+    (nid : NodeId) (now : Timestamp) :
+    activeLeaseQ s nid now = (toCore s).leaseOn nid now := by
+  have hnode := liveLeaseNodeRevQ_eq s hrep nid
+  have hclaims := activeClaimsQ_eq_core s hrep now
+  have hQ : activeLeaseQ s nid now =
+      ((liveLeasesRevQ s).filter fun c => c.nodeId == nid).find?
+        fun c => decide (maxTs (lastRecordedAtRec s) now < c.expiresAt) := by
+    simp [activeLeaseQ, hnode]
+  have hfind :
+      ((liveLeasesRevQ s).filter fun c =>
+          decide (maxTs (lastRecordedAtRec s) now < c.expiresAt)).find?
+        (fun c => c.nodeId == nid) =
+      ((liveLeasesRevQ s).filter fun c => c.nodeId == nid).find?
+        fun c => decide (maxTs (lastRecordedAtRec s) now < c.expiresAt) :=
+    find?_filter_comm (liveLeasesRevQ s)
+      (fun c => decide (maxTs (lastRecordedAtRec s) now < c.expiresAt))
+      (fun c => c.nodeId == nid)
+  have hcore : (toCore s).leaseOn nid now =
+      ((toCore s).activeClaims now).find? fun c => c.nodeId == nid :=
+    rfl
+  have hclaimsQ : activeClaimsQ s now =
+      (liveLeasesRevQ s).filter fun c =>
+        decide (maxTs (lastRecordedAtRec s) now < c.expiresAt) :=
+    rfl
+  rw [hQ, hcore, ← hfind, ← hclaimsQ, hclaims]
+
 end GraphIndexSpec
