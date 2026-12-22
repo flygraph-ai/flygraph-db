@@ -1,9 +1,102 @@
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 use crate::model::{
     Change, ClaimRec, EdgeRec, EventRow, GraphState, K_LEASE, K_RETIRED, KindRow, NodeRec,
     VocabAction, VocabRow, to_event_id,
 };
+
+#[derive(Clone, Debug)]
+struct LiveSlots<K, V> {
+    rows: Vec<V>,
+    live: Vec<bool>,
+    pos: HashMap<K, usize>,
+}
+
+impl<K, V> Default for LiveSlots<K, V> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            live: Vec::new(),
+            pos: HashMap::new(),
+        }
+    }
+}
+
+impl<K, V> LiveSlots<K, V>
+where
+    K: Eq + Hash,
+{
+    fn push_raw(&mut self, row: V) {
+        self.rows.push(row);
+    }
+
+    fn reverse(&mut self) {
+        self.rows.reverse();
+    }
+
+    fn reindex(&mut self, key_of: fn(&V) -> K) {
+        self.live = vec![true; self.rows.len()];
+        self.pos.clear();
+        for (i, row) in self.rows.iter().enumerate() {
+            self.pos.insert(key_of(row), i);
+        }
+    }
+
+    fn compact(&mut self, key_of: fn(&V) -> K) {
+        if self.rows.len() <= self.pos.len().saturating_mul(2).saturating_add(8) {
+            return;
+        }
+        let mut rows = Vec::with_capacity(self.pos.len());
+        for (i, row) in self.rows.drain(..).enumerate() {
+            if self.live.get(i).copied().unwrap_or(false) {
+                rows.push(row);
+            }
+        }
+        self.rows = rows;
+        self.reindex(key_of);
+    }
+
+    fn tombstone<Q>(&mut self, key: &Q)
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        if let Some(pos) = self.pos.remove(key)
+            && let Some(flag) = self.live.get_mut(pos)
+        {
+            *flag = false;
+        }
+    }
+
+    fn insert(&mut self, key: K, row: V) {
+        let pos = self.rows.len();
+        self.rows.push(row);
+        self.live.push(true);
+        self.pos.insert(key, pos);
+    }
+
+    fn live_rev(&self) -> impl Iterator<Item = &V> + '_ {
+        self.rows
+            .iter()
+            .rev()
+            .zip(self.live.iter().rev())
+            .filter_map(|(row, live)| live.then_some(row))
+    }
+}
+
+fn node_slot_key(row: &NodeRec) -> (String, String) {
+    (row.node_id.clone(), row.kind.clone())
+}
+
+fn edge_slot_key(row: &EdgeRec) -> String {
+    row.edge_id.clone()
+}
+
+fn lease_slot_key(row: &ClaimRec) -> String {
+    row.claim_id.clone()
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GraphIndex {
@@ -12,20 +105,20 @@ pub(crate) struct GraphIndex {
     pub retired_nodes: HashSet<String>,
     pub node_ids_oldest: Vec<String>,
     pub latest_node: HashMap<String, HashMap<String, NodeRec>>,
-    pub active_nodes: Vec<NodeRec>,
+    active_nodes: LiveSlots<(String, String), NodeRec>,
     pub active_nodes_by_id: HashMap<String, Vec<NodeRec>>,
     pub node_history: HashMap<String, Vec<NodeRec>>,
     pub edge_exists: HashSet<String>,
     pub retired_edges: HashSet<String>,
     pub edge_endpoints: HashMap<String, (String, String)>,
-    pub active_edges: Vec<EdgeRec>,
+    active_edges: LiveSlots<String, EdgeRec>,
     pub active_edge_by_id: HashMap<String, EdgeRec>,
     pub edges_from: HashMap<String, Vec<EdgeRec>>,
     pub edges_to: HashMap<String, Vec<EdgeRec>>,
     pub claim_exists: HashSet<String>,
     pub retired_claims: HashSet<String>,
     pub claim_lease: HashMap<String, ClaimRec>,
-    pub live_leases: Vec<ClaimRec>,
+    live_leases: LiveSlots<String, ClaimRec>,
     pub leases_by_node: HashMap<String, Vec<ClaimRec>>,
     pub claim_history: HashMap<String, Vec<ClaimRec>>,
     pub recorded_at: HashMap<u64, i64>,
@@ -91,7 +184,7 @@ impl GraphIndex {
             if !seen.insert(key) {
                 continue;
             }
-            self.active_nodes.push(row.clone());
+            self.active_nodes.push_raw(row.clone());
             self.active_nodes_by_id
                 .entry(row.node_id.clone())
                 .or_default()
@@ -101,6 +194,7 @@ impl GraphIndex {
         for rows in self.active_nodes_by_id.values_mut() {
             rows.reverse();
         }
+        self.active_nodes.reindex(node_slot_key);
     }
 
     fn rebuild_edges(&mut self, state: &GraphState) {
@@ -133,6 +227,7 @@ impl GraphIndex {
         for rows in self.edges_to.values_mut() {
             rows.reverse();
         }
+        self.active_edges.reindex(edge_slot_key);
     }
 
     fn rebuild_claims(&mut self, state: &GraphState) {
@@ -151,7 +246,7 @@ impl GraphIndex {
         }
         for row in state.claims.iter().rev() {
             if self.lease_live(row) {
-                self.live_leases.push(row.clone());
+                self.live_leases.push_raw(row.clone());
                 self.leases_by_node
                     .entry(row.node_id.clone())
                     .or_default()
@@ -162,6 +257,7 @@ impl GraphIndex {
         for rows in self.leases_by_node.values_mut() {
             rows.reverse();
         }
+        self.live_leases.reindex(lease_slot_key);
     }
 
     fn rebuild_changes(&mut self, state: &GraphState) {
@@ -207,7 +303,7 @@ impl GraphIndex {
     }
 
     fn push_active_edge_back(&mut self, row: &EdgeRec) {
-        self.active_edges.push(row.clone());
+        self.active_edges.push_raw(row.clone());
         self.active_edge_by_id
             .insert(row.edge_id.clone(), row.clone());
         self.edges_from
@@ -218,6 +314,18 @@ impl GraphIndex {
             .entry(row.dst_node_id.clone())
             .or_default()
             .push(row.clone());
+    }
+
+    pub fn live_nodes_rev(&self) -> impl Iterator<Item = &NodeRec> + '_ {
+        self.active_nodes.live_rev()
+    }
+
+    pub fn live_edges_rev(&self) -> impl Iterator<Item = &EdgeRec> + '_ {
+        self.active_edges.live_rev()
+    }
+
+    pub fn live_leases_rev(&self) -> impl Iterator<Item = &ClaimRec> + '_ {
+        self.live_leases.live_rev()
     }
 
     pub fn note_event(&mut self, event: &EventRow) {
@@ -258,15 +366,23 @@ impl GraphIndex {
 
     fn retire_node(&mut self, nid: &str) {
         self.retired_nodes.insert(nid.to_string());
-        self.active_nodes.retain(|row| row.node_id != nid);
-        self.active_nodes_by_id.remove(nid);
+        if let Some(rows) = self.active_nodes_by_id.remove(nid) {
+            for row in rows {
+                self.active_nodes.tombstone(&node_slot_key(&row));
+            }
+        }
         self.drop_leases_for_node(nid);
         self.drop_edges_touching(nid);
+        self.active_nodes.compact(node_slot_key);
     }
 
     fn drop_leases_for_node(&mut self, nid: &str) {
-        self.live_leases.retain(|row| row.node_id != nid);
-        self.leases_by_node.remove(nid);
+        if let Some(rows) = self.leases_by_node.remove(nid) {
+            for row in rows {
+                self.live_leases.tombstone(&row.claim_id);
+            }
+        }
+        self.live_leases.compact(lease_slot_key);
     }
 
     fn drop_edges_touching(&mut self, nid: &str) {
@@ -287,15 +403,16 @@ impl GraphIndex {
     }
 
     fn bump_active_node(&mut self, row: &NodeRec) {
-        self.active_nodes
-            .retain(|item| !(item.node_id == row.node_id && item.kind == row.kind));
-        self.active_nodes.push(row.clone());
+        let key = node_slot_key(row);
+        self.active_nodes.tombstone(&key);
+        self.active_nodes.insert(key, row.clone());
         let list = self
             .active_nodes_by_id
             .entry(row.node_id.clone())
             .or_default();
         list.retain(|item| item.kind != row.kind);
         list.push(row.clone());
+        self.active_nodes.compact(node_slot_key);
     }
 
     pub fn note_edge(&mut self, row: &EdgeRec) {
@@ -319,7 +436,7 @@ impl GraphIndex {
     }
 
     fn bump_active_edge(&mut self, row: &EdgeRec) {
-        self.active_edges.push(row.clone());
+        self.active_edges.insert(row.edge_id.clone(), row.clone());
         self.active_edge_by_id
             .insert(row.edge_id.clone(), row.clone());
         self.edges_from
@@ -330,19 +447,21 @@ impl GraphIndex {
             .entry(row.dst_node_id.clone())
             .or_default()
             .push(row.clone());
+        self.active_edges.compact(edge_slot_key);
     }
 
     fn drop_active_edge(&mut self, edge_id: &str) {
         let Some(row) = self.active_edge_by_id.remove(edge_id) else {
             return;
         };
-        self.active_edges.retain(|item| item.edge_id != edge_id);
+        self.active_edges.tombstone(&row.edge_id);
         if let Some(list) = self.edges_from.get_mut(&row.src_node_id) {
             list.retain(|item| item.edge_id != edge_id);
         }
         if let Some(list) = self.edges_to.get_mut(&row.dst_node_id) {
             list.retain(|item| item.edge_id != edge_id);
         }
+        self.active_edges.compact(edge_slot_key);
     }
 
     pub fn note_claim(&mut self, row: &ClaimRec) {
@@ -360,19 +479,21 @@ impl GraphIndex {
             return;
         }
         if self.lease_live(row) {
-            self.live_leases.push(row.clone());
+            self.live_leases.insert(row.claim_id.clone(), row.clone());
             self.leases_by_node
                 .entry(row.node_id.clone())
                 .or_default()
                 .push(row.clone());
+            self.live_leases.compact(lease_slot_key);
         }
     }
 
     fn drop_live_lease(&mut self, claim_id: &str, node_id: &str) {
-        self.live_leases.retain(|row| row.claim_id != claim_id);
+        self.live_leases.tombstone(claim_id);
         if let Some(list) = self.leases_by_node.get_mut(node_id) {
             list.retain(|row| row.claim_id != claim_id);
         }
+        self.live_leases.compact(lease_slot_key);
     }
 }
 
