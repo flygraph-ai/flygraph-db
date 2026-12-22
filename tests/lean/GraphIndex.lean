@@ -19644,6 +19644,39 @@ theorem indexedTrace_edgeFirst (t0 : Timestamp) (ops : List (Timestamp × WriteO
   | step ops s now op eid g' hs hstep ih =>
     exact applyChecked_preserves_edgeFirst s now op ih
 
+theorem checkAgrees_ok_iff (c : Except CheckErr EventRow)
+    (st : Except StoreError (EventId × GraphState)) (h : CheckAgrees c st) :
+    c.isOk = st.isOk := by
+  cases c with
+  | error e =>
+    cases st with
+    | error e' =>
+      rfl
+    | ok pair =>
+      simp [CheckAgrees] at h
+  | ok ev =>
+    cases st with
+    | error e' =>
+      simp [CheckAgrees] at h
+    | ok pair =>
+      rfl
+
+inductive CheckTrace (t0 : Timestamp) : List (Timestamp × WriteOp) → RecState → Prop where
+  | genesis : CheckTrace t0 [] (genesisIndexed t0)
+  | step (ops : List (Timestamp × WriteOp)) (s : RecState) (now : Timestamp) (op : WriteOp)
+      (hs : CheckTrace t0 ops s)
+      (hcheck : (checkOp s now op).isOk = true) :
+      CheckTrace t0 (ops ++ [(now, op)]) (applyChecked s (nextEventRec s now) op)
+
+theorem checkTrace_edgeFirst (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : CheckTrace t0 ops s) :
+    EdgeFirstRepresent s.index s.edges := by
+  induction h with
+  | genesis =>
+    exact genesis_edgeFirst_represent t0
+  | step ops s now op hs hcheck ih =>
+    exact applyChecked_preserves_edgeFirst s now op ih
+
 theorem checkOp_agrees (s : RecState) (now : Timestamp) (op : WriteOp)
     (hreach : Reachable (toCore s)) (hrep : IndexRepresents s)
     (hfirst : EdgeFirstRepresent s.index s.edges) :
@@ -19663,5 +19696,60 @@ theorem checkOp_agrees (s : RecState) (now : Timestamp) (op : WriteOp)
     exact checkOp_retireClaim_agrees s now cid hrep
   | transferClaim oldCid newHolder newExp newCid =>
     exact checkOp_transferClaim_agrees s now oldCid newHolder newExp newCid hrep
+
+theorem checkTrace_to_indexed (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : CheckTrace t0 ops s) :
+    IndexedTrace t0 ops s := by
+  induction h with
+  | genesis =>
+    exact IndexedTrace.genesis
+  | step ops s now op hs hcheck ih =>
+    have hrep := indexedTrace_represents t0 ops s ih
+    have hfirst := indexedTrace_edgeFirst t0 ops s ih
+    have hag := checkOp_agrees s now op hrep.2 hrep.1 hfirst
+    cases hstep : step (toCore s) now op with
+    | error err =>
+      have hokStep : (step (toCore s) now op).isOk = true := by
+        have := checkAgrees_ok_iff _ _ hag
+        simpa [hcheck] using this.symm
+      rw [hstep] at hokStep
+      cases hokStep
+    | ok pair =>
+      exact IndexedTrace.step ops s now op pair.1 pair.2 ih hstep
+
+theorem indexed_to_checkTrace (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    CheckTrace t0 ops s := by
+  induction h with
+  | genesis =>
+    exact CheckTrace.genesis
+  | step ops s now op eid g' hs hstep ih =>
+    have hrep := indexedTrace_represents t0 ops s hs
+    have hfirst := indexedTrace_edgeFirst t0 ops s hs
+    have hag := checkOp_agrees s now op hrep.2 hrep.1 hfirst
+    cases hcheck : checkOp s now op with
+    | error err =>
+      have hokCheck : (checkOp s now op).isOk = true := by
+        have := checkAgrees_ok_iff _ _ hag
+        have hstepOk : (step (toCore s) now op).isOk = true := by
+          rw [hstep]
+          rfl
+        simpa [hstepOk] using this
+      rw [hcheck] at hokCheck
+      cases hokCheck
+    | ok ev =>
+      have hok : (checkOp s now op).isOk = true := by
+        rw [hcheck]
+        rfl
+      exact CheckTrace.step ops s now op ih hok
+
+theorem checkTrace_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : CheckTrace t0 ops s) :
+    (∀ nid now, nodeHasActiveClaimQ s nid now = (toCore s).nodeHasActiveClaim nid now) ∧
+      activeNodesQ s = (toCore s).activeNodes ∧
+        activeEdgesQ s = (toCore s).activeEdges ∧
+          (∀ nid, edgesFromQ s nid = (toCore s).edgesFrom nid) ∧
+            (∀ nid, edgesToQ s nid = (toCore s).edgesTo nid) :=
+  indexedTrace_queries t0 ops s (checkTrace_to_indexed t0 ops s h)
 
 end GraphIndexSpec
