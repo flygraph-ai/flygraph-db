@@ -604,6 +604,68 @@ fn consecutive_snapshot_opens_with_recorded_at_and_history_times() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn event_times(store: &GraphStore) -> Vec<(u64, i64)> {
+    store
+        .graph_state()
+        .events()
+        .iter()
+        .map(|event| (event.event_id, event.recorded_at))
+        .collect()
+}
+
+fn assert_same_history(store: &mut GraphStore, events: &[(u64, i64)]) {
+    assert_eq!(event_times(store), events);
+    for (eid, recorded_at) in events {
+        assert_eq!(store.graph_state().recorded_at(*eid), *recorded_at);
+    }
+}
+
+#[test]
+fn moving_bad_id_snapshot_away_rebuilds_from_log() {
+    let dir = temp_dir("index-recover");
+    let mut store = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    store
+        .add_kind(40, "person")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    store
+        .record_node(50, "n1", "person", Some("ann"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    store
+        .acquire_claim(90, "n1", "ann", 1_000, "c1")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    store.write_snapshot().unwrap_or_else(|e| panic!("{e:?}"));
+    let before_events = event_times(&store);
+    let before_nodes = store.node_history("n1").unwrap_or_else(|e| panic!("{e:?}"));
+    let before_claims = store
+        .claim_history("n1")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    drop(store);
+    plant_snapshot(&dir, &snapshot_with_event_ids(gapped_event_ids(2)));
+    let opened = GraphStore::open_existing(&dir);
+    assert!(matches!(
+        opened,
+        Err(StoreError::Storage(message)) if message == "STORAGE: corrupt graph snapshot"
+    ));
+    let moved = dir.with_extension("snapshot-moved");
+    fs::rename(dir.join("snapshot.fgsnap"), &moved).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut reopened = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_same_history(&mut reopened, &before_events);
+    assert_eq!(
+        reopened
+            .node_history("n1")
+            .unwrap_or_else(|e| panic!("{e:?}")),
+        before_nodes
+    );
+    assert_eq!(
+        reopened
+            .claim_history("n1")
+            .unwrap_or_else(|e| panic!("{e:?}")),
+        before_claims
+    );
+    let _ = fs::remove_file(&moved);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn graphstore_snapshot_reopens_after_skipped_payload() {
     let dir = temp_dir("index-skip-snap");
