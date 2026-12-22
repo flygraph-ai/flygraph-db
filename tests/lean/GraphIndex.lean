@@ -19830,6 +19830,123 @@ theorem snapshot_tail_toCore (t0 : Timestamp) (pre tail : List (Timestamp × Wri
   have := htailCore tail s' htail
   simpa [rebuiltState_toCore] using this
 
+theorem snapshot_tail_queries (t0 : Timestamp) (pre tail : List (Timestamp × WriteOp))
+    (s s' : RecState)
+    (hpre : IndexedTrace t0 pre s)
+    (htail : IndexedFrom (rebuiltState s) tail s') :
+    (∀ nid now, nodeHasActiveClaimQ s' nid now = (toCore s').nodeHasActiveClaim nid now) ∧
+      activeNodesQ s' = (toCore s').activeNodes ∧
+        activeEdgesQ s' = (toCore s').activeEdges ∧
+          (∀ nid, edgesFromQ s' nid = (toCore s').edgesFrom nid) ∧
+            (∀ nid, edgesToQ s' nid = (toCore s').edgesTo nid) := by
+  have hrep := rebuilt_from_represents s (indexedTrace_represents t0 pre s hpre).2 tail s' htail
+  refine ⟨?_, activeNodesQ_eq_core s' hrep.2 hrep.1, activeEdgesQ_eq_core s' hrep.2 hrep.1, ?_, ?_⟩
+  · intro nid now
+    exact nodeHasActiveClaimQ_eq_core s' nid now hrep.1
+  · intro nid
+    exact edgesFromQ_eq_core s' hrep.2 hrep.1 nid
+  · intro nid
+    exact edgesToQ_eq_core s' hrep.2 hrep.1 nid
+
+inductive CheckFrom (s0 : RecState) : List (Timestamp × WriteOp) → RecState → Prop where
+  | start : CheckFrom s0 [] s0
+  | step (ops : List (Timestamp × WriteOp)) (s : RecState) (now : Timestamp) (op : WriteOp)
+      (hs : CheckFrom s0 ops s)
+      (hcheck : (checkOp s now op).isOk = true) :
+      CheckFrom s0 (ops ++ [(now, op)]) (applyChecked s (nextEventRec s now) op)
+
+theorem checkFrom_edgeFirst (s0 : RecState) (ops : List (Timestamp × WriteOp)) (s : RecState)
+    (hfirst0 : EdgeFirstRepresent s0.index s0.edges)
+    (h : CheckFrom s0 ops s) :
+    EdgeFirstRepresent s.index s.edges := by
+  induction h with
+  | start =>
+    exact hfirst0
+  | step ops s now op hs hcheck ih =>
+    exact applyChecked_preserves_edgeFirst s now op ih
+
+theorem checkFrom_to_indexedFrom (s0 : RecState) (ops : List (Timestamp × WriteOp))
+    (s : RecState)
+    (hrep0 : IndexRepresents s0) (hreach0 : Reachable (toCore s0))
+    (hfirst0 : EdgeFirstRepresent s0.index s0.edges)
+    (h : CheckFrom s0 ops s) :
+    IndexedFrom s0 ops s := by
+  induction h with
+  | start =>
+    exact IndexedFrom.start
+  | step ops s now op hs hcheck ih =>
+    have hrep := indexedFrom_represents s0 ops s hrep0 hreach0 ih
+    have hfirst := checkFrom_edgeFirst s0 ops s hfirst0 hs
+    have hag := checkOp_agrees s now op hrep.2 hrep.1 hfirst
+    cases hstep : step (toCore s) now op with
+    | error err =>
+      have hokStep : (step (toCore s) now op).isOk = true := by
+        have := checkAgrees_ok_iff _ _ hag
+        simpa [hcheck] using this.symm
+      rw [hstep] at hokStep
+      cases hokStep
+    | ok pair =>
+      exact IndexedFrom.step ops s now op pair.1 pair.2 ih hstep
+
+theorem indexedFrom_edgeFirst (s0 : RecState) (ops : List (Timestamp × WriteOp))
+    (s : RecState)
+    (hfirst0 : EdgeFirstRepresent s0.index s0.edges)
+    (h : IndexedFrom s0 ops s) :
+    EdgeFirstRepresent s.index s.edges := by
+  induction h with
+  | start =>
+    exact hfirst0
+  | step ops s now op eid g' hs hstep ih =>
+    exact applyChecked_preserves_edgeFirst s now op ih
+
+theorem indexedFrom_to_checkFrom (s0 : RecState) (ops : List (Timestamp × WriteOp))
+    (s : RecState)
+    (hrep0 : IndexRepresents s0) (hreach0 : Reachable (toCore s0))
+    (hfirst0 : EdgeFirstRepresent s0.index s0.edges)
+    (h : IndexedFrom s0 ops s) :
+    CheckFrom s0 ops s := by
+  induction h with
+  | start =>
+    exact CheckFrom.start
+  | step ops s now op eid g' hs hstep ih =>
+    have hrep := indexedFrom_represents s0 ops s hrep0 hreach0 hs
+    have hfirst := indexedFrom_edgeFirst s0 ops s hfirst0 hs
+    have hag := checkOp_agrees s now op hrep.2 hrep.1 hfirst
+    cases hcheck : checkOp s now op with
+    | error err =>
+      have hokCheck : (checkOp s now op).isOk = true := by
+        have := checkAgrees_ok_iff _ _ hag
+        have hstepOk : (step (toCore s) now op).isOk = true := by
+          rw [hstep]
+          rfl
+        simpa [hstepOk] using this
+      rw [hcheck] at hokCheck
+      cases hokCheck
+    | ok ev =>
+      have hok : (checkOp s now op).isOk = true := by
+        rw [hcheck]
+        rfl
+      exact CheckFrom.step ops s now op ih hok
+
+theorem checkTrace_snapshot_tail_queries (t0 : Timestamp)
+    (pre tail : List (Timestamp × WriteOp)) (s s' : RecState)
+    (hpre : CheckTrace t0 pre s)
+    (htail : CheckFrom (rebuiltState s) tail s') :
+    (∀ nid now, nodeHasActiveClaimQ s' nid now = (toCore s').nodeHasActiveClaim nid now) ∧
+      activeNodesQ s' = (toCore s').activeNodes ∧
+        activeEdgesQ s' = (toCore s').activeEdges ∧
+          (∀ nid, edgesFromQ s' nid = (toCore s').edgesFrom nid) ∧
+            (∀ nid, edgesToQ s' nid = (toCore s').edgesTo nid) := by
+  have hpreI := checkTrace_to_indexed t0 pre s hpre
+  have hreach := (indexedTrace_represents t0 pre s hpreI).2
+  have hreb := rebuild_index_represents s hreach
+  have hfirst : EdgeFirstRepresent (rebuiltState s).index (rebuiltState s).edges :=
+    rebuild_edgeFirst_represent s
+  have htailI :=
+    checkFrom_to_indexedFrom (rebuiltState s) tail s' hreb
+      (by simpa [rebuiltState_toCore] using hreach) hfirst htail
+  exact snapshot_tail_queries t0 pre tail s s' hpreI htailI
+
 theorem activeNodeQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
     (hrep : IndexRepresents s) (nid : NodeId) :
     activeNodeQ s nid = (toCore s).nodeById nid := by
