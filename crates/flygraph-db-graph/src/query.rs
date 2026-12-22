@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use crate::index::vocab_wire;
 use crate::model::{
-    Change, ClaimRec, EdgeRec, EventId, GraphState, NodeRec, Recorded, VocabAction, VocabState,
-    to_event_id,
+    Change, ClaimRec, EdgeRec, EventId, EventRow, GraphState, NodeRec, Recorded, VocabAction,
+    VocabState, to_event_id,
 };
 
 fn max_ts(a: i64, b: i64) -> i64 {
@@ -56,7 +56,9 @@ impl GraphState {
     }
 
     pub fn edge_endpoints(&self, eid: &str) -> Option<(String, String)> {
-        self.index.edge_endpoints.get(eid).cloned()
+        let idx = *self.index.edge_first.get(eid)?;
+        let row = self.edges.get(idx)?;
+        Some((row.src_node_id.clone(), row.dst_node_id.clone()))
     }
 
     pub fn edge_endpoints_mismatch(&self, eid: &str, src: &str, dst: &str) -> bool {
@@ -75,7 +77,8 @@ impl GraphState {
     }
 
     pub fn claim_lease(&self, cid: &str) -> Option<&ClaimRec> {
-        self.index.claim_lease.get(cid)
+        let idx = *self.index.claim_lease.get(cid)?;
+        self.claims.get(idx)
     }
 
     pub fn active_vocabulary(&self) -> Vec<String> {
@@ -93,26 +96,43 @@ impl GraphState {
         }
     }
 
+    fn live_nodes_rev(&self) -> impl Iterator<Item = &NodeRec> + '_ {
+        self.index
+            .live_nodes_rev()
+            .filter_map(|idx| self.nodes.get(idx))
+    }
+
+    fn live_edges_rev(&self) -> impl Iterator<Item = &EdgeRec> + '_ {
+        self.index
+            .live_edges_rev()
+            .filter_map(|idx| self.edges.get(idx))
+    }
+
+    fn live_leases_rev(&self) -> impl Iterator<Item = &ClaimRec> + '_ {
+        self.index
+            .live_leases_rev()
+            .filter_map(|idx| self.claims.get(idx))
+    }
+
     pub fn active_nodes_rec(&self) -> Vec<NodeRec> {
-        self.index.live_nodes_rev().cloned().collect()
+        self.live_nodes_rev().cloned().collect()
     }
 
     pub fn active_nodes(&self) -> Vec<crate::model::NodeRow> {
-        self.index.live_nodes_rev().map(NodeRec::to_row).collect()
+        self.live_nodes_rev().map(NodeRec::to_row).collect()
     }
 
     pub fn active_edges_rec(&self) -> Vec<EdgeRec> {
-        self.index.live_edges_rev().cloned().collect()
+        self.live_edges_rev().cloned().collect()
     }
 
     pub fn active_edges(&self) -> Vec<crate::model::EdgeRow> {
-        self.index.live_edges_rev().map(EdgeRec::to_row).collect()
+        self.live_edges_rev().map(EdgeRec::to_row).collect()
     }
 
     pub fn active_claims_rec(&self, now: i64) -> Vec<ClaimRec> {
         let clock = max_ts(self.last_recorded_at(), now);
-        self.index
-            .live_leases_rev()
+        self.live_leases_rev()
             .filter(|c| clock < c.expires_at)
             .cloned()
             .collect()
@@ -125,28 +145,36 @@ impl GraphState {
             .collect()
     }
 
-    pub fn node_has_active_claim(&self, nid: &str, now: i64) -> bool {
-        let clock = max_ts(self.last_recorded_at(), now);
+    fn lease_rows(&self, nid: &str) -> impl Iterator<Item = &ClaimRec> + '_ {
         self.index
             .leases_by_node
             .get(nid)
-            .map(|rows| rows.iter().any(|c| clock < c.expires_at))
-            .unwrap_or(false)
+            .into_iter()
+            .flatten()
+            .filter_map(|idx| self.claims.get(*idx))
+    }
+
+    pub fn node_has_active_claim(&self, nid: &str, now: i64) -> bool {
+        let clock = max_ts(self.last_recorded_at(), now);
+        self.lease_rows(nid).any(|c| clock < c.expires_at)
     }
 
     pub fn active_node(&self, node_id: &str) -> Vec<crate::model::NodeRow> {
         self.index
             .active_nodes_by_id
             .get(node_id)
-            .map(|rows| rows.iter().rev().map(NodeRec::to_row).collect())
+            .map(|rows| {
+                rows.iter()
+                    .rev()
+                    .filter_map(|idx| self.nodes.get(*idx).map(NodeRec::to_row))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     pub fn active_edge(&self, edge_id: &str) -> Option<crate::model::EdgeRow> {
-        self.index
-            .active_edge_by_id
-            .get(edge_id)
-            .map(EdgeRec::to_row)
+        let idx = self.index.active_edge_offset(edge_id)?;
+        self.edges.get(idx).map(EdgeRec::to_row)
     }
 
     pub fn active_lease(&self, node_id: &str, now: i64) -> Option<crate::model::ClaimRow> {
@@ -154,6 +182,7 @@ impl GraphState {
         self.index.leases_by_node.get(node_id).and_then(|rows| {
             rows.iter()
                 .rev()
+                .filter_map(|idx| self.claims.get(*idx))
                 .find(|c| clock < c.expires_at)
                 .map(ClaimRec::to_row)
         })
@@ -164,9 +193,9 @@ impl GraphState {
             return false;
         }
         self.index
-            .latest_node
+            .carried_kinds
             .get(nid)
-            .map(|kinds| kinds.contains_key(k))
+            .map(|kinds| kinds.contains(k))
             .unwrap_or(false)
     }
 
@@ -181,14 +210,12 @@ impl GraphState {
         limit: u32,
     ) -> Vec<crate::model::NodeRow> {
         let matching = self
-            .index
             .live_nodes_rev()
             .filter(|r| self.matches_kinds(all_of, none_of, &r.node_id))
             .map(|r| r.node_id.clone());
         let ids = distinct_ids(matching, limit as usize);
         let selected: HashSet<String> = ids.into_iter().collect();
-        self.index
-            .live_nodes_rev()
+        self.live_nodes_rev()
             .filter(|r| selected.contains(&r.node_id))
             .map(NodeRec::to_row)
             .collect()
@@ -225,7 +252,12 @@ impl GraphState {
         self.index
             .edges_from
             .get(node_id)
-            .map(|rows| rows.iter().rev().map(EdgeRec::to_row).collect())
+            .map(|rows| {
+                rows.iter()
+                    .rev()
+                    .filter_map(|idx| self.edges.get(*idx).map(EdgeRec::to_row))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -233,12 +265,22 @@ impl GraphState {
         self.index
             .edges_to
             .get(node_id)
-            .map(|rows| rows.iter().rev().map(EdgeRec::to_row).collect())
+            .map(|rows| {
+                rows.iter()
+                    .rev()
+                    .filter_map(|idx| self.edges.get(*idx).map(EdgeRec::to_row))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
+    fn event_row(&self, eid: u64) -> Option<&EventRow> {
+        let idx = eid.checked_sub(1)? as usize;
+        self.events.get(idx).filter(|event| event.event_id == eid)
+    }
+
     pub fn recorded_at(&self, eid: u64) -> i64 {
-        self.index.recorded_at.get(&eid).copied().unwrap_or(0)
+        self.event_row(eid).map(|e| e.recorded_at).unwrap_or(0)
     }
 
     pub fn node_history(&self, node_id: &str) -> Vec<Recorded<crate::model::NodeRow>> {
@@ -248,10 +290,13 @@ impl GraphState {
             .map(|rows| {
                 rows.iter()
                     .rev()
-                    .map(|r| Recorded {
-                        event_id: to_event_id(r.event_id),
-                        recorded_at: self.recorded_at(r.event_id),
-                        row: r.to_row(),
+                    .filter_map(|idx| {
+                        let r = self.nodes.get(*idx)?;
+                        Some(Recorded {
+                            event_id: to_event_id(r.event_id),
+                            recorded_at: self.recorded_at(r.event_id),
+                            row: r.to_row(),
+                        })
                     })
                     .collect()
             })
@@ -265,10 +310,13 @@ impl GraphState {
             .map(|rows| {
                 rows.iter()
                     .rev()
-                    .map(|c| Recorded {
-                        event_id: to_event_id(c.event_id),
-                        recorded_at: self.recorded_at(c.event_id),
-                        row: c.to_row(),
+                    .filter_map(|idx| {
+                        let c = self.claims.get(*idx)?;
+                        Some(Recorded {
+                            event_id: to_event_id(c.event_id),
+                            recorded_at: self.recorded_at(c.event_id),
+                            row: c.to_row(),
+                        })
                     })
                     .collect()
             })
@@ -286,17 +334,14 @@ impl GraphState {
             if taken == limit {
                 break;
             }
-            self.push_event_changes(event.event_id, &mut out);
+            self.push_event_changes(event, &mut out);
             taken += 1;
         }
         out
     }
 
-    fn push_event_changes(&self, eid: u64, out: &mut Vec<Recorded<Change>>) {
-        let Some(event) = self.index.events_by_id.get(&eid) else {
-            return;
-        };
-        let Some(changes) = self.index.changes_at.get(&eid) else {
+    fn push_event_changes(&self, event: &EventRow, out: &mut Vec<Recorded<Change>>) {
+        let Some(changes) = self.index.changes_at.get(&event.event_id) else {
             return;
         };
         for change in changes {

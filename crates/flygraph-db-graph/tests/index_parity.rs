@@ -213,6 +213,39 @@ fn compare_stores(left: &mut GraphStore, right: &mut GraphStore, now: i64) {
             .events_after(EventId(0), 16)
             .unwrap_or_else(|e| panic!("{e:?}"))
     );
+    compare_store_node_views(left, right, now);
+}
+
+fn compare_store_node_views(left: &mut GraphStore, right: &mut GraphStore, now: i64) {
+    for nid in ["n1", "n2", "n3", "n4"] {
+        assert_eq!(
+            left.active_node(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.active_node(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.edges_from(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.edges_from(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.edges_to(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.edges_to(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.node_history(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.node_history(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.claim_history(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.claim_history(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.active_lease(nid, now)
+                .unwrap_or_else(|e| panic!("{e:?}")),
+            right
+                .active_lease(nid, now)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+        );
+    }
 }
 
 fn replay_oracle(ops: &[(i64, WriteOp)]) -> OracleState {
