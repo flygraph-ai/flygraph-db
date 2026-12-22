@@ -128,15 +128,13 @@ def recordAfterAcquire (s : GraphState) (now : Timestamp)
     let row : NodeRow := { eventId := ev.eventId, nodeId := nid, kind := k, value := val }
     .ok { s with events := ev :: s.events, nodes := row :: s.nodes }
 
-def retireAfterAcquire (s : GraphState) (now : Timestamp) (cid : ClaimId) : GraphState :=
+def retireAfterAcquire (s : GraphState) (now : Timestamp) (cid : ClaimId)
+    (nid : NodeId) (holder : String) (exp : Timestamp) : GraphState :=
   let ev := nextEvent s now
-  match s.claimLease cid with
-  | none => s
-  | some old =>
-    let row : ClaimRow :=
-      { eventId := ev.eventId, claimId := cid, nodeId := old.nodeId,
-        holder := old.holder, kind := kRetired, expiresAt := old.expiresAt }
-    { s with events := ev :: s.events, claims := row :: s.claims }
+  let row : ClaimRow :=
+    { eventId := ev.eventId, claimId := cid, nodeId := nid,
+      holder := holder, kind := kRetired, expiresAt := exp }
+  { s with events := ev :: s.events, claims := row :: s.claims }
 
 def compiledWindowB (s : GraphState) (t1 t2 t3 : Timestamp)
     (n h : String) (x : Timestamp) (c k : String) (v : Option String) :
@@ -149,9 +147,9 @@ def compiledWindowB (s : GraphState) (t1 t2 t3 : Timestamp)
   | .ok s1 =>
     match recordAfterAcquire s1 t2 n k v with
     | .error err =>
-      (retireAfterAcquire s1 t3 c, [{ index := 1, error := err }])
+      (retireAfterAcquire s1 t3 c n h x, [{ index := 1, error := err }])
     | .ok s2 =>
-      (retireAfterAcquire s2 t3 c, [])
+      (retireAfterAcquire s2 t3 c n h x, [])
 
 def windowOps (t1 t2 t3 : Timestamp) (n h : String) (x : Timestamp) (c k : String)
     (v : Option String) : List TimedWrite :=
@@ -475,13 +473,17 @@ theorem recordAfterAcquire_eq_specializedRecord (s : GraphState) (now : Timestam
   simp [hret, hex]
 
 theorem retireAfterAcquire_eq_skip (s : GraphState) (now : Timestamp) (cid : ClaimId)
-    (hlease : ∃ old, s.claimLease cid = some old) (hret : s.claimRetired cid = false) :
-    retireAfterAcquire s now cid = (skipStep s now (.retireClaim cid)).1 ∧
+    (nid : NodeId) (holder : String) (exp : Timestamp)
+    (hlease : ∃ old, s.claimLease cid = some old ∧ old.nodeId = nid ∧ old.holder = holder ∧
+      old.expiresAt = exp)
+    (hret : s.claimRetired cid = false) :
+    retireAfterAcquire s now cid nid holder exp = (skipStep s now (.retireClaim cid)).1 ∧
       (skipStep s now (.retireClaim cid)).2 = none := by
-  rcases hlease with ⟨old, hold⟩
-  have hok : specializedRetire s now cid = .ok (retireAfterAcquire s now cid) := by
+  rcases hlease with ⟨old, hold, hnid, hholder, hexp⟩
+  have hok : specializedRetire s now cid =
+      .ok (retireAfterAcquire s now cid nid holder exp) := by
     unfold specializedRetire retireAfterAcquire
-    simp [hold, hret]
+    simp [hold, hret, hnid, hholder, hexp]
   have hstep := specializedRetire_eq_step s now cid
   rw [hok] at hstep
   cases hs : step s now (.retireClaim cid) with
@@ -534,15 +536,17 @@ theorem compiled_window_b_eq_replaySkipping (s : GraphState) (t1 t2 t3 : Timesta
         rw [hrb] at this
         simp [skipExcept] at this
         exact congrArg Prod.fst this
-      have hlease :=
-        retire_unknown_claim_settled_after_acquire s s1 s1 t1 t2 n h x c k v _ hstep hs2
+      have hlease0 := acquire_ok_claimLease s s1 t1 n h x c (s.lastEventId + 1) hstep
+      have hlease :
+          ∃ old, s1.claimLease c = some old ∧ old.nodeId = n ∧ old.holder = h ∧ old.expiresAt = x :=
+        ⟨_, hlease0, rfl, rfl, rfl⟩
       have hnot :=
         retire_live_after_acquire s s1 s1 t1 t2 n h x c k v _ hstep hs2
-      have hreti := retireAfterAcquire_eq_skip s1 t3 c hlease hnot
+      have hreti := retireAfterAcquire_eq_skip s1 t3 c n h x hlease hnot
       have hskipR : skipExcept s1 (specializedRetire s1 t3 c) =
-          (retireAfterAcquire s1 t3 c, none) := by
+          (retireAfterAcquire s1 t3 c n h x, none) := by
         have hs := skipExcept_specializedRetire s1 t3 c
-        have hpair : skipStep s1 t3 (.retireClaim c) = (retireAfterAcquire s1 t3 c, none) := by
+        have hpair : skipStep s1 t3 (.retireClaim c) = (retireAfterAcquire s1 t3 c n h x, none) := by
           cases hp : skipStep s1 t3 (.retireClaim c) with
           | mk st er =>
             simp [hp] at hreti
@@ -550,7 +554,7 @@ theorem compiled_window_b_eq_replaySkipping (s : GraphState) (t1 t2 t3 : Timesta
         simp [hs, hpair]
       have hsr : specializedRecord s1 t2 n k v = .error err := by
         rw [← recordAfterAcquire_eq_specializedRecord s1 t2 n k v hret hex, hrb]
-      have hsret : specializedRetire s1 t3 c = .ok (retireAfterAcquire s1 t3 c) := by
+      have hsret : specializedRetire s1 t3 c = .ok (retireAfterAcquire s1 t3 c n h x) := by
         have := hskipR
         simp [skipExcept] at this
         cases hs : specializedRetire s1 t3 c with
@@ -571,15 +575,22 @@ theorem compiled_window_b_eq_replaySkipping (s : GraphState) (t1 t2 t3 : Timesta
         rw [hrb] at this
         simp [skipExcept] at this
         exact congrArg Prod.fst this
-      have hlease :=
-        retire_unknown_claim_settled_after_acquire s s1 s2 t1 t2 n h x c k v _ hstep hs2
+      have hlease0 := acquire_ok_claimLease s s1 t1 n h x c (s.lastEventId + 1) hstep
+      have hc : s2.claims = s1.claims := by
+        have := skip_record_claims s1 t2 n k v
+        simpa [hs2] using this
+      have hlease :
+          ∃ old, s2.claimLease c = some old ∧ old.nodeId = n ∧ old.holder = h ∧ old.expiresAt = x := by
+        refine ⟨{ eventId := s.lastEventId + 1, claimId := c, nodeId := n, holder := h,
+                  kind := kLease, expiresAt := x }, ?_, rfl, rfl, rfl⟩
+        rw [claims_eq_claimLease s1 s2 hc, hlease0]
       have hnot :=
         retire_live_after_acquire s s1 s2 t1 t2 n h x c k v _ hstep hs2
-      have hreti := retireAfterAcquire_eq_skip s2 t3 c hlease hnot
+      have hreti := retireAfterAcquire_eq_skip s2 t3 c n h x hlease hnot
       have hskipR : skipExcept s2 (specializedRetire s2 t3 c) =
-          (retireAfterAcquire s2 t3 c, none) := by
+          (retireAfterAcquire s2 t3 c n h x, none) := by
         have hs := skipExcept_specializedRetire s2 t3 c
-        have hpair : skipStep s2 t3 (.retireClaim c) = (retireAfterAcquire s2 t3 c, none) := by
+        have hpair : skipStep s2 t3 (.retireClaim c) = (retireAfterAcquire s2 t3 c n h x, none) := by
           cases hp : skipStep s2 t3 (.retireClaim c) with
           | mk st er =>
             simp [hp] at hreti
@@ -587,7 +598,7 @@ theorem compiled_window_b_eq_replaySkipping (s : GraphState) (t1 t2 t3 : Timesta
         simp [hs, hpair]
       have hsr : specializedRecord s1 t2 n k v = .ok s2 := by
         rw [← recordAfterAcquire_eq_specializedRecord s1 t2 n k v hret hex, hrb]
-      have hsret : specializedRetire s2 t3 c = .ok (retireAfterAcquire s2 t3 c) := by
+      have hsret : specializedRetire s2 t3 c = .ok (retireAfterAcquire s2 t3 c n h x) := by
         have := hskipR
         simp [skipExcept] at this
         cases hs : specializedRetire s2 t3 c with
@@ -891,5 +902,194 @@ theorem undecodable_payload_skipped (s : GraphState) (e : Event) (rest : List Ev
   have hshift := replaySkippingLogFrom_shift 0 1 rest s
   simp [replaySkippingLog, replaySkippingLogFrom, skipLog, h]
   exact hshift.1
+
+theorem windowA_eq_B (s : GraphState) (t1 t2 t3 : Timestamp) (n h : String) (x : Timestamp)
+    (c k : String) (v : Option String) :
+    compiledWindowA s t1 t2 t3 n h x c k v = compiledWindowB s t1 t2 t3 n h x c k v := by
+  rw [compiled_window_a_eq_replaySkipping, compiled_window_b_eq_replaySkipping]
+
+theorem retire_row_carried (s s1 s2 : GraphState) (t1 t2 t3 : Timestamp) (n h : String)
+    (x : Timestamp) (c k : String) (v : Option String)
+    (h1 : specializedAcquire s t1 n h x c = .ok s1)
+    (h2 : s2.claims = s1.claims) :
+    retireAfterAcquire s2 t3 c n h x =
+      { s2 with
+        events := nextEvent s2 t3 :: s2.events
+        claims :=
+          { eventId := (nextEvent s2 t3).eventId, claimId := c, nodeId := n, holder := h,
+            kind := kRetired, expiresAt := x } :: s2.claims } := by
+  have _ := (s, s1, t1, t2, k, v)
+  have _ := h1
+  have _ := h2
+  rfl
+
+def catchUp : GraphState × Nat → List Event → GraphState × Nat
+  | p, [] => p
+  | (s, q), e :: es =>
+    if e.seq.toNat > q then catchUp (applyPayload s e, e.seq.toNat) es else catchUp (s, q) es
+
+def Inc : Nat → List Event → Prop
+  | _, [] => True
+  | q, e :: es => q < e.seq.toNat ∧ Inc e.seq.toNat es
+
+def SeqsIncrease : List Event → Prop
+  | [] => True
+  | e :: es => (∀ e' ∈ es, e.seq.toNat < e'.seq.toNat) ∧ SeqsIncrease es
+
+def eventsAfter (q : Nat) : List Event → List Event
+  | [] => []
+  | e :: es => if q < e.seq.toNat then e :: eventsAfter q es else eventsAfter q es
+
+def lastApplied (q : Nat) : List Event → Nat
+  | [] => q
+  | e :: es => if q < e.seq.toNat then lastApplied e.seq.toNat es else lastApplied q es
+
+theorem catchUp_mixed_inc (es : List Event) (s : GraphState) (q : Nat) (h : Inc q es) :
+    (catchUp (s, q) es).1 = (mixedReplayLog es s).1 := by
+  rw [mixed_replay_log_state_eq_foldl_applyPayload]
+  induction es generalizing s q with
+  | nil =>
+    rfl
+  | cons e es ih =>
+    simp [catchUp, h.1, ih _ _ h.2]
+
+theorem Inc_weaken (q r : Nat) (es : List Event) (hqr : q < r) (h : Inc r es) : Inc q es := by
+  cases es with
+  | nil =>
+    trivial
+  | cons e es =>
+    exact ⟨Nat.lt_trans hqr h.1, h.2⟩
+
+theorem eventsAfter_all_above (q : Nat) (es : List Event) (h : Inc q es) :
+    eventsAfter q es = es := by
+  induction es generalizing q with
+  | nil =>
+    rfl
+  | cons e es ih =>
+    have htail : eventsAfter q es = es := ih q (Inc_weaken q e.seq.toNat es h.1 h.2)
+    simp [eventsAfter, h.1, htail]
+
+theorem SeqsIncrease_tail (e : Event) (es : List Event) (h : SeqsIncrease (e :: es)) :
+    SeqsIncrease es :=
+  h.2
+
+theorem SeqsIncrease_later (e : Event) (es : List Event) (h : SeqsIncrease (e :: es))
+    (e' : Event) (he : e' ∈ es) : e.seq.toNat < e'.seq.toNat :=
+  h.1 e' he
+
+theorem eventsAfter_cons_le (q : Nat) (e : Event) (es : List Event)
+    (hle : e.seq.toNat ≤ q) :
+    eventsAfter q (e :: es) = eventsAfter q es := by
+  simp [eventsAfter, Nat.not_lt.mpr hle]
+
+theorem SeqsIncrease_inc (e : Event) (es : List Event) (h : SeqsIncrease (e :: es)) :
+    Inc e.seq.toNat es := by
+  induction es generalizing e with
+  | nil =>
+    trivial
+  | cons e2 rest ih =>
+    refine ⟨h.1 e2 (by simp), ?_⟩
+    apply ih e2
+    refine ⟨?_, h.2.2⟩
+    intro e' he
+    exact h.2.1 e' he
+
+theorem eventsAfter_cons_gt (q : Nat) (e : Event) (es : List Event)
+    (hgt : q < e.seq.toNat) (hinc : SeqsIncrease (e :: es)) :
+    eventsAfter q (e :: es) = e :: es := by
+  have htail := SeqsIncrease_inc e es hinc
+  have hkeep := eventsAfter_all_above q es (Inc_weaken q e.seq.toNat es hgt htail)
+  simp [eventsAfter, hgt, hkeep]
+
+theorem catchUp_seq (es : List Event) (s : GraphState) (q : Nat) :
+    (catchUp (s, q) es).2 = lastApplied q es := by
+  induction es generalizing s q with
+  | nil =>
+    rfl
+  | cons e es ih =>
+    by_cases hgt : q < e.seq.toNat
+    · simp [catchUp, lastApplied, hgt, ih]
+    · simp [catchUp, lastApplied, hgt, ih]
+
+theorem catchUp_state_foldl (es : List Event) (s : GraphState) (q : Nat)
+    (hinc : SeqsIncrease es) :
+    (catchUp (s, q) es).1 = (eventsAfter q es).foldl applyPayload s := by
+  induction es generalizing s q with
+  | nil =>
+    rfl
+  | cons e es ih =>
+    by_cases hgt : q < e.seq.toNat
+    · have hkeep := eventsAfter_cons_gt q e es hgt hinc
+      have htail : SeqsIncrease es := hinc.2
+      have hrest := eventsAfter_all_above e.seq.toNat es (SeqsIncrease_inc e es hinc)
+      simp [catchUp, hgt, hkeep, ih _ _ htail, hrest]
+    · have hle : e.seq.toNat ≤ q := Nat.le_of_not_gt hgt
+      have hdrop := eventsAfter_cons_le q e es hle
+      simp [catchUp, hgt, hdrop, ih _ _ hinc.2]
+
+theorem catchUp_mixed (es : List Event) (s : GraphState) (q : Nat)
+    (hinc : SeqsIncrease es) :
+    (catchUp (s, q) es).1 = (mixedReplayLog (eventsAfter q es) s).1 ∧
+      (catchUp (s, q) es).2 = lastApplied q es := by
+  refine ⟨?_, catchUp_seq es s q⟩
+  rw [mixed_replay_log_state_eq_foldl_applyPayload]
+  exact catchUp_state_foldl es s q hinc
+
+theorem le_lastApplied (q : Nat) (es : List Event) : q ≤ lastApplied q es := by
+  induction es generalizing q with
+  | nil =>
+    exact Nat.le_refl q
+  | cons e es ih =>
+    by_cases hgt : q < e.seq.toNat
+    · simp [lastApplied, hgt]
+      exact Nat.le_trans (Nat.le_of_lt hgt) (ih _)
+    · simp [lastApplied, hgt]
+      exact ih q
+
+theorem lastApplied_bound (q : Nat) (e : Event) (es : List Event)
+    (hinc : SeqsIncrease es) (he : e ∈ es) : e.seq.toNat ≤ lastApplied q es := by
+  induction es generalizing q with
+  | nil =>
+    cases he
+  | cons e0 rest ih =>
+    have he' : e = e0 ∨ e ∈ rest := by
+      simpa [List.mem_cons] using he
+    cases he' with
+    | inl heq =>
+      subst heq
+      by_cases hgt : q < e.seq.toNat
+      · simp [lastApplied, hgt]
+        exact le_lastApplied _ _
+      · simp [lastApplied, hgt]
+        exact Nat.le_trans (Nat.le_of_not_gt hgt) (le_lastApplied q rest)
+    | inr hin =>
+      by_cases hgt : q < e0.seq.toNat
+      · simp [lastApplied, hgt]
+        exact ih _ hinc.2 hin
+      · simp [lastApplied, hgt]
+        exact ih _ hinc.2 hin
+
+theorem catchUp_again_unchanged (es : List Event) (s : GraphState) (q : Nat)
+    (hinc : SeqsIncrease es) :
+    catchUp (catchUp (s, q) es) es = catchUp (s, q) es := by
+  let p := catchUp (s, q) es
+  have hseq := catchUp_seq es s q
+  have hbound : ∀ e ∈ es, e.seq.toNat ≤ p.2 := by
+    intro e he
+    simpa [p, hseq] using lastApplied_bound q e es hinc he
+  have hid : ∀ (es' : List Event) (s' : GraphState) (q' : Nat),
+      (∀ e ∈ es', e.seq.toNat ≤ q') → catchUp (s', q') es' = (s', q') := by
+    intro es'
+    induction es' with
+    | nil =>
+      intro s' q' _
+      rfl
+    | cons e rest ih =>
+      intro s' q' hb
+      have hle : e.seq.toNat ≤ q' := hb e (by simp)
+      have hnot : ¬ q' < e.seq.toNat := Nat.not_lt.mpr hle
+      simp [catchUp, hnot]
+      exact ih s' q' (fun e' he' => hb e' (List.mem_cons_of_mem e he'))
+  exact hid es p.1 p.2 hbound
 
 end CompiledReplay
