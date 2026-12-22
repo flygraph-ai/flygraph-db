@@ -19752,4 +19752,34 @@ theorem checkTrace_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
             (∀ nid, edgesToQ s nid = (toCore s).edgesTo nid) :=
   indexedTrace_queries t0 ops s (checkTrace_to_indexed t0 ops s h)
 
+theorem nodeActiveQ_eq_core (s : RecState) (hrep : IndexRepresents s) (nid : NodeId) :
+    nodeActiveQ s nid = (toCore s).nodeActive nid := by
+  simp [nodeActiveQ, GraphState.nodeActive, nodeExistsQ_eq_core s hrep nid,
+    nodeRetiredQ_eq_core s hrep nid]
+
+theorem activeNodeQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) (nid : NodeId) :
+    activeNodeQ s nid = (toCore s).nodeById nid := by
+  have hlist : (mapLookup s.index.activeNodesById nid).getD [] = nodeByIdRows s.nodes nid :=
+    hrep.2.2.2.2.2.2.2 nid
+  have hrows : activeNodeQ s nid =
+      ((nodeByIdRows s.nodes nid).reverse.filterMap fun i => listGet? s.nodes i) := by
+    simp [activeNodeQ, hlist]
+  have hcore : (toCore s).nodeById nid =
+      (toCore s).activeNodes.filter fun r => r.nodeId == nid := rfl
+  have hactive := activeNodeList_eq_core s hreach
+  rw [hrows, hcore, ← hactive]
+  simp [activeNodeList, nodeByIdRows, List.filter_reverse]
+  induction activeNodeRows s.nodes with
+  | nil =>
+    simp
+  | cons off rest ih =>
+    cases hg : listGet? s.nodes off with
+    | none =>
+      simp [hg, ih]
+    | some row =>
+      by_cases hid : row.nodeId = nid
+      · simp [hg, hid, ih]
+      · simp [hg, hid, ih]
+
 end GraphIndexSpec
