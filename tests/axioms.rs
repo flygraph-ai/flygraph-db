@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCES: [&str; 9] = [
+const SOURCES: [&str; 10] = [
     include_str!("lean/EventLog.lean"),
     include_str!("lean/Index.lean"),
     include_str!("lean/Segments.lean"),
@@ -13,6 +13,7 @@ const SOURCES: [&str; 9] = [
     include_str!("lean/FlygraphCore.lean"),
     include_str!("lean/GraphBridge.lean"),
     include_str!("lean/GraphTrace.lean"),
+    include_str!("lean/CompiledReplay.lean"),
 ];
 const CORE_SHA256: &str = "471bdc079eca9cf264dd7d2a05e02ca7f94dcaade89a0e91d52cd5b6e5691c0c";
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -44,6 +45,7 @@ fn compile_modules(dir: &Path) {
         "FlygraphCore.lean",
         "GraphBridge.lean",
         "GraphTrace.lean",
+        "CompiledReplay.lean",
     ] {
         let src = repo_root().join("tests/lean").join(name);
         let text = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{e:?}"));
@@ -57,6 +59,7 @@ fn compile_modules(dir: &Path) {
         "Reader.lean",
         "FlygraphCore.lean",
         "GraphBridge.lean",
+        "CompiledReplay.lean",
     ] {
         let stem = name.trim_end_matches(".lean");
         let mut cmd = Command::new("lean");
@@ -353,6 +356,12 @@ fn lean_toolchain_and_axioms() {
         "GraphBridge",
         "GraphBridge",
         &theorem_names(SOURCES[7]),
+    );
+    assert_standard_axioms(
+        &dir,
+        "CompiledReplay",
+        "CompiledReplay",
+        &theorem_names(SOURCES[9]),
     );
 }
 
