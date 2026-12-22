@@ -21288,4 +21288,171 @@ theorem eventsAfterQ_eq_core (s : RecState) (hrep : IndexRepresents s)
   | cons e rest ih =>
     simp [List.flatMap_cons, changesAtQ_eq_core s hrep e.eventId, ih]
 
+theorem dropActiveEdge_nodeHistory (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId) :
+    (dropActiveEdge idx edges eid).nodeHistory = idx.nodeHistory := by
+  unfold dropActiveEdge
+  cases idx.activeEdges.offset eid with
+  | none =>
+    rfl
+  | some off =>
+    cases hg : listGet? edges off with
+    | none =>
+      simp [hg]
+    | some row =>
+      simp [hg]
+
+theorem dropEdgesTouching_nodeHistory (idx : GraphIndex) (edges : List EdgeRow) (nid : NodeId) :
+    (dropEdgesTouching idx edges nid).nodeHistory = idx.nodeHistory := by
+  unfold dropEdgesTouching
+  induction touchingEdgeIds idx edges nid generalizing idx with
+  | nil =>
+    rfl
+  | cons eid rest ih =>
+    have := ih (dropActiveEdge idx edges eid)
+    simpa [dropActiveEdge_nodeHistory] using this
+
+theorem retireNodeIndex_nodeHistory (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).nodeHistory = idx.nodeHistory := by
+  simp [retireNodeIndex, dropLeasesForNode, dropEdgesTouching_nodeHistory]
+
+theorem noteNode_nodeHistory (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (claims : List ClaimRow) (i : Nat) (row : NodeRow)
+    (hget : listGet? nodes i = some row) :
+    (noteNode idx nodes edges claims i).nodeHistory =
+      pushListMap idx.nodeHistory row.nodeId i := by
+  unfold noteNode
+  simp [hget]
+  by_cases hr : row.kind = kRetired
+  · simp [hr, retireNodeIndex_nodeHistory]
+  · have hr' : (row.kind == kRetired) = false := beq_false_of_ne hr
+    by_cases hret : listContains idx.retiredNodes row.nodeId = true
+    · simp [hr, hr', hret]
+    · have hret' : listContains idx.retiredNodes row.nodeId = false := by
+        cases hb : listContains idx.retiredNodes row.nodeId <;> simp_all
+      simp [hr, hr', hret', bumpActiveNode, hget]
+
+theorem noteVocab_nodeHistory (idx : GraphIndex) (row : VocabRow) :
+    (noteVocab idx row).nodeHistory = idx.nodeHistory := by
+  unfold noteVocab
+  cases row.action <;> rfl
+
+theorem noteEdge_nodeHistory (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) :
+    (noteEdge idx edges i).nodeHistory = idx.nodeHistory := by
+  unfold noteEdge
+  cases hget : listGet? edges i with
+  | none =>
+    rfl
+  | some row =>
+    simp [hget]
+    by_cases hr : row.kind = kRetired
+    · simp [hr, dropActiveEdge_nodeHistory]
+    · simp [hr]
+      by_cases hret : listContains idx.retiredEdges row.edgeId = true
+      · simp [hret]
+      · simp [hret]
+        by_cases hact :
+            nodeActiveIdx
+                  { idx with
+                    edgeExists := setInsert idx.edgeExists row.edgeId
+                    edgeFirst :=
+                      if mapLookup idx.edgeFirst row.edgeId = none then
+                        mapInsert idx.edgeFirst row.edgeId i
+                      else
+                        idx.edgeFirst }
+                  row.srcNodeId = true ∧
+              nodeActiveIdx
+                  { idx with
+                    edgeExists := setInsert idx.edgeExists row.edgeId
+                    edgeFirst :=
+                      if mapLookup idx.edgeFirst row.edgeId = none then
+                        mapInsert idx.edgeFirst row.edgeId i
+                      else
+                        idx.edgeFirst }
+                  row.dstNodeId = true
+        · simp [hact, bumpActiveEdge, dropActiveEdge_nodeHistory, hget]
+        · simp [hact]
+
+theorem noteClaim_nodeHistory (idx : GraphIndex) (claims : List ClaimRow) (i : Nat) :
+    (noteClaim idx claims i).nodeHistory = idx.nodeHistory := by
+  unfold noteClaim
+  cases hget : listGet? claims i with
+  | none =>
+    rfl
+  | some row =>
+    simp [hget]
+    by_cases hr : row.kind = kRetired
+    · simp [hr, dropLiveLease]
+    · simp [hr]
+      by_cases hl :
+          leaseLiveIdx
+              { idx with
+                claimExists := setInsert idx.claimExists row.claimId
+                claimHistory := pushListMap idx.claimHistory row.nodeId i
+                claimLease :=
+                  if row.kind = kLease then mapInsert idx.claimLease row.claimId i
+                  else idx.claimLease }
+              row = true
+      · simp [hl]
+      · simp [hl]
+
+theorem noteEvent_nodeHistory (idx : GraphIndex) (ev : EventRow) :
+    (noteEvent idx ev).nodeHistory = idx.nodeHistory := by
+  unfold noteEvent
+  cases mapLookup idx.changesAt ev.eventId <;> rfl
+
+theorem sealChanges_nodeHistory (s : RecState) :
+    (sealChanges s).nodeHistory = s.index.nodeHistory := by
+  unfold sealChanges
+  cases s.events.getLast? <;> rfl
+
+theorem nodeHistoryOffsets_append (nodes : List NodeRow) (row : NodeRow) (nid : NodeId) :
+    nodeHistoryOffsets (nodes ++ [row]) nid =
+      if row.nodeId == nid then nodeHistoryOffsets nodes nid ++ [nodes.length]
+      else nodeHistoryOffsets nodes nid := by
+  unfold nodeHistoryOffsets
+  have hz : (nodes ++ [row]).zipIdx = nodes.zipIdx ++ [(row, nodes.length)] := by
+    simp [List.zipIdx_append]
+  rw [hz, List.filterMap_append]
+  by_cases hn : row.nodeId = nid
+  · simp [hn]
+  · simp [hn]
+
+theorem noteNode_preserves_nodeHistory (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (row : NodeRow)
+    (hrep : NodeHistoryRepresent idx nodes) :
+    NodeHistoryRepresent (noteNode idx (nodes ++ [row]) edges claims nodes.length)
+      (nodes ++ [row]) := by
+  intro nid
+  have hget : listGet? (nodes ++ [row]) nodes.length = some row := listGet?_append_last nodes row
+  have hnote := noteNode_nodeHistory idx (nodes ++ [row]) edges claims nodes.length row hget
+  rw [hnote, nodeHistoryOffsets_append]
+  by_cases hn : row.nodeId = nid
+  · subst hn
+    have hpush := pushListMap_lookup_self idx.nodeHistory row.nodeId nodes.length
+    simp [hpush, hrep row.nodeId]
+  · have hne : nid ≠ row.nodeId := Ne.symm hn
+    have hpush := pushListMap_lookup_ne idx.nodeHistory row.nodeId nid nodes.length hne
+    have hbeq : (row.nodeId == nid) = false := beq_false_of_ne hn
+    simp [hpush, hbeq, hrep nid]
+
+theorem nodeHistory_congr (idx idx' : GraphIndex) (nodes nodes' : List NodeRow)
+    (hidx : idx'.nodeHistory = idx.nodeHistory) (hnodes : nodes' = nodes)
+    (hrep : NodeHistoryRepresent idx nodes) :
+    NodeHistoryRepresent idx' nodes' := by
+  intro nid
+  simpa [hidx, hnodes] using hrep nid
+
+theorem genesis_nodeHistory_represent (t0 : Timestamp) :
+    NodeHistoryRepresent (genesisIndexed t0).index (genesisIndexed t0).nodes := by
+  simpa [genesisIndexed] using rebuild_nodeHistory_represent (genesisRec t0)
+
+theorem rebuild_nodeIdsOldest_represent (s : RecState) :
+    NodeIdsOldestRepresent (rebuildIndex s) s.nodes :=
+  rebuild_nodeIdsOldest_eq s
+
+theorem genesis_nodeIdsOldest_represent (t0 : Timestamp) :
+    NodeIdsOldestRepresent (genesisIndexed t0).index (genesisIndexed t0).nodes := by
+  simpa [genesisIndexed] using rebuild_nodeIdsOldest_represent (genesisRec t0)
+
 end GraphIndexSpec
