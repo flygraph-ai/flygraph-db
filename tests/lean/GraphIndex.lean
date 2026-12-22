@@ -4370,6 +4370,215 @@ theorem rebuild_kinds_represent (s : RecState) :
   · rw [hkinds, rebuildKinds_eq_from, rebuildKindsFrom_retired]
     simp [toCore, GraphState.kindRetired, vocabWire_any, mapLookup]
 
+theorem filterMap_event_eq_filter_map {α : Type} (rows : List α) (eidOf : α → EventId)
+    (changeOf : α → Change) (eid : EventId) :
+    rows.filterMap (fun row => if eidOf row = eid then some (changeOf row) else none) =
+      (rows.filter fun row => eidOf row == eid).map changeOf := by
+  induction rows with
+  | nil =>
+    simp
+  | cons row rest ih =>
+    by_cases h : eidOf row = eid
+    · have hb : (eidOf row == eid) = true := by simp [h]
+      simp [List.filterMap_cons, List.filter_cons, h, hb, ih]
+    · simp [List.filterMap_cons, List.filter_cons, h, beq_false_of_ne h, ih]
+
+def rebuildChangesFor (s : RecState) (eid : EventId) : List Change :=
+  let kindsC :=
+    (vocabWire s.vocab).filterMap fun row =>
+      if row.eventId = eid then some (Change.vocab row) else none
+  let nodesC :=
+    s.nodes.reverse.filterMap fun row =>
+      if row.eventId = eid then some (Change.node row) else none
+  let edgesC :=
+    s.edges.reverse.filterMap fun row =>
+      if row.eventId = eid then some (Change.edge row) else none
+  let claimsC :=
+    s.claims.reverse.filterMap fun row =>
+      if row.eventId = eid then some (Change.claim row) else none
+  (kindsC ++ nodesC ++ edgesC ++ claimsC).reverse
+
+theorem filterMap_reverse {α β : Type} (f : α → Option β) (xs : List α) :
+    xs.reverse.filterMap f = (xs.filterMap f).reverse := by
+  induction xs with
+  | nil =>
+    simp
+  | cons x rest ih =>
+    rw [List.reverse_cons, List.filterMap_append, List.filterMap_cons, ih]
+    cases hx : f x with
+    | none =>
+      simp [hx, List.filterMap_cons]
+    | some b =>
+      simp [hx, List.filterMap_cons, List.reverse_cons]
+
+theorem rebuildChangesFor_eq_core (s : RecState) (eid : EventId) :
+    rebuildChangesFor s eid = (toCore s).changesAt eid := by
+  simp [rebuildChangesFor, toCore, GraphState.changesAt, List.reverse_append, filterMap_reverse,
+    filterMap_event_eq_filter_map, List.filter_reverse, List.map_reverse]
+
+theorem filterMap_beq_eq_event {α : Type} (rows : List α) (eidOf : α → EventId)
+    (changeOf : α → Change) (eid : EventId) :
+    rows.filterMap (fun row => if eidOf row == eid then some (changeOf row) else none) =
+      rows.filterMap (fun row => if eidOf row = eid then some (changeOf row) else none) := by
+  induction rows with
+  | nil =>
+    simp
+  | cons row rest ih =>
+    by_cases h : eidOf row = eid
+    · simp [h, ih]
+    · simp [h, beq_false_of_ne h, ih]
+
+theorem rebuild_changesAt_eq (s : RecState) :
+    (rebuildIndex s).changesAt =
+      s.events.map fun ev => (ev.eventId, rebuildChangesFor s ev.eventId) := by
+  unfold rebuildIndex
+  simp [rebuildChangesFor, filterMap_beq_eq_event]
+
+theorem monotonic_later_id_lt (head : EventRow) (rest : List EventRow)
+    (h : MonotonicClock (head :: rest)) :
+    ∀ x ∈ rest, x.eventId < head.eventId := by
+  intro x hx
+  induction rest generalizing head x with
+  | nil =>
+    simp at hx
+  | cons e1 rest' ih =>
+    have hclock : e1.eventId < head.eventId ∧ e1.recordedAt ≤ head.recordedAt ∧
+        MonotonicClock (e1 :: rest') := h
+    have hx' : x = e1 ∨ x ∈ rest' := by
+      simpa using hx
+    cases hx' with
+    | inl heq =>
+      subst heq
+      exact hclock.1
+    | inr hin =>
+      exact Nat.lt_trans (ih e1 hclock.2.2 x hin) hclock.1
+
+theorem monotonic_eventIds_nodup (events : List EventRow) (h : MonotonicClock events) :
+    (events.map (·.eventId)).Nodup := by
+  induction events with
+  | nil =>
+    simp
+  | cons e rest ih =>
+    cases rest with
+    | nil =>
+      simp
+    | cons e1 rest' =>
+      have hclock : e1.eventId < e.eventId ∧ e1.recordedAt ≤ e.recordedAt ∧
+          MonotonicClock (e1 :: rest') := h
+      have htail := ih hclock.2.2
+      have hlt : ∀ x ∈ e1 :: rest', x.eventId < e.eventId :=
+        monotonic_later_id_lt e (e1 :: rest') h
+      refine List.nodup_cons.mpr ⟨?_, htail⟩
+      intro hmem
+      rcases List.mem_map.mp hmem with ⟨x, hx, heq⟩
+      exact Nat.ne_of_lt (hlt x hx) heq
+
+theorem rec_eventIds_nodup (s : RecState) (h : Reachable (toCore s)) :
+    (s.events.map (·.eventId)).Nodup := by
+  have hclock := (reachable_wellFormed (toCore s) h).monotonicClock
+  have hcore := monotonic_eventIds_nodup (toCore s).events hclock
+  simpa [toCore, List.map_reverse] using nodup_reverse _ hcore
+
+theorem mapLookup_event_changes (events : List EventRow) (f : EventId → List Change)
+    (eid : EventId) (hnd : (events.map (·.eventId)).Nodup)
+    (hev : ∃ ev ∈ events, ev.eventId = eid) :
+    mapLookup (events.map fun ev => (ev.eventId, f ev.eventId)) eid = some (f eid) := by
+  induction events with
+  | nil =>
+    rcases hev with ⟨_, hmem, _⟩
+    simp at hmem
+  | cons ev rest ih =>
+    by_cases h : ev.eventId = eid
+    · simp [List.map_cons, mapLookup, h]
+    · have hbeq : (ev.eventId == eid) = false := beq_false_of_ne h
+      have hrest : ∃ ev' ∈ rest, ev'.eventId = eid := by
+        rcases hev with ⟨e, hmem, hid⟩
+        have hmem' : e = ev ∨ e ∈ rest := by
+          simpa using hmem
+        cases hmem' with
+        | inl heq =>
+          subst heq
+          exact (h hid).elim
+        | inr hin =>
+          exact ⟨e, hin, hid⟩
+      have hnd' : (rest.map (·.eventId)).Nodup := (List.nodup_cons.mp (by simpa using hnd)).2
+      simp [List.map_cons, mapLookup, hbeq]
+      exact ih hnd' hrest
+
+def changeEventId : Change → EventId
+  | .vocab r => r.eventId
+  | .node r => r.eventId
+  | .edge r => r.eventId
+  | .claim r => r.eventId
+
+theorem mem_changesAt_hasChange (s : GraphState) (eid : EventId) (c : Change)
+    (hc : c ∈ s.changesAt eid) : s.hasChange c ∧ changeEventId c = eid := by
+  have hmem : c ∈
+      ((s.vocab.filter fun r => r.eventId == eid).map Change.vocab
+        ++ (s.nodes.filter fun r => r.eventId == eid).map Change.node
+        ++ (s.edges.filter fun r => r.eventId == eid).map Change.edge
+        ++ (s.claims.filter fun r => r.eventId == eid).map Change.claim) :=
+    List.mem_reverse.mp (by simpa [GraphState.changesAt] using hc)
+  have happ : c ∈ (s.vocab.filter fun r => r.eventId == eid).map Change.vocab ∨
+      c ∈ (s.nodes.filter fun r => r.eventId == eid).map Change.node ∨
+      c ∈ (s.edges.filter fun r => r.eventId == eid).map Change.edge ∨
+      c ∈ (s.claims.filter fun r => r.eventId == eid).map Change.claim := by
+    simpa [List.mem_append] using hmem
+  rcases happ with h | h | h | h
+  · rcases List.mem_map.mp h with ⟨r, hr, rfl⟩
+    exact ⟨(List.mem_filter.mp hr).1, by simpa [changeEventId] using (List.mem_filter.mp hr).2⟩
+  · rcases List.mem_map.mp h with ⟨r, hr, rfl⟩
+    exact ⟨(List.mem_filter.mp hr).1, by simpa [changeEventId] using (List.mem_filter.mp hr).2⟩
+  · rcases List.mem_map.mp h with ⟨r, hr, rfl⟩
+    exact ⟨(List.mem_filter.mp hr).1, by simpa [changeEventId] using (List.mem_filter.mp hr).2⟩
+  · rcases List.mem_map.mp h with ⟨r, hr, rfl⟩
+    exact ⟨(List.mem_filter.mp hr).1, by simpa [changeEventId] using (List.mem_filter.mp hr).2⟩
+
+theorem mapLookup_event_changes_none (events : List EventRow) (f : EventId → List Change)
+    (eid : EventId) (h : ¬ ∃ ev ∈ events, ev.eventId = eid) :
+    mapLookup (events.map fun ev => (ev.eventId, f ev.eventId)) eid = none := by
+  induction events with
+  | nil =>
+    simp [mapLookup]
+  | cons ev rest ih =>
+    have hne : ev.eventId ≠ eid := by
+      intro heq
+      exact h ⟨ev, by simp, heq⟩
+    have hrest : ¬ ∃ ev' ∈ rest, ev'.eventId = eid := by
+      intro hex
+      rcases hex with ⟨e, hmem, hid⟩
+      exact h ⟨e, List.mem_cons_of_mem ev hmem, hid⟩
+    simp [List.map_cons, mapLookup, beq_false_of_ne hne]
+    exact ih hrest
+
+theorem rebuild_changes_represent (s : RecState) (h : Reachable (toCore s)) :
+    ChangesRepresent (rebuildIndex s) (toCore s) := by
+  intro eid
+  have hnd := rec_eventIds_nodup s h
+  rw [rebuild_changesAt_eq]
+  by_cases hev : ∃ ev ∈ s.events, ev.eventId = eid
+  · have hlook := mapLookup_event_changes s.events (rebuildChangesFor s) eid hnd hev
+    have hfun : (fun ev : EventRow => (ev.eventId, rebuildChangesFor s ev.eventId)) =
+        fun ev => (ev.eventId, (toCore s).changesAt ev.eventId) := by
+      funext ev
+      simp [rebuildChangesFor_eq_core]
+    rw [hlook]
+    simp [rebuildChangesFor_eq_core]
+  · have hnone := mapLookup_event_changes_none s.events (rebuildChangesFor s) eid hev
+    have hrows : (toCore s).changesAt eid = [] := by
+      cases hc : (toCore s).changesAt eid with
+      | nil =>
+        rfl
+      | cons c cs =>
+        have hmem : c ∈ (toCore s).changesAt eid := by simp [hc]
+        rcases mem_changesAt_hasChange (toCore s) eid c hmem with ⟨hhas, hid⟩
+        rcases (reachable_eventsMatchRows (toCore s) h).rowsHaveEvents c hhas with ⟨e, he, heid⟩
+        have hev' : ∃ ev ∈ s.events, ev.eventId = eid := by
+          refine ⟨e, ?_, heid.trans hid⟩
+          simpa [toCore, List.mem_reverse] using he
+        exact (hev hev').elim
+    simp [hnone, hrows]
+
 theorem rebuild_activeEdges_rows (s : RecState) :
     (rebuildIndex s).activeEdges.liveRows = (rebuildIndex s).activeEdges.rows := by
   have hlive : (rebuildIndex s).activeEdges.live =
