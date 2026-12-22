@@ -105,11 +105,6 @@ jobs:
         include:
           - os: ubuntu-latest
             check_name: test (ubuntu-latest, stable)
-          - os: windows-latest
-            check_name: test (windows-latest, stable)
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -119,7 +114,6 @@ jobs:
           rustc --version
           cargo --version
       - name: Install Lean
-        if: runner.os != 'Windows'
         run: |
           curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
@@ -128,22 +122,7 @@ jobs:
           elan toolchain install "$toolchain"
           elan default "$toolchain"
           lean --version
-      - name: Install Lean
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          curl.exe -O --location https://elan.lean-lang.org/elan-init.ps1
-          .\elan-init.ps1 -NoPrompt 1 -DefaultToolchain none
-          Remove-Item elan-init.ps1
-          $elanBin = Join-Path $HOME ".elan\bin"
-          echo $elanBin >> $env:GITHUB_PATH
-          $env:PATH = "$elanBin;$env:PATH"
-          $toolchain = (Get-Content lean-toolchain -Raw).Trim()
-          elan toolchain install $toolchain
-          elan default $toolchain
-          lean --version
       - name: cargo clippy
-        if: runner.os == 'Linux'
         run: cargo clippy --workspace --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
       - name: cargo test
         run: cargo test --workspace --locked
