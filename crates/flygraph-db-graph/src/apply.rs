@@ -17,7 +17,7 @@ fn is_seed_kind(k: &str) -> bool {
     k == K_RETIRED || k == K_LEASE
 }
 
-fn next_event(s: &GraphState, now: i64) -> EventRow {
+pub(crate) fn next_event(s: &GraphState, now: i64) -> EventRow {
     EventRow {
         event_id: s.last_event_id() + 1,
         recorded_at: max_ts(s.last_recorded_at(), now),

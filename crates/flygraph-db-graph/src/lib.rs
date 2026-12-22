@@ -2,6 +2,7 @@
 
 mod apply;
 mod codec;
+#[cfg(feature = "compiled-replay-experiment")]
 mod compiled;
 mod error;
 mod index;
@@ -11,6 +12,7 @@ mod reader;
 mod recover;
 mod store;
 
+#[cfg(feature = "compiled-replay-experiment")]
 #[doc(hidden)]
 pub mod compiled_replay_experiment {
     pub use crate::compiled::{

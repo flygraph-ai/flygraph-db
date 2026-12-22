@@ -2,12 +2,10 @@ use std::cell::Cell;
 
 use flygraph_db::EventRecord;
 
-use crate::apply::{apply_checked, check_op};
+use crate::apply::{next_event, step_in_place};
 use crate::codec::decode_graph_op;
 use crate::error::StoreError;
-use crate::model::{
-    ClaimRec, EventRow, GraphState, K_LEASE, K_RETIRED, NodeRec, WriteOp, implicit_genesis,
-};
+use crate::model::{ClaimRec, GraphState, K_LEASE, K_RETIRED, NodeRec, WriteOp, implicit_genesis};
 
 const MODE_UNSET: u8 = 255;
 const MODE_OFF: u8 = 0;
@@ -16,6 +14,10 @@ const MODE_B: u8 = 2;
 
 thread_local! {
     static MODE: Cell<u8> = const { Cell::new(MODE_UNSET) };
+}
+
+#[cfg(feature = "compiled-replay-hits")]
+thread_local! {
     static HITS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -45,15 +47,29 @@ pub struct ReplayReport {
     pub rejections: Vec<Rejection>,
 }
 
+struct Slot<'a> {
+    index: usize,
+    event: &'a EventRecord,
+    decoded: Option<WriteOp>,
+}
+
 pub fn set_mode(mode: Mode) {
     MODE.with(|cell| cell.set(mode_code(mode)));
 }
 
 pub fn hits() -> u64 {
-    HITS.with(Cell::get)
+    #[cfg(feature = "compiled-replay-hits")]
+    {
+        HITS.with(Cell::get)
+    }
+    #[cfg(not(feature = "compiled-replay-hits"))]
+    {
+        0
+    }
 }
 
 pub fn reset_hits() {
+    #[cfg(feature = "compiled-replay-hits")]
     HITS.with(|cell| cell.set(0));
 }
 
@@ -97,33 +113,8 @@ pub fn active() -> bool {
 }
 
 fn bump_hits() {
+    #[cfg(feature = "compiled-replay-hits")]
     HITS.with(|cell| cell.set(cell.get().saturating_add(1)));
-}
-
-fn max_ts(a: i64, b: i64) -> i64 {
-    if a <= b { b } else { a }
-}
-
-fn next_event(s: &GraphState, now: i64) -> EventRow {
-    EventRow {
-        event_id: s.last_event_id() + 1,
-        recorded_at: max_ts(s.last_recorded_at(), now),
-    }
-}
-
-fn pending(events: &[EventRecord], applied_seq: u64) -> Vec<(usize, &EventRecord)> {
-    events
-        .iter()
-        .enumerate()
-        .filter(|(_, event)| event.id.0 > applied_seq)
-        .collect()
-}
-
-fn decode_pending(pending: &[(usize, &EventRecord)]) -> Vec<Option<WriteOp>> {
-    pending
-        .iter()
-        .map(|(_, event)| decode_graph_op(&event.payload))
-        .collect()
 }
 
 fn is_window(a: &Option<WriteOp>, b: &Option<WriteOp>, c: &Option<WriteOp>) -> bool {
@@ -145,66 +136,22 @@ fn push_rejection(out: &mut Option<&mut Vec<Rejection>>, index: usize, reason: S
     }
 }
 
-fn apply_decoded(
+fn apply_slot(
     state: &mut GraphState,
-    timestamp: i64,
-    decoded: &Option<WriteOp>,
-    index: usize,
+    slot: &Slot<'_>,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    let Some(op) = decoded else {
-        push_rejection(rejections, index, SkipReason::Undecodable);
+    let Some(op) = slot.decoded.as_ref() else {
+        push_rejection(rejections, slot.index, SkipReason::Undecodable);
         return;
     };
-    match check_op(state, timestamp, op) {
-        Ok(ev) => apply_checked(state, ev, op),
-        Err(err) => push_rejection(rejections, index, SkipReason::Rejected(err)),
+    if let Err(err) = step_in_place(state, slot.event.timestamp, op) {
+        push_rejection(rejections, slot.index, SkipReason::Rejected(err));
     }
 }
 
-fn specialized_acquire(
-    state: &mut GraphState,
-    now: i64,
-    node_id: &str,
-    holder: &str,
-    expires_at: i64,
-    claim_id: &str,
-) -> Result<(), StoreError> {
-    let op = WriteOp::AcquireClaim {
-        node_id: node_id.into(),
-        holder: holder.into(),
-        expires_at,
-        claim_id: claim_id.into(),
-    };
-    let ev = check_op(state, now, &op)?;
-    apply_checked(state, ev, &op);
-    Ok(())
-}
-
-fn specialized_record(
-    state: &mut GraphState,
-    now: i64,
-    node_id: &str,
-    kind: &str,
-    value: &Option<String>,
-) -> Result<(), StoreError> {
-    let op = WriteOp::RecordNode {
-        node_id: node_id.into(),
-        kind: kind.into(),
-        value: value.clone(),
-    };
-    let ev = check_op(state, now, &op)?;
-    apply_checked(state, ev, &op);
-    Ok(())
-}
-
-fn specialized_retire(state: &mut GraphState, now: i64, claim_id: &str) -> Result<(), StoreError> {
-    let op = WriteOp::RetireClaim {
-        claim_id: claim_id.into(),
-    };
-    let ev = check_op(state, now, &op)?;
-    apply_checked(state, ev, &op);
-    Ok(())
+fn apply_op(state: &mut GraphState, now: i64, op: &WriteOp) -> Result<(), StoreError> {
+    step_in_place(state, now, op).map(|_| ())
 }
 
 fn skip_specialized(
@@ -217,52 +164,33 @@ fn skip_specialized(
     }
 }
 
-struct WindowCall<'a> {
-    t1: i64,
-    t2: i64,
-    t3: i64,
-    acquire: &'a WriteOp,
-    record: &'a WriteOp,
-    retire: &'a WriteOp,
-    i1: usize,
-    i2: usize,
-    i3: usize,
-}
-
 fn compiled_window_a(
     state: &mut GraphState,
-    window: &WindowCall<'_>,
+    a: &Slot<'_>,
+    b: &Slot<'_>,
+    c: &Slot<'_>,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    let WriteOp::AcquireClaim {
-        node_id,
-        holder,
-        expires_at,
-        claim_id,
-    } = window.acquire
+    let (Some(acquire), Some(record), Some(retire)) =
+        (a.decoded.as_ref(), b.decoded.as_ref(), c.decoded.as_ref())
     else {
         return;
     };
-    let WriteOp::RecordNode {
-        node_id: rec_node,
-        kind,
-        value,
-    } = window.record
-    else {
-        return;
-    };
-    let WriteOp::RetireClaim {
-        claim_id: ret_claim,
-    } = window.retire
-    else {
-        return;
-    };
-    let acquired = specialized_acquire(state, window.t1, node_id, holder, *expires_at, claim_id);
-    skip_specialized(acquired, window.i1, rejections);
-    let recorded = specialized_record(state, window.t2, rec_node, kind, value);
-    skip_specialized(recorded, window.i2, rejections);
-    let retired = specialized_retire(state, window.t3, ret_claim);
-    skip_specialized(retired, window.i3, rejections);
+    skip_specialized(
+        apply_op(state, a.event.timestamp, acquire),
+        a.index,
+        rejections,
+    );
+    skip_specialized(
+        apply_op(state, b.event.timestamp, record),
+        b.index,
+        rejections,
+    );
+    skip_specialized(
+        apply_op(state, c.event.timestamp, retire),
+        c.index,
+        rejections,
+    );
 }
 
 fn record_after_acquire(
@@ -320,127 +248,169 @@ fn retire_after_acquire(
 
 fn compiled_window_b(
     state: &mut GraphState,
-    window: &WindowCall<'_>,
+    a: &Slot<'_>,
+    b: &Slot<'_>,
+    c: &Slot<'_>,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
+    let (Some(acquire), Some(record), Some(retire)) =
+        (a.decoded.as_ref(), b.decoded.as_ref(), c.decoded.as_ref())
+    else {
+        return;
+    };
     let WriteOp::AcquireClaim {
         node_id,
         holder,
         expires_at,
         claim_id,
-    } = window.acquire
+    } = acquire
     else {
         return;
     };
-    let WriteOp::RecordNode { kind, value, .. } = window.record else {
+    let WriteOp::RecordNode { kind, value, .. } = record else {
         return;
     };
-    match specialized_acquire(state, window.t1, node_id, holder, *expires_at, claim_id) {
+    match apply_op(state, a.event.timestamp, acquire) {
         Err(err) => {
-            push_rejection(rejections, window.i1, SkipReason::Rejected(err));
-            let recorded = specialized_record_op(state, window.t2, window.record);
-            skip_specialized(recorded, window.i2, rejections);
-            let retired = specialized_retire_op(state, window.t3, window.retire);
-            skip_specialized(retired, window.i3, rejections);
+            push_rejection(rejections, a.index, SkipReason::Rejected(err));
+            skip_specialized(
+                apply_op(state, b.event.timestamp, record),
+                b.index,
+                rejections,
+            );
+            skip_specialized(
+                apply_op(state, c.event.timestamp, retire),
+                c.index,
+                rejections,
+            );
         }
-        Ok(()) => match record_after_acquire(state, window.t2, node_id, kind, value) {
+        Ok(()) => match record_after_acquire(state, b.event.timestamp, node_id, kind, value) {
             Err(err) => {
-                push_rejection(rejections, window.i2, SkipReason::Rejected(err));
-                retire_after_acquire(state, window.t3, claim_id, node_id, holder, *expires_at);
+                push_rejection(rejections, b.index, SkipReason::Rejected(err));
+                retire_after_acquire(
+                    state,
+                    c.event.timestamp,
+                    claim_id,
+                    node_id,
+                    holder,
+                    *expires_at,
+                );
             }
             Ok(()) => {
-                retire_after_acquire(state, window.t3, claim_id, node_id, holder, *expires_at);
+                retire_after_acquire(
+                    state,
+                    c.event.timestamp,
+                    claim_id,
+                    node_id,
+                    holder,
+                    *expires_at,
+                );
             }
         },
     }
 }
 
-fn specialized_record_op(state: &mut GraphState, now: i64, op: &WriteOp) -> Result<(), StoreError> {
-    let WriteOp::RecordNode {
-        node_id,
-        kind,
-        value,
-    } = op
-    else {
-        return Ok(());
-    };
-    specialized_record(state, now, node_id, kind, value)
-}
-
-fn specialized_retire_op(state: &mut GraphState, now: i64, op: &WriteOp) -> Result<(), StoreError> {
-    let WriteOp::RetireClaim { claim_id } = op else {
-        return Ok(());
-    };
-    specialized_retire(state, now, claim_id)
-}
-
 fn apply_window(
     state: &mut GraphState,
     mode: Mode,
-    pending: &[(usize, &EventRecord)],
-    decoded: &[Option<WriteOp>],
-    at: usize,
+    a: &Slot<'_>,
+    b: &Slot<'_>,
+    c: &Slot<'_>,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    let (i1, e1) = pending[at];
-    let (i2, e2) = pending[at + 1];
-    let (i3, e3) = pending[at + 2];
-    let (Some(op1), Some(op2), Some(op3)) = (&decoded[at], &decoded[at + 1], &decoded[at + 2])
-    else {
-        return;
-    };
     bump_hits();
-    let window = WindowCall {
-        t1: e1.timestamp,
-        t2: e2.timestamp,
-        t3: e3.timestamp,
-        acquire: op1,
-        record: op2,
-        retire: op3,
-        i1,
-        i2,
-        i3,
-    };
     match mode {
-        Mode::A => compiled_window_a(state, &window, rejections),
-        Mode::B => compiled_window_b(state, &window, rejections),
+        Mode::A => compiled_window_a(state, a, b, c, rejections),
+        Mode::B => compiled_window_b(state, a, b, c, rejections),
         Mode::Off => {}
     }
 }
 
-fn mixed_replay(
+fn next_eligible<'a>(
+    events: &'a [EventRecord],
+    cursor: &mut usize,
+    applied_seq: u64,
+) -> Option<(usize, &'a EventRecord)> {
+    while *cursor < events.len() {
+        let index = *cursor;
+        *cursor += 1;
+        let event = &events[index];
+        if event.id.0 > applied_seq {
+            return Some((index, event));
+        }
+    }
+    None
+}
+
+fn take_slot<'a>(
+    events: &'a [EventRecord],
+    cursor: &mut usize,
+    applied_seq: u64,
+) -> Option<Slot<'a>> {
+    let (index, event) = next_eligible(events, cursor, applied_seq)?;
+    Some(Slot {
+        index,
+        event,
+        decoded: decode_graph_op(&event.payload),
+    })
+}
+
+fn window_ready(buf: &[Slot<'_>], applied_seq: u64) -> bool {
+    buf.len() == 3
+        && buf[0].event.id.0 > applied_seq
+        && buf[1].event.id.0 > buf[0].event.id.0
+        && buf[2].event.id.0 > buf[1].event.id.0
+        && is_window(&buf[0].decoded, &buf[1].decoded, &buf[2].decoded)
+}
+
+fn drain_one(
     state: &mut GraphState,
     applied_seq: &mut u64,
-    pending: &[(usize, &EventRecord)],
-    decoded: &[Option<WriteOp>],
+    buf: &mut Vec<Slot<'_>>,
+    rejections: &mut Option<&mut Vec<Rejection>>,
+) {
+    let slot = buf.remove(0);
+    apply_slot(state, &slot, rejections);
+    *applied_seq = slot.event.id.0;
+    buf.retain(|item| item.event.id.0 > *applied_seq);
+}
+
+fn drain_window(
+    state: &mut GraphState,
+    applied_seq: &mut u64,
+    buf: &mut Vec<Slot<'_>>,
     mode: Mode,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    let mut at = 0usize;
-    while at < pending.len() {
-        if at + 2 < pending.len() && is_window(&decoded[at], &decoded[at + 1], &decoded[at + 2]) {
-            apply_window(state, mode, pending, decoded, at, rejections);
-            *applied_seq = pending[at + 2].1.id.0;
-            at += 3;
-        } else {
-            let (index, event) = pending[at];
-            apply_decoded(state, event.timestamp, &decoded[at], index, rejections);
-            *applied_seq = event.id.0;
-            at += 1;
-        }
-    }
+    apply_window(state, mode, &buf[0], &buf[1], &buf[2], rejections);
+    *applied_seq = buf[2].event.id.0;
+    buf.clear();
 }
 
-fn interpret_pending(
+fn scan(
     state: &mut GraphState,
     applied_seq: &mut u64,
-    pending: &[(usize, &EventRecord)],
-    decoded: &[Option<WriteOp>],
+    events: &[EventRecord],
+    mode: Mode,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    for (offset, (index, event)) in pending.iter().enumerate() {
-        apply_decoded(state, event.timestamp, &decoded[offset], *index, rejections);
-        *applied_seq = event.id.0;
+    let mut cursor = 0usize;
+    let mut buf: Vec<Slot<'_>> = Vec::with_capacity(3);
+    loop {
+        while buf.len() < 3 {
+            match take_slot(events, &mut cursor, *applied_seq) {
+                Some(slot) => buf.push(slot),
+                None => break,
+            }
+        }
+        if buf.is_empty() {
+            break;
+        }
+        if mode != Mode::Off && window_ready(&buf, *applied_seq) {
+            drain_window(state, applied_seq, &mut buf, mode, rejections);
+        } else {
+            drain_one(state, applied_seq, &mut buf, rejections);
+        }
     }
 }
 
@@ -451,12 +421,7 @@ pub fn replay_from(
     mode: Mode,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    let pending = pending(events, *applied_seq);
-    let decoded = decode_pending(&pending);
-    match mode {
-        Mode::Off => interpret_pending(state, applied_seq, &pending, &decoded, rejections),
-        Mode::A | Mode::B => mixed_replay(state, applied_seq, &pending, &decoded, mode, rejections),
-    }
+    scan(state, applied_seq, events, mode, rejections);
 }
 
 pub fn replay_production(state: &mut GraphState, applied_seq: &mut u64, events: &[EventRecord]) {

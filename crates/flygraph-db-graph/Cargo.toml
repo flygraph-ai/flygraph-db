@@ -11,6 +11,10 @@ workspace = true
 [dependencies]
 flygraph-db = { path = "../.." }
 
+[features]
+compiled-replay-experiment = []
+compiled-replay-hits = []
+
 [dev-dependencies]
 proptest = "1.12.0"
 flygraph-core = "1.1.0"
@@ -19,3 +23,7 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 [[bench]]
 name = "arena"
 harness = false
+
+[[test]]
+name = "compiled_replay"
+required-features = ["compiled-replay-experiment", "compiled-replay-hits"]

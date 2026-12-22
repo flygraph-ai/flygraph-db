@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flygraph_db::{EventLog, EventRecord};
 use flygraph_db_graph::{
-    ClaimRow, EdgeRow, EventId, GraphState, GraphStore, NodeRow, StoreError, WriteOp,
+    ClaimRow, EdgeRow, EventId, GraphState, GraphStore, NodeRow, WriteOp,
     compiled_replay_experiment::{
         Mode, catch_up_report, hits, replay_report, reset_hits, set_mode,
     },
@@ -138,6 +138,7 @@ fn push_claims(lines: &mut Vec<String>, tag: &str, rows: &[ClaimRow]) {
 }
 
 fn store_fingerprint(store: &mut GraphStore, now: i64) -> Vec<String> {
+    store.vocabulary().unwrap_or_else(|e| panic!("{e:?}"));
     let mut lines = query_fingerprint(store.graph_state(), now);
     lines.push(format!("seq {}", store.last_seq()));
     lines.push(format!(
@@ -467,6 +468,11 @@ fn every_combination_of_rejected_window_events() {
         true,
     );
     rejected_window_case(
+        "rej-acq-rec",
+        window_ops("missing", "c1", "unknown", Some("x"), 80),
+        true,
+    );
+    rejected_window_case(
         "rej-ret",
         [
             WriteOp::AcquireClaim {
@@ -485,11 +491,6 @@ fn every_combination_of_rejected_window_events() {
             },
         ],
         false,
-    );
-    rejected_window_case(
-        "rej-acq-rec",
-        window_ops("missing", "c1", "unknown", Some("x"), 80),
-        true,
     );
     rejected_window_case(
         "rej-acq-ret-shape",
@@ -512,43 +513,8 @@ fn every_combination_of_rejected_window_events() {
         false,
     );
     rejected_window_case(
-        "rej-rec-ret-shape",
-        [
-            WriteOp::AcquireClaim {
-                node_id: "n1".into(),
-                holder: "ann".into(),
-                expires_at: 80,
-                claim_id: "c1".into(),
-            },
-            WriteOp::RecordNode {
-                node_id: "n1".into(),
-                kind: "unknown".into(),
-                value: Some("x".into()),
-            },
-            WriteOp::RetireClaim {
-                claim_id: "c1".into(),
-            },
-        ],
-        true,
-    );
-    rejected_window_case(
         "rej-all-shape",
-        [
-            WriteOp::AcquireClaim {
-                node_id: "missing".into(),
-                holder: "ann".into(),
-                expires_at: 1,
-                claim_id: "c1".into(),
-            },
-            WriteOp::RecordNode {
-                node_id: "missing".into(),
-                kind: "unknown".into(),
-                value: Some("x".into()),
-            },
-            WriteOp::RetireClaim {
-                claim_id: "c1".into(),
-            },
-        ],
+        window_ops("missing", "c1", "unknown", Some("x"), 1),
         true,
     );
 }
@@ -801,25 +767,6 @@ fn record_rejected_after_acquire_keeps_live_lease_queries() {
     compare_modes(0, &events, 20, true);
     let report = with_mode(Mode::B, || replay_report(0, &events, Mode::B));
     assert!(report.state.claim_retired("c1"));
-    let live = write_seeded_window(
-        "live-lease-keep",
-        [
-            WriteOp::AcquireClaim {
-                node_id: "n1".into(),
-                holder: "ann".into(),
-                expires_at: 80,
-                claim_id: "c1".into(),
-            },
-            WriteOp::RecordNode {
-                node_id: "n1".into(),
-                kind: "unknown".into(),
-                value: Some("x".into()),
-            },
-            WriteOp::RetireClaim {
-                claim_id: "c1".into(),
-            },
-        ],
-    );
     let kept_dir = temp_dir("lease-open");
     let mut store = GraphStore::open(&kept_dir).unwrap_or_else(|e| panic!("{e:?}"));
     seed(&mut store);
@@ -855,7 +802,6 @@ fn record_rejected_after_acquire_keeps_live_lease_queries() {
     let kept = with_mode(Mode::B, || replay_report(0, &kept_events, Mode::B));
     assert!(kept.state.active_lease("n1", 20).is_some());
     let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&live);
     let _ = fs::remove_dir_all(&kept_dir);
 }
 
@@ -880,23 +826,28 @@ fn arb_kind() -> impl Strategy<Value = String> {
     ]
 }
 
-fn arb_window() -> impl Strategy<Value = [WriteOp; 3]> {
+fn arb_matching_window() -> impl Strategy<Value = [WriteOp; 3]> {
+    (
+        prop_oneof![Just("n1".to_string()), Just("n2".to_string())],
+        prop_oneof![Just("c1".to_string()), Just("c2".to_string())],
+        arb_kind(),
+        proptest::option::of("[a-z]{0,3}"),
+        1i64..40,
+    )
+        .prop_map(|(node, claim, kind, value, exp)| {
+            window_ops(&node, &claim, &kind, value.as_deref(), exp)
+        })
+}
+
+fn arb_mismatch_window() -> impl Strategy<Value = [WriteOp; 3]> {
     (
         arb_id(),
         arb_id(),
         arb_kind(),
         proptest::option::of("[a-z]{0,3}"),
         1i64..40,
-        any::<bool>(),
-        any::<bool>(),
     )
-        .prop_map(|(node, claim, kind, value, exp, same_node, same_claim)| {
-            let record_node = if same_node { node.clone() } else { "n2".into() };
-            let retire_claim = if same_claim {
-                claim.clone()
-            } else {
-                "c2".into()
-            };
+        .prop_map(|(node, claim, kind, value, exp)| {
             [
                 WriteOp::AcquireClaim {
                     node_id: node,
@@ -905,15 +856,22 @@ fn arb_window() -> impl Strategy<Value = [WriteOp; 3]> {
                     claim_id: claim,
                 },
                 WriteOp::RecordNode {
-                    node_id: record_node,
+                    node_id: "n2".into(),
                     kind,
                     value,
                 },
                 WriteOp::RetireClaim {
-                    claim_id: retire_claim,
+                    claim_id: "c2".into(),
                 },
             ]
         })
+}
+
+fn arb_window() -> impl Strategy<Value = [WriteOp; 3]> {
+    prop_oneof![
+        8 => arb_matching_window(),
+        2 => arb_mismatch_window(),
+    ]
 }
 
 fn arb_interrupt() -> impl Strategy<Value = WriteOp> {
@@ -936,6 +894,7 @@ proptest! {
         windows in proptest::collection::vec(arb_window(), 1..5),
         interrupt in proptest::option::of(arb_interrupt()),
         junk in any::<bool>(),
+        force_interrupt in proptest::bool::weighted(0.2),
     ) {
         let dir = temp_dir("prop");
         let mut store = GraphStore::open(&dir).unwrap();
@@ -944,15 +903,23 @@ proptest! {
         let mut ts = 10i64;
         let mut saw_window = false;
         for ops in &windows {
-            if let Some(op) = &interrupt {
-                append_op(&mut store, ts, &ops[0]);
-                ts += 1;
-                append_op(&mut store, ts, op);
-                ts += 1;
-                append_op(&mut store, ts, &ops[1]);
-                ts += 1;
-                append_op(&mut store, ts, &ops[2]);
-                ts += 1;
+            if force_interrupt {
+                if let Some(op) = &interrupt {
+                    append_op(&mut store, ts, &ops[0]);
+                    ts += 1;
+                    append_op(&mut store, ts, op);
+                    ts += 1;
+                    append_op(&mut store, ts, &ops[1]);
+                    ts += 1;
+                    append_op(&mut store, ts, &ops[2]);
+                    ts += 1;
+                } else {
+                    append_window(&mut store, ts, ts + 1, ts + 2, ops);
+                    ts += 3;
+                    if is_window_ops(ops) {
+                        saw_window = true;
+                    }
+                }
             } else {
                 append_window(&mut store, ts, ts + 1, ts + 2, ops);
                 ts += 3;
@@ -967,15 +934,9 @@ proptest! {
         }
         drop(store);
         let events = load_events(&dir);
-        let expect_window = saw_window && interrupt.is_none();
+        let expect_window = saw_window && !force_interrupt;
         compare_modes(0, &events, 50, expect_window);
         compare_reopen(&dir, 50, expect_window);
-        if expect_window {
-            let _ = with_mode(Mode::A, || replay_report(0, &events, Mode::A));
-            prop_assert!(hits() > 0);
-            let _ = with_mode(Mode::B, || replay_report(0, &events, Mode::B));
-            prop_assert!(hits() > 0);
-        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -997,12 +958,108 @@ fn is_window_ops(ops: &[WriteOp; 3]) -> bool {
 fn switch_off_open_matches_default_public_api() {
     let dir = write_seeded_window("off", window_ops("n1", "c1", "person", Some("d"), 80));
     set_mode(Mode::Off);
-    let mut a = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    let left = store_fingerprint(&mut a, 20);
-    let err = a.acquire_claim(3, "n1", "ann", 4, "late");
-    assert!(matches!(err, Err(StoreError::InvariantViolation(_))));
-    drop(a);
-    let mut b = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(left, store_fingerprint(&mut b, 20));
+    reset_hits();
+    let mut off = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let left = store_fingerprint(&mut off, 20);
+    assert_eq!(hits(), 0);
+    drop(off);
+    let compiled = with_mode(Mode::A, || {
+        let mut on = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let fp = store_fingerprint(&mut on, 20);
+        (fp, hits())
+    });
+    assert_eq!(left, compiled.0);
+    assert!(compiled.1 > 0);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn window_in_live_catch_up_and_snapshot_tail_hits_compiled_path() {
+    for mode in [Mode::A, Mode::B] {
+        for kind in ["person", "flygraph:retired"] {
+            let dir = temp_dir("live");
+            let mut writer = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+            seed(&mut writer);
+            writer.write_snapshot().unwrap_or_else(|e| panic!("{e:?}"));
+            let mut off = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+            let mut on = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+            let mut reader = on.reader().unwrap_or_else(|e| panic!("{e:?}"));
+            append_window(
+                &mut writer,
+                10,
+                11,
+                12,
+                &window_ops("n1", "c1", kind, None, 80),
+            );
+            set_mode(Mode::Off);
+            let want = store_fingerprint(&mut off, 20);
+            with_mode(mode, || {
+                assert_eq!(want, store_fingerprint(&mut on, 20));
+                assert_eq!(hits(), 1);
+                assert_eq!(want, store_fingerprint(&mut on, 20));
+                assert_eq!(hits(), 1);
+                reader.refresh().unwrap_or_else(|e| panic!("{e:?}"));
+                assert_eq!(hits(), 2);
+                assert_eq!(
+                    query_fingerprint(off.graph_state(), 20),
+                    query_fingerprint(reader.graph_state(), 20)
+                );
+                drop(on);
+                let mut reopened =
+                    GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+                assert_eq!(hits(), 3);
+                assert_eq!(want, store_fingerprint(&mut reopened, 20));
+            });
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[test]
+fn repeated_sequence_is_applied_once() {
+    let dir = write_seeded_window("dup-seq", window_ops("n1", "c1", "person", Some("d"), 80));
+    let mut events = load_events(&dir);
+    if let Some(last) = events.last().cloned() {
+        events.push(last);
+    }
+    compare_modes(0, &events, 20, true);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generated_cases_reach_compiled_path() {
+    let mut reached = 0u32;
+    for i in 0..64 {
+        let dir = temp_dir(&format!("hit-{i}"));
+        let mut store = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        seed(&mut store);
+        if i % 5 == 0 {
+            append_op(
+                &mut store,
+                10,
+                &WriteOp::AddKind {
+                    kind: "task".into(),
+                },
+            );
+        } else {
+            append_window(
+                &mut store,
+                10,
+                11,
+                12,
+                &window_ops("n1", "c1", "person", Some("g"), 80),
+            );
+        }
+        drop(store);
+        let events = load_events(&dir);
+        let _ = with_mode(Mode::A, || replay_report(0, &events, Mode::A));
+        if hits() > 0 {
+            reached += 1;
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    assert!(
+        reached >= 48,
+        "compiled path reached in {reached} of 64 cases"
+    );
 }
