@@ -4892,6 +4892,35 @@ theorem genesis_represents (t0 : Timestamp) :
   have h := rebuild_represents (genesisRec t0) hreach
   simpa [genesis_toCore] using h
 
+theorem lastEventId_toCore (s : RecState) :
+    (toCore s).lastEventId = lastEventIdRec s := by
+  unfold lastEventIdRec GraphState.lastEventId toCore
+  cases hg : s.events.getLast? with
+  | none =>
+    have : s.events = [] := List.getLast?_eq_none_iff.mp hg
+    simp [this]
+  | some ev =>
+    have hrev : s.events.reverse.head? = some ev := by
+      simp [List.head?_reverse, hg]
+    cases hr : s.events.reverse with
+    | nil =>
+      simp [hr] at hrev
+    | cons x xs =>
+      have : x = ev := by
+        simp [hr] at hrev
+        exact hrev
+      simp [this]
+
+theorem old_rows_event_ne {α : Type} (eidOf : α → EventId) (rows : List α) (last : EventId)
+    (h : ∀ x ∈ rows, eidOf x ≤ last) :
+    ∀ x ∈ rows, eidOf x ≠ last + 1 := by
+  intro x hx heq
+  have hle : eidOf x ≤ last := h x hx
+  have hlt : last < last + 1 := Nat.lt_succ_self last
+  have hlt' : eidOf x < last + 1 := Nat.lt_of_le_of_lt hle hlt
+  rw [heq] at hlt'
+  exact Nat.lt_irrefl (last + 1) hlt'
+
 theorem rebuild_activeEdges_rows (s : RecState) :
     (rebuildIndex s).activeEdges.liveRows = (rebuildIndex s).activeEdges.rows := by
   have hlive : (rebuildIndex s).activeEdges.live =
@@ -4972,5 +5001,422 @@ theorem represents_retire [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : N
     · have hoff := tombstone_offset_ne slots key k hk
       have hfind := findKeyOffset_filter_other keyOf expected row key k hkey hk
       simp [hoff, hfind, hrep.lookup]
+
+theorem lastRecordedAt_toCore (s : RecState) :
+    (toCore s).lastRecordedAt = lastRecordedAtRec s := by
+  unfold lastRecordedAtRec GraphState.lastRecordedAt toCore
+  cases hg : s.events.getLast? with
+  | none =>
+    have : s.events = [] := List.getLast?_eq_none_iff.mp hg
+    simp [this]
+  | some ev =>
+    have hrev : s.events.reverse.head? = some ev := by
+      simp [List.head?_reverse, hg]
+    cases hr : s.events.reverse with
+    | nil =>
+      simp [hr] at hrev
+    | cons x xs =>
+      have : x = ev := by
+        simp [hr] at hrev
+        exact hrev
+      simp [this]
+
+theorem nextEventRec_eq (s : RecState) (now : Timestamp) :
+    nextEventRec s now = nextEvent (toCore s) now := by
+  simp [nextEventRec, nextEvent, lastEventId_toCore, lastRecordedAt_toCore]
+
+theorem dropWhile_genesis_eq_nil (vocab : List VocabRow)
+    (h : ∀ row ∈ vocab, vocabIsGenesis row = true) :
+    vocab.dropWhile vocabIsGenesis = [] := by
+  induction vocab with
+  | nil =>
+    simp
+  | cons row rest ih =>
+    have hr : vocabIsGenesis row = true := h row (by simp)
+    simp [List.dropWhile, hr]
+    exact ih (fun r hr => h r (List.mem_cons_of_mem row hr))
+
+theorem takeWhile_genesis_eq_self (vocab : List VocabRow)
+    (h : ∀ row ∈ vocab, vocabIsGenesis row = true) :
+    vocab.takeWhile vocabIsGenesis = vocab := by
+  induction vocab with
+  | nil =>
+    simp
+  | cons row rest ih =>
+    have hr : vocabIsGenesis row = true := h row (by simp)
+    simp [List.takeWhile, hr]
+    exact ih (fun r hr => h r (List.mem_cons_of_mem row hr))
+
+theorem vocabWire_all_genesis (vocab : List VocabRow)
+    (h : ∀ row ∈ vocab, vocabIsGenesis row = true) :
+    vocabWire vocab = vocab := by
+  rw [vocabWire_eq_while, dropWhile_genesis_eq_nil vocab h, takeWhile_genesis_eq_self vocab h]
+  simp
+
+theorem reachable_lastEventId_pos (g : GraphState) (h : Reachable g) :
+    g.lastEventId ≥ 1 := by
+  induction h with
+  | init t0 =>
+    simp [GraphState.init, GraphState.lastEventId]
+  | step s s' now op eid hs hstep ih =>
+    have ⟨_, hev⟩ := step_event_id_and_clock s s' now op eid hstep
+    simp [GraphState.lastEventId, hev, nextEvent]
+
+theorem reachable_genesis_vocab_version (g : GraphState) (h : Reachable g) :
+    ∀ row ∈ g.vocab, row.eventId = 1 → row.version = 1 := by
+  induction h with
+  | init t0 =>
+    intro row hmem hid
+    simp [GraphState.init, seedKinds] at hmem
+    rcases hmem with hrow | hrow
+    · subst hrow
+      rfl
+    · subst hrow
+      rfl
+  | step s s' now op eid hs hstep ih =>
+    intro row hmem hid
+    unfold step at hstep
+    cases op <;> dsimp only at hstep <;>
+      repeat (any_goals (first | contradiction | split at hstep))
+    all_goals
+      simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+      rcases hstep with ⟨_, rfl⟩
+      first
+      | exact ih row hmem hid
+      | (simp at hmem
+         rcases hmem with hrow | hold
+         · subst hrow
+           have hpos := reachable_lastEventId_pos s hs
+           have hge : (nextEvent s now).eventId ≥ 2 := Nat.succ_le_succ hpos
+           have hid' : (nextEvent s now).eventId = 1 := hid
+           rw [hid'] at hge
+           exact (Nat.not_succ_le_self 1 hge).elim
+         · exact ih row hold hid)
+
+theorem dropWhile_genesis_ne_nil_getLast (vocab : List VocabRow)
+    (h : vocab.dropWhile vocabIsGenesis ≠ []) :
+    vocab.getLast? = (vocab.dropWhile vocabIsGenesis).getLast? := by
+  have hsplit : vocab.takeWhile vocabIsGenesis ++ vocab.dropWhile vocabIsGenesis = vocab :=
+    List.takeWhile_append_dropWhile
+  rw [← hsplit, List.getLast?_append]
+  cases hg : (vocab.dropWhile vocabIsGenesis).getLast? with
+  | none =>
+    have : vocab.dropWhile vocabIsGenesis = [] := List.getLast?_eq_none_iff.mp hg
+    exact (h this).elim
+  | some row =>
+    simp [hg]
+
+theorem mem_takeWhile_pred {α : Type} (p : α → Bool) (xs : List α) (x : α)
+    (h : x ∈ xs.takeWhile p) : p x = true := by
+  induction xs with
+  | nil =>
+    simp at h
+  | cons a t ih =>
+    cases ha : p a with
+    | false =>
+      simp [List.takeWhile, ha] at h
+    | true =>
+      simp [List.takeWhile, ha] at h
+      cases h with
+      | inl heq =>
+        simp [heq, ha]
+      | inr hm =>
+        exact ih hm
+
+theorem all_version_one_getLast (vocab : List VocabRow)
+    (h : ∀ row ∈ vocab, row.version = 1) (hne : vocab ≠ []) :
+    vocab.getLast?.map (·.version) = some 1 := by
+  cases hv : vocab with
+  | nil =>
+    exact (hne hv).elim
+  | cons row rest =>
+    cases rest with
+    | nil =>
+      have : row.version = 1 := h row (by simp [hv])
+      simp [this]
+    | cons r rs =>
+      have : ((r :: rs).getLast (by simp)).version = 1 :=
+        h _ (by
+          have hm : (r :: rs).getLast (by simp) ∈ r :: rs := List.getLast_mem (by simp)
+          simp [hv, hm])
+      simp [List.getLast?_eq_some_getLast, this]
+
+theorem vocabWire_head_version (vocab : List VocabRow)
+    (hgen : ∀ row ∈ vocab, row.eventId = 1 → row.version = 1)
+    (hne : vocab ≠ []) :
+    (vocabWire vocab).head?.map (·.version) = vocab.getLast?.map (·.version) := by
+  cases hd : vocab.dropWhile vocabIsGenesis with
+  | nil =>
+    have hall : ∀ row ∈ vocab, vocabIsGenesis row = true := by
+      intro row hmem
+      have hsplit : row ∈ vocab.takeWhile vocabIsGenesis ++ vocab.dropWhile vocabIsGenesis := by
+        simpa [List.takeWhile_append_dropWhile] using hmem
+      have hin : row ∈ vocab.takeWhile vocabIsGenesis := by
+        simpa [hd] using hsplit
+      exact mem_takeWhile_pred vocabIsGenesis vocab row hin
+    have hwire : vocabWire vocab = vocab := vocabWire_all_genesis vocab hall
+    have hver : ∀ row ∈ vocab, row.version = 1 := by
+      intro row hmem
+      have hg : row.eventId = 1 := by
+        have := hall row hmem
+        simpa [vocabIsGenesis] using this
+      exact hgen row hmem hg
+    have hhead : vocab.head?.map (·.version) = some 1 := by
+      cases hv : vocab with
+      | nil =>
+        exact (hne hv).elim
+      | cons row rest =>
+        have : row.version = 1 := hver row (by simp [hv])
+        simp [this]
+    have hlast := all_version_one_getLast vocab hver hne
+    simp [hwire, hhead, hlast]
+  | cons row rest =>
+    have hneDrop : vocab.dropWhile vocabIsGenesis ≠ [] := by
+      simp [hd]
+    have hlast := dropWhile_genesis_ne_nil_getLast vocab hneDrop
+    have hhead :
+        (vocabWire vocab).head? = (vocab.dropWhile vocabIsGenesis).getLast? := by
+      rw [vocabWire_eq_while]
+      cases hrev : (vocab.dropWhile vocabIsGenesis).reverse with
+      | nil =>
+        have : vocab.dropWhile vocabIsGenesis = [] := by
+          simpa using congrArg List.reverse hrev
+        exact (hneDrop this).elim
+      | cons x xs =>
+        have hx : some x = (vocab.dropWhile vocabIsGenesis).getLast? := by
+          have := List.head?_reverse (l := vocab.dropWhile vocabIsGenesis)
+          simpa [hrev] using this
+        simp [hx]
+    rw [hhead, hlast]
+
+theorem vocabWire_mem (vocab : List VocabRow) (row : VocabRow) :
+    row ∈ vocabWire vocab ↔ row ∈ vocab := by
+  have hany := vocabWire_any vocab (fun r => r == row)
+  constructor
+  · intro hm
+    have : (vocabWire vocab).any (fun r => r == row) = true := by
+      rw [List.any_eq_true]
+      exact ⟨row, hm, by simp⟩
+    have : vocab.any (fun r => r == row) = true := by
+      simpa [hany] using this
+    rw [List.any_eq_true] at this
+    rcases this with ⟨r, hr, heq⟩
+    have : r = row := by
+      simpa using heq
+    simpa [this] using hr
+  · intro hm
+    have : vocab.any (fun r => r == row) = true := by
+      rw [List.any_eq_true]
+      exact ⟨row, hm, by simp⟩
+    have : (vocabWire vocab).any (fun r => r == row) = true := by
+      simpa [hany] using this
+    rw [List.any_eq_true] at this
+    rcases this with ⟨r, hr, heq⟩
+    have : r = row := by
+      simpa using heq
+    simpa [this] using hr
+
+theorem vocabVersion_toCore (s : RecState) (h : Reachable (toCore s)) :
+    vocabVersionRec s = (toCore s).vocabVersion := by
+  have hw := reachable_wellFormed (toCore s) h
+  have hne : (toCore s).vocab ≠ [] := by
+    intro hv
+    have : (toCore s).vocabVersion ≥ 1 := hw.seedLocked.2
+    simp [GraphState.vocabVersion, hv] at this
+  have hrec : s.vocab ≠ [] := by
+    intro hv
+    apply hne
+    simp [toCore, hv, vocabWire]
+  have hgen := reachable_genesis_vocab_version (toCore s) h
+  have hhead := vocabWire_head_version s.vocab
+    (fun row hmem hid =>
+      hgen row (by simpa [toCore] using (vocabWire_mem s.vocab row).mpr hmem) hid)
+    hrec
+  unfold vocabVersionRec GraphState.vocabVersion toCore
+  cases hg : s.vocab.getLast? with
+  | none =>
+    have : s.vocab = [] := List.getLast?_eq_none_iff.mp hg
+    exact (hrec this).elim
+  | some row =>
+    have hh : (vocabWire s.vocab).head?.map (·.version) = some row.version := by
+      simpa [hg] using hhead
+    cases hwv : vocabWire s.vocab with
+    | nil =>
+      simp [hwv] at hh
+    | cons v vs =>
+      have : v.version = row.version := by
+        simpa [hwv] using hh
+      simp [this]
+
+theorem reachable_vocab_event_le (s : RecState) (h : Reachable (toCore s)) :
+    ∀ row ∈ s.vocab, row.eventId ≤ (toCore s).lastEventId := by
+  intro row hmem
+  have hb := (reachable_noDuplicateRows (toCore s) h).bounded (Change.vocab row)
+  have hin : row ∈ (toCore s).vocab := (vocabWire_mem s.vocab row).mpr hmem
+  exact hb hin
+
+theorem reachable_node_event_le (s : RecState) (h : Reachable (toCore s)) :
+    ∀ row ∈ s.nodes, row.eventId ≤ (toCore s).lastEventId := by
+  intro row hmem
+  have hb := (reachable_noDuplicateRows (toCore s) h).bounded (Change.node row)
+  have hin : row ∈ (toCore s).nodes := by
+    simpa [toCore] using List.mem_reverse.mpr hmem
+  exact hb hin
+
+theorem reachable_edge_event_le (s : RecState) (h : Reachable (toCore s)) :
+    ∀ row ∈ s.edges, row.eventId ≤ (toCore s).lastEventId := by
+  intro row hmem
+  have hb := (reachable_noDuplicateRows (toCore s) h).bounded (Change.edge row)
+  have hin : row ∈ (toCore s).edges := by
+    simpa [toCore] using List.mem_reverse.mpr hmem
+  exact hb hin
+
+theorem reachable_claim_event_le (s : RecState) (h : Reachable (toCore s)) :
+    ∀ row ∈ s.claims, row.eventId ≤ (toCore s).lastEventId := by
+  intro row hmem
+  have hb := (reachable_noDuplicateRows (toCore s) h).bounded (Change.claim row)
+  have hin : row ∈ (toCore s).claims := by
+    simpa [toCore] using List.mem_reverse.mpr hmem
+  exact hb hin
+
+theorem vocabWire_append_suffix (old new : List VocabRow)
+    (hnew : ∀ row ∈ new, row.eventId ≠ 1) :
+    vocabWire (old ++ new) = new.reverse ++ vocabWire old := by
+  induction new generalizing old with
+  | nil =>
+    simp
+  | cons row rest ih =>
+    have hrow : row.eventId ≠ 1 := hnew row (by simp)
+    have hrest : ∀ r ∈ rest, r.eventId ≠ 1 := fun r hr => hnew r (List.mem_cons_of_mem row hr)
+    have hg : vocabIsGenesis row = false := by
+      simp [vocabIsGenesis, hrow]
+    rw [List.append_cons, ih (old ++ [row]) hrest, vocabWire_append old row hg,
+      List.reverse_cons, List.append_assoc]
+    simp
+
+theorem filter_event_all {α : Type} (eidOf : α → EventId) (e : EventId) (xs : List α)
+    (h : ∀ x ∈ xs, eidOf x = e) :
+    xs.filter (fun x => eidOf x == e) = xs := by
+  have := filter_append_new eidOf e [] xs (by intro x hx; simp at hx) h
+  simpa using this
+
+theorem filter_event_none {α : Type} (eidOf : α → EventId) (e : EventId) (xs : List α)
+    (h : ∀ x ∈ xs, eidOf x ≠ e) :
+    xs.filter (fun x => eidOf x == e) = [] := by
+  have := filter_append_new eidOf e xs [] h (by intro x hx; simp at hx)
+  simpa using this
+
+theorem takeWhile_reverse_eq_filter_reverse {α : Type} (eidOf : α → EventId) (e : EventId)
+    (old new : List α)
+    (hold : ∀ x ∈ old, eidOf x ≠ e)
+    (hnew : ∀ x ∈ new, eidOf x = e) :
+    takeWhileEvent e eidOf (old ++ new).reverse =
+      ((old ++ new).filter fun x => eidOf x == e).reverse := by
+  rw [takeWhileEvent_append_new eidOf e old new hold hnew, filter_append_new eidOf e old new hold hnew]
+
+theorem sealChanges_kinds (s : RecState) (ev : EventRow) (old new : List VocabRow)
+    (hvocab : s.vocab = old ++ new)
+    (hold : ∀ row ∈ old, row.eventId ≠ ev.eventId)
+    (hnew : ∀ row ∈ new, row.eventId = ev.eventId)
+    (hgen : ∀ row ∈ new, row.eventId ≠ 1) :
+    (takeWhileEvent ev.eventId (fun r : VocabRow => r.eventId) s.vocab.reverse).map Change.vocab =
+      ((toCore s).vocab.filter fun r => r.eventId == ev.eventId).map Change.vocab := by
+  have holdW : ∀ row ∈ vocabWire old, row.eventId ≠ ev.eventId := by
+    intro row hmem
+    exact hold row ((vocabWire_mem old row).mp hmem)
+  have hfilter :
+      (toCore s).vocab.filter (fun r => r.eventId == ev.eventId) = new.reverse := by
+    have hnewF : new.reverse.filter (fun r => r.eventId == ev.eventId) = new.reverse :=
+      filter_event_all _ _ _ (fun x hx => hnew x (List.mem_reverse.mp hx))
+    have holdF : (vocabWire old).filter (fun r => r.eventId == ev.eventId) = [] :=
+      filter_event_none _ _ _ holdW
+    simp [toCore, hvocab, vocabWire_append_suffix old new hgen, List.filter_append, hnewF, holdF]
+  have htake :
+      takeWhileEvent ev.eventId (fun r : VocabRow => r.eventId) s.vocab.reverse = new.reverse := by
+    rw [hvocab]
+    exact takeWhileEvent_append_new _ _ old new hold hnew
+  rw [htake, hfilter]
+
+theorem sealChanges_nodes (s : RecState) (ev : EventRow) (old new : List NodeRow)
+    (hnodes : s.nodes = old ++ new)
+    (hold : ∀ row ∈ old, row.eventId ≠ ev.eventId)
+    (hnew : ∀ row ∈ new, row.eventId = ev.eventId) :
+    (takeWhileEvent ev.eventId (fun r : NodeRow => r.eventId) s.nodes.reverse).map Change.node =
+      ((toCore s).nodes.filter fun r => r.eventId == ev.eventId).map Change.node := by
+  have htake :
+      takeWhileEvent ev.eventId (fun r : NodeRow => r.eventId) s.nodes.reverse = new.reverse := by
+    rw [hnodes]
+    exact takeWhileEvent_append_new _ _ old new hold hnew
+  have hfilter :
+      (toCore s).nodes.filter (fun r => r.eventId == ev.eventId) = new.reverse := by
+    have hnewF : new.reverse.filter (fun r => r.eventId == ev.eventId) = new.reverse :=
+      filter_event_all _ _ _ (fun x hx => hnew x (List.mem_reverse.mp hx))
+    have holdF : old.reverse.filter (fun r => r.eventId == ev.eventId) = [] :=
+      filter_event_none _ _ _ (fun x hx => hold x (List.mem_reverse.mp hx))
+    simp [toCore, hnodes, List.reverse_append, List.filter_append, hnewF, holdF]
+  rw [htake, hfilter]
+
+theorem sealChanges_edges (s : RecState) (ev : EventRow) (old new : List EdgeRow)
+    (hedges : s.edges = old ++ new)
+    (hold : ∀ row ∈ old, row.eventId ≠ ev.eventId)
+    (hnew : ∀ row ∈ new, row.eventId = ev.eventId) :
+    (takeWhileEvent ev.eventId (fun r : EdgeRow => r.eventId) s.edges.reverse).map Change.edge =
+      ((toCore s).edges.filter fun r => r.eventId == ev.eventId).map Change.edge := by
+  have htake :
+      takeWhileEvent ev.eventId (fun r : EdgeRow => r.eventId) s.edges.reverse = new.reverse := by
+    rw [hedges]
+    exact takeWhileEvent_append_new _ _ old new hold hnew
+  have hfilter :
+      (toCore s).edges.filter (fun r => r.eventId == ev.eventId) = new.reverse := by
+    have hnewF : new.reverse.filter (fun r => r.eventId == ev.eventId) = new.reverse :=
+      filter_event_all _ _ _ (fun x hx => hnew x (List.mem_reverse.mp hx))
+    have holdF : old.reverse.filter (fun r => r.eventId == ev.eventId) = [] :=
+      filter_event_none _ _ _ (fun x hx => hold x (List.mem_reverse.mp hx))
+    simp [toCore, hedges, List.reverse_append, List.filter_append, hnewF, holdF]
+  rw [htake, hfilter]
+
+theorem sealChanges_claims (s : RecState) (ev : EventRow) (old new : List ClaimRow)
+    (hclaims : s.claims = old ++ new)
+    (hold : ∀ row ∈ old, row.eventId ≠ ev.eventId)
+    (hnew : ∀ row ∈ new, row.eventId = ev.eventId) :
+    (takeWhileEvent ev.eventId (fun r : ClaimRow => r.eventId) s.claims.reverse).map Change.claim =
+      ((toCore s).claims.filter fun r => r.eventId == ev.eventId).map Change.claim := by
+  have htake :
+      takeWhileEvent ev.eventId (fun r : ClaimRow => r.eventId) s.claims.reverse = new.reverse := by
+    rw [hclaims]
+    exact takeWhileEvent_append_new _ _ old new hold hnew
+  have hfilter :
+      (toCore s).claims.filter (fun r => r.eventId == ev.eventId) = new.reverse := by
+    have hnewF : new.reverse.filter (fun r => r.eventId == ev.eventId) = new.reverse :=
+      filter_event_all _ _ _ (fun x hx => hnew x (List.mem_reverse.mp hx))
+    have holdF : old.reverse.filter (fun r => r.eventId == ev.eventId) = [] :=
+      filter_event_none _ _ _ (fun x hx => hold x (List.mem_reverse.mp hx))
+    simp [toCore, hclaims, List.reverse_append, List.filter_append, hnewF, holdF]
+  rw [htake, hfilter]
+
+theorem sealChanges_eq_core (s : RecState) (ev : EventRow)
+    (hlast : s.events.getLast? = some ev)
+    (oldV newV : List VocabRow) (oldN newN : List NodeRow)
+    (oldE newE : List EdgeRow) (oldC newC : List ClaimRow)
+    (hvocab : s.vocab = oldV ++ newV)
+    (hnodes : s.nodes = oldN ++ newN)
+    (hedges : s.edges = oldE ++ newE)
+    (hclaims : s.claims = oldC ++ newC)
+    (holdV : ∀ row ∈ oldV, row.eventId ≠ ev.eventId)
+    (hnewV : ∀ row ∈ newV, row.eventId = ev.eventId)
+    (hgenV : ∀ row ∈ newV, row.eventId ≠ 1)
+    (holdN : ∀ row ∈ oldN, row.eventId ≠ ev.eventId)
+    (hnewN : ∀ row ∈ newN, row.eventId = ev.eventId)
+    (holdE : ∀ row ∈ oldE, row.eventId ≠ ev.eventId)
+    (hnewE : ∀ row ∈ newE, row.eventId = ev.eventId)
+    (holdC : ∀ row ∈ oldC, row.eventId ≠ ev.eventId)
+    (hnewC : ∀ row ∈ newC, row.eventId = ev.eventId) :
+    mapLookup (sealChanges s).changesAt ev.eventId = some ((toCore s).changesAt ev.eventId) := by
+  have hk := sealChanges_kinds s ev oldV newV hvocab holdV hnewV hgenV
+  have hn := sealChanges_nodes s ev oldN newN hnodes holdN hnewN
+  have he := sealChanges_edges s ev oldE newE hedges holdE hnewE
+  have hc := sealChanges_claims s ev oldC newC hclaims holdC hnewC
+  unfold sealChanges
+  simp [hlast, GraphState.changesAt, hk, hn, he, hc, mapLookup_insert_eq]
 
 end GraphIndexSpec
