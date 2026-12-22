@@ -14243,4 +14243,195 @@ theorem nodeSlotKey_ne_pred (nodes : List NodeRow) (nid : NodeId) (k : Kind) (of
       simp [hid]
     simp [hne, bne, hopt]
 
+theorem nodeExistsIn_append (nodes : List NodeRow) (row : NodeRow) (nid : NodeId) :
+    nodeExistsIn (nodes ++ [row]) nid = (nodeExistsIn nodes nid || (row.nodeId == nid)) := by
+  simp [nodeExistsIn, List.any_append]
+
+theorem nodeActiveIn_append_normal (nodes : List NodeRow) (row : NodeRow) (nid : NodeId)
+    (hkind : (row.kind == kRetired) = false)
+    (hret : nodeRetiredIn nodes row.nodeId = false) :
+    nodeActiveIn (nodes ++ [row]) nid =
+      (nodeActiveIn nodes nid || (nid == row.nodeId)) := by
+  have hretN : nodeRetiredIn (nodes ++ [row]) nid = nodeRetiredIn nodes nid :=
+    nodeRetiredIn_append_unretired nodes row nid hkind
+  have hex := nodeExistsIn_append nodes row nid
+  unfold nodeActiveIn
+  rw [hex, hretN]
+  by_cases hid : nid = row.nodeId
+  · subst hid
+    simp [hret]
+  · have hbeq : (row.nodeId == nid) = false := beq_false_of_ne (Ne.symm hid)
+    have hbeq' : (nid == row.nodeId) = false := beq_false_of_ne hid
+    simp [hbeq, hbeq']
+
+theorem nodeExists_append_nodes (s s' : GraphState) (p : List NodeRow)
+    (h : s'.nodes = p ++ s.nodes) (n : NodeId) (hn : s.nodeExists n = true) :
+    s'.nodeExists n = true := by
+  simp only [GraphState.nodeExists, List.any_eq_true] at hn ⊢
+  rcases hn with ⟨x, hx, hid⟩
+  refine ⟨x, ?_, hid⟩
+  simp [h, hx]
+
+theorem reachable_edge_nodes_exist (g : GraphState) (h : Reachable g) :
+    ∀ e ∈ g.edges, g.nodeExists e.srcNodeId = true ∧ g.nodeExists e.dstNodeId = true := by
+  induction h with
+  | init t0 =>
+    intro e he
+    simp [GraphState.init] at he
+  | step s s' now op eid hs hstep ih =>
+    intro e he
+    have happ := step_is_append_only s s' now op eid hstep
+    rcases happ.2.2.1 with ⟨pN, hpN⟩
+    have hnodes : ∀ n, s.nodeExists n = true → s'.nodeExists n = true :=
+      fun n hn => nodeExists_append_nodes s s' pN hpN n hn
+    cases op with
+    | recordEdge x src dst k =>
+      have hEnds : s.nodeExists src = true ∧ s.nodeExists dst = true := by
+        by_cases hk : k = kRetired
+        · subst hk
+          have hg := (recordEdge_retire_ok_iff s s' now x src dst eid).mp hstep
+          have hsA : s.nodeActive src = true := hg.2.2.1
+          have hdA : s.nodeActive dst = true := hg.2.2.2.1
+          simp [GraphState.nodeActive] at hsA hdA
+          exact ⟨hsA.1, hdA.1⟩
+        · have hg := (recordEdge_unretired_ok_iff s s' now x src dst k eid hk).mp hstep
+          have hsA : s.nodeActive src = true := hg.2.2.2.1
+          have hdA : s.nodeActive dst = true := hg.2.2.2.2.1
+          simp [GraphState.nodeActive] at hsA hdA
+          exact ⟨hsA.1, hdA.1⟩
+      have hs' : s'.edges =
+          { eventId := eid, edgeId := x, srcNodeId := src, dstNodeId := dst, kind := k } ::
+            s.edges := by
+        by_cases hk : k = kRetired
+        · subst hk
+          have hg := (recordEdge_retire_ok_iff s s' now x src dst eid).mp hstep
+          have heid : eid = s.lastEventId + 1 := hg.2.2.2.2.2.2.1
+          simp [hg.2.2.2.2.2.2.2, heid]
+        · have hg := (recordEdge_unretired_ok_iff s s' now x src dst k eid hk).mp hstep
+          have heid : eid = s.lastEventId + 1 := hg.2.2.2.2.2.2.1
+          simp [hg.2.2.2.2.2.2.2, heid]
+      have he' : e ∈ s'.edges := he
+      rw [hs'] at he'
+      simp only [List.mem_cons] at he'
+      rcases he' with rfl | hold
+      · refine ⟨hnodes src hEnds.1, hnodes dst hEnds.2⟩
+      · have := ih e hold
+        exact ⟨hnodes _ this.1, hnodes _ this.2⟩
+    | addKind k =>
+      have hs' : s'.edges = s.edges := by
+        rcases happ.2.2.2.1 with ⟨pE, hpE⟩
+        unfold step at hstep
+        dsimp only at hstep
+        split at hstep; · contradiction
+        split at hstep; · contradiction
+        split at hstep; · contradiction
+        simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+        rcases hstep with ⟨_, rfl⟩
+        rfl
+      have := ih e (by simpa [hs'] using he)
+      exact ⟨hnodes _ this.1, hnodes _ this.2⟩
+    | retireKind k =>
+      have hs' : s'.edges = s.edges := by
+        unfold step at hstep
+        dsimp only at hstep
+        split at hstep; · contradiction
+        split at hstep; · contradiction
+        split at hstep; · contradiction
+        simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+        rcases hstep with ⟨_, rfl⟩
+        rfl
+      have := ih e (by simpa [hs'] using he)
+      exact ⟨hnodes _ this.1, hnodes _ this.2⟩
+    | recordNode nid k val =>
+      have hs' : s'.edges = s.edges := by
+        have hg := (recordNode_ok_iff s s' now nid k val eid).mp hstep
+        simp [hg.2.2.2.2.2.2]
+      have := ih e (by simpa [hs'] using he)
+      exact ⟨hnodes _ this.1, hnodes _ this.2⟩
+    | acquireClaim nid holder exp cid =>
+      have hs' : s'.edges = s.edges := by
+        unfold step at hstep
+        dsimp only at hstep
+        split at hstep; · contradiction
+        split at hstep; · contradiction
+        split at hstep; · contradiction
+        split at hstep; · contradiction
+        split at hstep; · contradiction
+        simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+        rcases hstep with ⟨_, rfl⟩
+        rfl
+      have := ih e (by simpa [hs'] using he)
+      exact ⟨hnodes _ this.1, hnodes _ this.2⟩
+    | retireClaim cid =>
+      have hs' : s'.edges = s.edges := by
+        unfold step at hstep
+        dsimp only at hstep
+        split at hstep; · contradiction
+        next old hlease =>
+          split at hstep; · contradiction
+          simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+          rcases hstep with ⟨_, rfl⟩
+          rfl
+      have := ih e (by simpa [hs'] using he)
+      exact ⟨hnodes _ this.1, hnodes _ this.2⟩
+    | transferClaim oldCid newHolder newExp newCid =>
+      have hs' : s'.edges = s.edges := by
+        unfold step at hstep
+        dsimp only at hstep
+        split at hstep; · contradiction
+        next old hlease =>
+          split at hstep; · contradiction
+          split at hstep; · contradiction
+          split at hstep; · contradiction
+          split at hstep; · contradiction
+          split at hstep; · contradiction
+          simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+          rcases hstep with ⟨_, rfl⟩
+          rfl
+      have := ih e (by simpa [hs'] using he)
+      exact ⟨hnodes _ this.1, hnodes _ this.2⟩
+
+theorem activeEdgeRows_append_node_normal (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : NodeRow) (hkind : (row.kind == kRetired) = false)
+    (hret : nodeRetiredIn nodes row.nodeId = false)
+    (hkeep : ∀ e ∈ edges, (e.srcNodeId = row.nodeId ∨ e.dstNodeId = row.nodeId) →
+      nodeActiveIn nodes row.nodeId = true) :
+    activeEdgeRows (nodes ++ [row]) edges = activeEdgeRows nodes edges := by
+  unfold activeEdgeRows
+  apply List.filter_congr
+  intro r hr
+  have hlt : r < edges.length := List.mem_range.mp hr
+  cases hg : listGet? edges r with
+  | none =>
+    simp [edgeRowActive, hg]
+  | some e =>
+    have hsrc := nodeActiveIn_append_normal nodes row e.srcNodeId hkind hret
+    have hdst := nodeActiveIn_append_normal nodes row e.dstNodeId hkind hret
+    have hmem : e ∈ edges := mem_of_listGet? edges r e hg
+    have hsrcEq : nodeActiveIn (nodes ++ [row]) e.srcNodeId = nodeActiveIn nodes e.srcNodeId := by
+      rw [hsrc]
+      by_cases hid : e.srcNodeId = row.nodeId
+      · have := hkeep e hmem (Or.inl hid)
+        simp [hid, this]
+      · simp [hid]
+    have hdstEq : nodeActiveIn (nodes ++ [row]) e.dstNodeId = nodeActiveIn nodes e.dstNodeId := by
+      rw [hdst]
+      by_cases hid : e.dstNodeId = row.nodeId
+      · have := hkeep e hmem (Or.inr hid)
+        simp [hid, this]
+      · simp [hid]
+    simp [edgeRowActive, hg, hsrcEq, hdstEq]
+
+theorem liveLeaseRows_nodeRetired_eq (claims : List ClaimRow) (nr nr' : NodeId → Bool)
+    (h : ∀ nid, nr' nid = nr nid) :
+    liveLeaseRows claims nr' = liveLeaseRows claims nr := by
+  unfold liveLeaseRows
+  apply List.filter_congr
+  intro r _
+  cases hg : listGet? claims r with
+  | none =>
+    simp [leaseRowLive, hg]
+  | some row =>
+    simp [leaseRowLive, hg, h row.nodeId]
+
 end GraphIndexSpec
