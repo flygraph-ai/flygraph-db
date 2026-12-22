@@ -13,12 +13,16 @@ pub(crate) struct GraphIndex {
     pub node_ids_oldest: Vec<String>,
     pub latest_node: HashMap<String, HashMap<String, NodeRec>>,
     pub active_nodes: Vec<NodeRec>,
+    pub active_node_live: Vec<bool>,
+    pub active_node_pos: HashMap<(String, String), usize>,
     pub active_nodes_by_id: HashMap<String, Vec<NodeRec>>,
     pub node_history: HashMap<String, Vec<NodeRec>>,
     pub edge_exists: HashSet<String>,
     pub retired_edges: HashSet<String>,
     pub edge_endpoints: HashMap<String, (String, String)>,
     pub active_edges: Vec<EdgeRec>,
+    pub active_edge_live: Vec<bool>,
+    pub active_edge_pos: HashMap<String, usize>,
     pub active_edge_by_id: HashMap<String, EdgeRec>,
     pub edges_from: HashMap<String, Vec<EdgeRec>>,
     pub edges_to: HashMap<String, Vec<EdgeRec>>,
@@ -26,6 +30,8 @@ pub(crate) struct GraphIndex {
     pub retired_claims: HashSet<String>,
     pub claim_lease: HashMap<String, ClaimRec>,
     pub live_leases: Vec<ClaimRec>,
+    pub live_lease_flag: Vec<bool>,
+    pub live_lease_pos: HashMap<String, usize>,
     pub leases_by_node: HashMap<String, Vec<ClaimRec>>,
     pub claim_history: HashMap<String, Vec<ClaimRec>>,
     pub recorded_at: HashMap<u64, i64>,
@@ -101,6 +107,7 @@ impl GraphIndex {
         for rows in self.active_nodes_by_id.values_mut() {
             rows.reverse();
         }
+        self.reindex_active_nodes();
     }
 
     fn rebuild_edges(&mut self, state: &GraphState) {
@@ -133,6 +140,7 @@ impl GraphIndex {
         for rows in self.edges_to.values_mut() {
             rows.reverse();
         }
+        self.reindex_active_edges();
     }
 
     fn rebuild_claims(&mut self, state: &GraphState) {
@@ -162,6 +170,7 @@ impl GraphIndex {
         for rows in self.leases_by_node.values_mut() {
             rows.reverse();
         }
+        self.reindex_live_leases();
     }
 
     fn rebuild_changes(&mut self, state: &GraphState) {
@@ -220,6 +229,126 @@ impl GraphIndex {
             .push(row.clone());
     }
 
+    fn needs_compact(slots: usize, live: usize) -> bool {
+        slots > live.saturating_mul(2).saturating_add(8)
+    }
+
+    fn reindex_active_nodes(&mut self) {
+        self.active_node_live = vec![true; self.active_nodes.len()];
+        self.active_node_pos.clear();
+        for (i, row) in self.active_nodes.iter().enumerate() {
+            self.active_node_pos
+                .insert((row.node_id.clone(), row.kind.clone()), i);
+        }
+    }
+
+    fn reindex_active_edges(&mut self) {
+        self.active_edge_live = vec![true; self.active_edges.len()];
+        self.active_edge_pos.clear();
+        for (i, row) in self.active_edges.iter().enumerate() {
+            self.active_edge_pos.insert(row.edge_id.clone(), i);
+        }
+    }
+
+    fn reindex_live_leases(&mut self) {
+        self.live_lease_flag = vec![true; self.live_leases.len()];
+        self.live_lease_pos.clear();
+        for (i, row) in self.live_leases.iter().enumerate() {
+            self.live_lease_pos.insert(row.claim_id.clone(), i);
+        }
+    }
+
+    fn compact_active_nodes(&mut self) {
+        if !Self::needs_compact(self.active_nodes.len(), self.active_node_pos.len()) {
+            return;
+        }
+        let mut nodes = Vec::with_capacity(self.active_node_pos.len());
+        for (i, row) in self.active_nodes.drain(..).enumerate() {
+            if self.active_node_live.get(i).copied().unwrap_or(false) {
+                nodes.push(row);
+            }
+        }
+        self.active_nodes = nodes;
+        self.reindex_active_nodes();
+    }
+
+    fn compact_active_edges(&mut self) {
+        if !Self::needs_compact(self.active_edges.len(), self.active_edge_pos.len()) {
+            return;
+        }
+        let mut edges = Vec::with_capacity(self.active_edge_pos.len());
+        for (i, row) in self.active_edges.drain(..).enumerate() {
+            if self.active_edge_live.get(i).copied().unwrap_or(false) {
+                edges.push(row);
+            }
+        }
+        self.active_edges = edges;
+        self.reindex_active_edges();
+    }
+
+    fn compact_live_leases(&mut self) {
+        if !Self::needs_compact(self.live_leases.len(), self.live_lease_pos.len()) {
+            return;
+        }
+        let mut leases = Vec::with_capacity(self.live_lease_pos.len());
+        for (i, row) in self.live_leases.drain(..).enumerate() {
+            if self.live_lease_flag.get(i).copied().unwrap_or(false) {
+                leases.push(row);
+            }
+        }
+        self.live_leases = leases;
+        self.reindex_live_leases();
+    }
+
+    fn tombstone_active_node(&mut self, node_id: &str, kind: &str) {
+        let key = (node_id.to_string(), kind.to_string());
+        if let Some(pos) = self.active_node_pos.remove(&key)
+            && let Some(flag) = self.active_node_live.get_mut(pos)
+        {
+            *flag = false;
+        }
+    }
+
+    fn tombstone_active_edge(&mut self, edge_id: &str) {
+        if let Some(pos) = self.active_edge_pos.remove(edge_id)
+            && let Some(flag) = self.active_edge_live.get_mut(pos)
+        {
+            *flag = false;
+        }
+    }
+
+    fn tombstone_live_lease(&mut self, claim_id: &str) {
+        if let Some(pos) = self.live_lease_pos.remove(claim_id)
+            && let Some(flag) = self.live_lease_flag.get_mut(pos)
+        {
+            *flag = false;
+        }
+    }
+
+    pub fn live_nodes_rev(&self) -> impl Iterator<Item = &NodeRec> + '_ {
+        self.active_nodes
+            .iter()
+            .rev()
+            .zip(self.active_node_live.iter().rev())
+            .filter_map(|(row, live)| live.then_some(row))
+    }
+
+    pub fn live_edges_rev(&self) -> impl Iterator<Item = &EdgeRec> + '_ {
+        self.active_edges
+            .iter()
+            .rev()
+            .zip(self.active_edge_live.iter().rev())
+            .filter_map(|(row, live)| live.then_some(row))
+    }
+
+    pub fn live_leases_rev(&self) -> impl Iterator<Item = &ClaimRec> + '_ {
+        self.live_leases
+            .iter()
+            .rev()
+            .zip(self.live_lease_flag.iter().rev())
+            .filter_map(|(row, live)| live.then_some(row))
+    }
+
     pub fn note_event(&mut self, event: &EventRow) {
         self.recorded_at.insert(event.event_id, event.recorded_at);
         self.events_by_id.insert(event.event_id, event.clone());
@@ -258,15 +387,23 @@ impl GraphIndex {
 
     fn retire_node(&mut self, nid: &str) {
         self.retired_nodes.insert(nid.to_string());
-        self.active_nodes.retain(|row| row.node_id != nid);
-        self.active_nodes_by_id.remove(nid);
+        if let Some(rows) = self.active_nodes_by_id.remove(nid) {
+            for row in rows {
+                self.tombstone_active_node(&row.node_id, &row.kind);
+            }
+        }
         self.drop_leases_for_node(nid);
         self.drop_edges_touching(nid);
+        self.compact_active_nodes();
     }
 
     fn drop_leases_for_node(&mut self, nid: &str) {
-        self.live_leases.retain(|row| row.node_id != nid);
-        self.leases_by_node.remove(nid);
+        if let Some(rows) = self.leases_by_node.remove(nid) {
+            for row in rows {
+                self.tombstone_live_lease(&row.claim_id);
+            }
+        }
+        self.compact_live_leases();
     }
 
     fn drop_edges_touching(&mut self, nid: &str) {
@@ -287,15 +424,19 @@ impl GraphIndex {
     }
 
     fn bump_active_node(&mut self, row: &NodeRec) {
-        self.active_nodes
-            .retain(|item| !(item.node_id == row.node_id && item.kind == row.kind));
+        self.tombstone_active_node(&row.node_id, &row.kind);
+        let pos = self.active_nodes.len();
         self.active_nodes.push(row.clone());
+        self.active_node_live.push(true);
+        self.active_node_pos
+            .insert((row.node_id.clone(), row.kind.clone()), pos);
         let list = self
             .active_nodes_by_id
             .entry(row.node_id.clone())
             .or_default();
         list.retain(|item| item.kind != row.kind);
         list.push(row.clone());
+        self.compact_active_nodes();
     }
 
     pub fn note_edge(&mut self, row: &EdgeRec) {
@@ -319,7 +460,10 @@ impl GraphIndex {
     }
 
     fn bump_active_edge(&mut self, row: &EdgeRec) {
+        let pos = self.active_edges.len();
         self.active_edges.push(row.clone());
+        self.active_edge_live.push(true);
+        self.active_edge_pos.insert(row.edge_id.clone(), pos);
         self.active_edge_by_id
             .insert(row.edge_id.clone(), row.clone());
         self.edges_from
@@ -330,19 +474,21 @@ impl GraphIndex {
             .entry(row.dst_node_id.clone())
             .or_default()
             .push(row.clone());
+        self.compact_active_edges();
     }
 
     fn drop_active_edge(&mut self, edge_id: &str) {
         let Some(row) = self.active_edge_by_id.remove(edge_id) else {
             return;
         };
-        self.active_edges.retain(|item| item.edge_id != edge_id);
+        self.tombstone_active_edge(edge_id);
         if let Some(list) = self.edges_from.get_mut(&row.src_node_id) {
             list.retain(|item| item.edge_id != edge_id);
         }
         if let Some(list) = self.edges_to.get_mut(&row.dst_node_id) {
             list.retain(|item| item.edge_id != edge_id);
         }
+        self.compact_active_edges();
     }
 
     pub fn note_claim(&mut self, row: &ClaimRec) {
@@ -360,19 +506,24 @@ impl GraphIndex {
             return;
         }
         if self.lease_live(row) {
+            let pos = self.live_leases.len();
             self.live_leases.push(row.clone());
+            self.live_lease_flag.push(true);
+            self.live_lease_pos.insert(row.claim_id.clone(), pos);
             self.leases_by_node
                 .entry(row.node_id.clone())
                 .or_default()
                 .push(row.clone());
+            self.compact_live_leases();
         }
     }
 
     fn drop_live_lease(&mut self, claim_id: &str, node_id: &str) {
-        self.live_leases.retain(|row| row.claim_id != claim_id);
+        self.tombstone_live_lease(claim_id);
         if let Some(list) = self.leases_by_node.get_mut(node_id) {
             list.retain(|row| row.claim_id != claim_id);
         }
+        self.compact_live_leases();
     }
 }
 

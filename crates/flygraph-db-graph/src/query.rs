@@ -94,37 +94,25 @@ impl GraphState {
     }
 
     pub fn active_nodes_rec(&self) -> Vec<NodeRec> {
-        self.index.active_nodes.iter().rev().cloned().collect()
+        self.index.live_nodes_rev().cloned().collect()
     }
 
     pub fn active_nodes(&self) -> Vec<crate::model::NodeRow> {
-        self.index
-            .active_nodes
-            .iter()
-            .rev()
-            .map(NodeRec::to_row)
-            .collect()
+        self.index.live_nodes_rev().map(NodeRec::to_row).collect()
     }
 
     pub fn active_edges_rec(&self) -> Vec<EdgeRec> {
-        self.index.active_edges.iter().rev().cloned().collect()
+        self.index.live_edges_rev().cloned().collect()
     }
 
     pub fn active_edges(&self) -> Vec<crate::model::EdgeRow> {
-        self.index
-            .active_edges
-            .iter()
-            .rev()
-            .map(EdgeRec::to_row)
-            .collect()
+        self.index.live_edges_rev().map(EdgeRec::to_row).collect()
     }
 
     pub fn active_claims_rec(&self, now: i64) -> Vec<ClaimRec> {
         let clock = max_ts(self.last_recorded_at(), now);
         self.index
-            .live_leases
-            .iter()
-            .rev()
+            .live_leases_rev()
             .filter(|c| clock < c.expires_at)
             .cloned()
             .collect()
@@ -194,17 +182,13 @@ impl GraphState {
     ) -> Vec<crate::model::NodeRow> {
         let matching = self
             .index
-            .active_nodes
-            .iter()
-            .rev()
+            .live_nodes_rev()
             .filter(|r| self.matches_kinds(all_of, none_of, &r.node_id))
             .map(|r| r.node_id.clone());
         let ids = distinct_ids(matching, limit as usize);
         let selected: HashSet<String> = ids.into_iter().collect();
         self.index
-            .active_nodes
-            .iter()
-            .rev()
+            .live_nodes_rev()
             .filter(|r| selected.contains(&r.node_id))
             .map(NodeRec::to_row)
             .collect()
