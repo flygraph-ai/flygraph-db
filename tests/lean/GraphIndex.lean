@@ -9266,6 +9266,636 @@ theorem retireClaim_preserves (s : RecState) (now : Timestamp) (cid : ClaimId)
       simp [holdLook, holdRep, hcoreCh]
   exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims', hedgesF, hedgesT⟩, hcore⟩
 
+theorem claimExists_push_ne (g : GraphState) (row : ClaimRow) (cid : ClaimId)
+    (hne : row.claimId ≠ cid) :
+    ({ g with claims := row :: g.claims }).claimExists cid = g.claimExists cid := by
+  have hbeq : (row.claimId == cid) = false := beq_false_of_ne hne
+  simp [GraphState.claimExists, List.any_cons, hbeq]
+
+theorem transfer_step_guards (s : GraphState) (now : Timestamp) (oldCid : ClaimId)
+    (newHolder : String) (newExp : Timestamp) (newCid : ClaimId) (eid : EventId) (g' : GraphState)
+    (hstep : step s now (.transferClaim oldCid newHolder newExp newCid) = .ok (eid, g')) :
+    ∃ old, s.claimLease oldCid = some old ∧ s.claimRetired oldCid = false ∧
+      s.nodeRetired old.nodeId = false ∧ s.claimExists newCid = false ∧ newCid ≠ oldCid ∧
+        g' = { s with
+          events := nextEvent s now :: s.events
+          claims :=
+            { eventId := (nextEvent s now).eventId, claimId := newCid, nodeId := old.nodeId,
+              holder := newHolder, kind := kLease, expiresAt := newExp } ::
+              { eventId := (nextEvent s now).eventId, claimId := oldCid, nodeId := old.nodeId,
+                holder := old.holder, kind := kRetired, expiresAt := old.expiresAt } ::
+                s.claims } := by
+  unfold step at hstep
+  dsimp only at hstep
+  cases hlook : s.claimLease oldCid with
+  | none =>
+    simp [hlook] at hstep
+  | some old =>
+    simp [hlook] at hstep
+    split at hstep
+    · contradiction
+    · next hret =>
+      split at hstep
+      · contradiction
+      · next hnode =>
+        split at hstep
+        · contradiction
+        · next hexp =>
+          split at hstep
+          · contradiction
+          · next hfresh =>
+            split at hstep
+            · contradiction
+            · next hnewExp =>
+              simp only [Except.ok.injEq, Prod.mk.injEq] at hstep
+              rcases hstep with ⟨rfl, rfl⟩
+              have hret' : s.claimRetired oldCid = false := by
+                cases hb : s.claimRetired oldCid
+                · rfl
+                · simp [hb] at hret
+              have hnode' : s.nodeRetired old.nodeId = false := by
+                cases hb : s.nodeRetired old.nodeId
+                · rfl
+                · simp [hb] at hnode
+              have hfresh' : s.claimExists newCid = false ∧ newCid ≠ oldCid := by
+                cases hc : s.claimExists newCid
+                · cases he : newCid == oldCid
+                  · exact ⟨rfl, by
+                      intro heq
+                      simp [heq] at he⟩
+                  · have heq : newCid = oldCid := by
+                      simpa using he
+                    exact (hfresh (Or.inr heq)).elim
+                · simp [hc] at hfresh
+              exact ⟨old, rfl, hret', hnode', hfresh'.1, hfresh'.2, rfl⟩
+
+theorem applyChecked_transfer_eq (s : RecState) (ev : EventRow) (oldCid : ClaimId)
+    (newHolder : String) (newExp : Timestamp) (newCid : ClaimId) (old : ClaimRow)
+    (hold : claimLeaseQ s oldCid = some old) :
+    applyChecked s ev (.transferClaim oldCid newHolder newExp newCid) =
+      { s with
+        events := s.events ++ [ev]
+        claims := s.claims ++ [retiredClaimRow ev oldCid old] ++
+          [acquireClaimRow ev old.nodeId newHolder newExp newCid]
+        index :=
+          sealChanges
+            { s with
+              events := s.events ++ [ev]
+              claims := s.claims ++ [retiredClaimRow ev oldCid old] ++
+                [acquireClaimRow ev old.nodeId newHolder newExp newCid]
+              index :=
+                noteClaim
+                  (noteClaim (noteEvent s.index ev)
+                    (s.claims ++ [retiredClaimRow ev oldCid old]) s.claims.length)
+                  (s.claims ++ [retiredClaimRow ev oldCid old] ++
+                    [acquireClaimRow ev old.nodeId newHolder newExp newCid])
+                  (s.claims.length + 1) } } := by
+  have hlook :
+      claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } oldCid =
+        some old := by
+    rw [claimLeaseQ_noteEvent, hold]
+  unfold applyChecked
+  simp [hlook, retiredClaimRow, acquireClaimRow]
+
+theorem changesAt_push_two_claims (g : GraphState) (r1 r2 : ClaimRow) (eid : EventId)
+    (h1 : r1.eventId = g.lastEventId + 1) (h2 : r2.eventId = g.lastEventId + 1)
+    (hv : ∀ r ∈ g.vocab, r.eventId ≠ g.lastEventId + 1)
+    (hn : ∀ r ∈ g.nodes, r.eventId ≠ g.lastEventId + 1)
+    (he : ∀ r ∈ g.edges, r.eventId ≠ g.lastEventId + 1)
+    (hc : ∀ r ∈ g.claims, r.eventId ≠ g.lastEventId + 1) :
+    ({ g with claims := r2 :: r1 :: g.claims }).changesAt eid =
+      if eid = g.lastEventId + 1 then [Change.claim r1, Change.claim r2] else g.changesAt eid := by
+  have hmid := changesAt_push_claim g r1 eid h1 hv hn he hc
+  have hc1 : ∀ r ∈ r1 :: g.claims, r.eventId ≠ g.lastEventId + 1 ∨ r = r1 := by
+    intro r hr
+    cases hr with
+    | head => exact Or.inr rfl
+    | tail _ ht => exact Or.inl (hc r ht)
+  unfold GraphState.changesAt at hmid ⊢
+  by_cases hid : eid = g.lastEventId + 1
+  · subst hid
+    have hvf : g.vocab.filter (fun r => r.eventId == g.lastEventId + 1) = [] :=
+      filter_event_none _ _ _ hv
+    have hnf : g.nodes.filter (fun r => r.eventId == g.lastEventId + 1) = [] :=
+      filter_event_none _ _ _ hn
+    have hef : g.edges.filter (fun r => r.eventId == g.lastEventId + 1) = [] :=
+      filter_event_none _ _ _ he
+    have hcf1 := filter_event_cons_eq (fun r : ClaimRow => r.eventId) r1 g.claims
+      (g.lastEventId + 1) h1 hc
+    have hcf2 : (r2 :: r1 :: g.claims).filter (fun r => r.eventId == g.lastEventId + 1) = [r2, r1] := by
+      have hbeq : (r2.eventId == g.lastEventId + 1) = true := by simp [h2]
+      simp [hbeq, hcf1]
+    simp [hvf, hnf, hef, hcf2]
+  · have hne1 : r1.eventId ≠ eid := by
+      intro heq
+      exact hid (heq.symm.trans h1)
+    have hne2 : r2.eventId ≠ eid := by
+      intro heq
+      exact hid (heq.symm.trans h2)
+    have hcf1 := filter_event_cons_ne (fun r : ClaimRow => r.eventId) r1 g.claims eid hne1
+    have hcf2 := filter_event_cons_ne (fun r : ClaimRow => r.eventId) r2 (r1 :: g.claims) eid hne2
+    simp [hid, hcf2, hcf1]
+
+theorem transfer_index_fields (s : RecState) (ev : EventRow) (oldCid : ClaimId)
+    (newHolder : String) (newExp : Timestamp) (newCid : ClaimId) (old : ClaimRow)
+    (hold : claimLeaseQ s oldCid = some old) :
+    (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.kinds = s.index.kinds ∧
+      (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.nodeExists =
+        s.index.nodeExists ∧
+        (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.retiredNodes =
+          s.index.retiredNodes ∧
+          (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.activeNodes =
+            s.index.activeNodes ∧
+            (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.edgeExists =
+              s.index.edgeExists ∧
+              (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.retiredEdges =
+                s.index.retiredEdges ∧
+                (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.activeEdges =
+                  s.index.activeEdges ∧
+                  (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.edgesFrom =
+                    s.index.edgesFrom ∧
+                    (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.edgesTo =
+                      s.index.edgesTo ∧
+                      (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).nodes = s.nodes ∧
+                        (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).edges =
+                          s.edges := by
+  let r1 := retiredClaimRow ev oldCid old
+  let r2 := acquireClaimRow ev old.nodeId newHolder newExp newCid
+  let idx1 := noteClaim (noteEvent s.index ev) (s.claims ++ [r1]) s.claims.length
+  let sNote : RecState :=
+    { s with
+      events := s.events ++ [ev]
+      claims := s.claims ++ [r1] ++ [r2]
+      index := noteClaim idx1 (s.claims ++ [r1] ++ [r2]) (s.claims.length + 1) }
+  have hs' := applyChecked_transfer_eq s ev oldCid newHolder newExp newCid old hold
+  have hse := sealChanges_stable sNote
+  have hnc2 := noteClaim_stable idx1 (s.claims ++ [r1] ++ [r2]) (s.claims.length + 1)
+  have hnc1 := noteClaim_stable (noteEvent s.index ev) (s.claims ++ [r1]) s.claims.length
+  have hne := noteEvent_stable s.index ev
+  have hsEq : applyChecked s ev (.transferClaim oldCid newHolder newExp newCid) =
+      { sNote with index := sealChanges sNote } := by
+    simp [hs', sNote, idx1, r1, r2]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [hs']
+    have h1 := hse.1
+    have h2 := hnc2.1
+    have h3 := hnc1.1
+    have h4 := hne.1
+    simp [sNote, idx1, r1, r2] at h1 h2 h3
+    simp [h1, h2, h3, h4]
+  · rw [hs']
+    have h1 := hse.2.1
+    have h2 := hnc2.2.1
+    have h3 := hnc1.2.1
+    have h4 := hne.2.1
+    simp [sNote, idx1, r1, r2] at h1 h2 h3
+    simp [h1, h2, h3, h4]
+  · rw [hs']
+    have h1 := hse.2.2.1
+    have h2 := hnc2.2.2.1
+    have h3 := hnc1.2.2.1
+    have h4 := hne.2.2.1
+    simp [sNote, idx1, r1, r2] at h1 h2 h3
+    simp [h1, h2, h3, h4]
+  · rw [hs']
+    have h1 := hse.2.2.2.1
+    have h2 := hnc2.2.2.2.1
+    have h3 := hnc1.2.2.2.1
+    have h4 := hne.2.2.2.1
+    simp [sNote, idx1, r1, r2] at h1 h2 h3
+    simp [h1, h2, h3, h4]
+  · rw [hs']
+    have h1 := hse.2.2.2.2.1
+    have h2 := hnc2.2.2.2.2.1
+    have h3 := hnc1.2.2.2.2.1
+    have h4 := hne.2.2.2.2.1
+    simp [sNote, idx1, r1, r2] at h1 h2 h3
+    simp [h1, h2, h3, h4]
+  · rw [hs']
+    have h1 := hse.2.2.2.2.2.1
+    have h2 := hnc2.2.2.2.2.2.1
+    have h3 := hnc1.2.2.2.2.2.1
+    have h4 := hne.2.2.2.2.2.1
+    simp [sNote, idx1, r1, r2] at h1 h2 h3
+    simp [h1, h2, h3, h4]
+  · rw [hs']
+    have h1 := hse.2.2.2.2.2.2.1
+    have h2 := hnc2.2.2.2.2.2.2.1
+    have h3 := hnc1.2.2.2.2.2.2.1
+    have h4 := hne.2.2.2.2.2.2.1
+    simp [sNote, idx1, r1, r2] at h1 h2 h3
+    simp [h1, h2, h3, h4]
+  · rw [hs']
+    have h1 := hse.2.2.2.2.2.2.2.1
+    have h2 := hnc2.2.2.2.2.2.2.2.1
+    have h3 := hnc1.2.2.2.2.2.2.2.1
+    have h4 := hne.2.2.2.2.2.2.2.1
+    simp [sNote, idx1, r1, r2] at h1 h2 h3
+    simp [h1, h2, h3, h4]
+  · rw [hs']
+    have h1 := hse.2.2.2.2.2.2.2.2.1
+    have h2 := hnc2.2.2.2.2.2.2.2.2.1
+    have h3 := hnc1.2.2.2.2.2.2.2.2.1
+    have h4 := hne.2.2.2.2.2.2.2.2.1
+    simp [sNote, idx1, r1, r2] at h1 h2 h3
+    simp [h1, h2, h3, h4]
+  · rw [hs']
+  · rw [hs']
+
+theorem transferClaim_preserves (s : RecState) (now : Timestamp) (oldCid : ClaimId)
+    (newHolder : String) (newExp : Timestamp) (newCid : ClaimId) (eid : EventId) (g' : GraphState)
+    (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s)
+    (hstep : step (toCore s) now (.transferClaim oldCid newHolder newExp newCid) = .ok (eid, g')) :
+    IndexRepresents (applyChecked s (nextEventRec s now) (.transferClaim oldCid newHolder newExp newCid)) ∧
+      toCore (applyChecked s (nextEventRec s now) (.transferClaim oldCid newHolder newExp newCid)) =
+        g' := by
+  let ev := nextEventRec s now
+  have hg := transfer_step_guards (toCore s) now oldCid newHolder newExp newCid eid g' hstep
+  rcases hg with ⟨old, hlook, hret, hnode, hfresh, hne, hg'⟩
+  have hQ : claimLeaseQ s oldCid = some old := by
+    have hrepC := hrep.2.2.2.2.1.2.2.1 oldCid
+    simpa [claimLeaseQ, claimLeaseRow, hlook] using hrepC
+  let r1 := retiredClaimRow ev oldCid old
+  let r2 := acquireClaimRow ev old.nodeId newHolder newExp newCid
+  let s' := applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)
+  have hev : ev = nextEvent (toCore s) now := nextEventRec_eq s now
+  have hcore : toCore s' = g' := by
+    have hs' := applyChecked_transfer_eq s ev oldCid newHolder newExp newCid old hQ
+    simp [s', hs', hg', toCore, reverse_append_row, hev, r1, r2, retiredClaimRow, acquireClaimRow, ev]
+  have hkind1 : r1.kind = kRetired := by simp [r1, retiredClaimRow]
+  have hkind2 : r2.kind = kLease := by simp [r2, acquireClaimRow]
+  have hnodeOfClaim : ∀ r c, listGet? s.claims r = some c → c.kind = kLease →
+      c.claimId = r1.claimId → c.nodeId = r1.nodeId := by
+    intro r c hget hk hid
+    have hidOld : old.claimId = oldCid := by
+      have hp := List.find?_some hlook
+      simp at hp
+      exact hp.1
+    have hlease : (toCore s).claimLease old.claimId = some old := by
+      simpa [hidOld] using hlook
+    have hnodeEq := lease_row_node_of_claim s hreach old hlease r c hget hk (by
+      have : c.claimId = oldCid := by simpa [r1, retiredClaimRow] using hid
+      simpa [hidOld] using this)
+    simpa [r1, retiredClaimRow] using hnodeEq
+  let idx0 := noteEvent s.index ev
+  let sMid : RecState :=
+    { s with
+      events := s.events ++ [ev]
+      claims := s.claims ++ [r1]
+      index := noteClaim idx0 (s.claims ++ [r1]) s.claims.length }
+  have hclaimsMid : ClaimsRepresent sMid.index sMid := by
+    have hn := noteEvent_stable s.index ev
+    have hcrep : ClaimsRepresent idx0 s := by
+      have hc := hrep.2.2.2.2.1
+      rcases hc with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro cid'
+        simpa [idx0, hn.2.2.2.2.2.2.2.2.2.1] using h1 cid'
+      · intro cid'
+        simpa [idx0, hn.2.2.2.2.2.2.2.2.2.2.1] using h2 cid'
+      · intro cid'
+        have : claimLeaseRow s.claims idx0 cid' = claimLeaseRow s.claims s.index cid' := by
+          simp [claimLeaseRow, idx0, hn.2.2.2.2.2.2.2.2.2.2.2.1]
+        simpa [this] using h3 cid'
+      · intro nid'
+        simpa [idx0, hn.2.2.2.2.2.2.2.2.2.2.2.2.1] using h4 nid'
+      · simpa [idx0, LeasesCanonical, hn.2.2.2.2.2.2.2.2.2.2.2.2.2.1] using h5
+      · intro cid' i hlook'
+        have : mapLookup s.index.claimLease cid' = some i := by
+          simpa [idx0, hn.2.2.2.2.2.2.2.2.2.2.2.1] using hlook'
+        exact h6 cid' i this
+      · intro nid'
+        simpa [idx0, hn.2.2.2.2.2.2.2.2.2.2.2.2.2.2] using h7 nid'
+    have hnote := noteClaim_retired_claims idx0 s r1 hcrep hkind1 hnodeOfClaim
+    have hclN : (toCore sMid).claims = (toCore { s with claims := s.claims ++ [r1] }).claims := by
+      simp [sMid, toCore]
+    have hnrN : (toCore sMid).nodeRetired = (toCore { s with claims := s.claims ++ [r1] }).nodeRetired := by
+      funext nid'
+      simp [sMid, toCore, GraphState.nodeRetired]
+    rcases hnote with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro cid'
+      have := h1 cid'
+      simpa [sMid, GraphState.claimExists, hclN] using this
+    · intro cid'
+      have := h2 cid'
+      simpa [sMid, GraphState.claimRetired, hclN] using this
+    · intro cid'
+      have := h3 cid'
+      simpa [sMid, GraphState.claimLease, hclN] using this
+    · intro nid'
+      simpa [sMid] using h4 nid'
+    · have h5' := h5
+      simpa [sMid, LeasesCanonical, hnrN] using h5'
+    · intro cid' i hlook'
+      have : mapLookup (noteClaim idx0 (s.claims ++ [r1]) s.claims.length).claimLease cid' = some i := by
+        simpa [sMid] using hlook'
+      simpa [sMid] using h6 cid' i this
+    · intro nid'
+      have := h7 nid'
+      simpa [sMid, hnrN] using this
+  have hfreshMid : (toCore sMid).claimExists r2.claimId = false := by
+    have hpush : (toCore sMid).claims = r1 :: (toCore s).claims := by
+      simp [sMid, toCore, reverse_append_row]
+    have hne' : r1.claimId ≠ r2.claimId := by
+      simp [r1, r2, retiredClaimRow, acquireClaimRow]
+      exact Ne.symm hne
+    have hcid : r2.claimId = newCid := by simp [r2, acquireClaimRow]
+    have hpushEx := claimExists_push_ne (toCore s) r1 newCid (by
+      simpa [hcid] using hne')
+    have hmidEx : (toCore sMid).claimExists newCid = (toCore s).claimExists newCid := by
+      simpa [GraphState.claimExists, hpush] using hpushEx
+    simpa [hcid, hmidEx, hfresh]
+  have hnodeMid : (toCore sMid).nodeRetired r2.nodeId = false := by
+    have : (toCore sMid).nodes = (toCore s).nodes := by simp [sMid, toCore]
+    have hnid : r2.nodeId = old.nodeId := by simp [r2, acquireClaimRow]
+    simpa [GraphState.nodeRetired, this, hnid] using hnode
+  have hsetsMid : SetsRepresent sMid.index (toCore sMid) := by
+    have hnc := noteClaim_stable idx0 (s.claims ++ [r1]) s.claims.length
+    have hn := noteEvent_stable s.index ev
+    have holdS := hrep.2.2.2.1
+    rcases holdS with ⟨h1, h2, h3, h4, h5, h6⟩
+    rcases hclaimsMid with ⟨c1, c2, _⟩
+    have hnodes : (toCore sMid).nodes = (toCore s).nodes := by simp [sMid, toCore]
+    have hedges : (toCore sMid).edges = (toCore s).edges := by simp [sMid, toCore]
+    refine ⟨?_, ?_, ?_, ?_, c1, c2⟩
+    · intro nid'
+      have hx : (toCore sMid).nodeExists nid' = (toCore s).nodeExists nid' := by
+        simp [GraphState.nodeExists, hnodes]
+      have hf : sMid.index.nodeExists = s.index.nodeExists := by
+        simp [sMid, idx0, hnc.2.1, hn.2.1]
+      rw [hf, hx]
+      exact h1 nid'
+    · intro nid'
+      have hx : (toCore sMid).nodeRetired nid' = (toCore s).nodeRetired nid' := by
+        simp [GraphState.nodeRetired, hnodes]
+      have hf : sMid.index.retiredNodes = s.index.retiredNodes := by
+        simp [sMid, idx0, hnc.2.2.1, hn.2.2.1]
+      rw [hf, hx]
+      exact h2 nid'
+    · intro eid'
+      have hx : (toCore sMid).edgeExists eid' = (toCore s).edgeExists eid' := by
+        simp [GraphState.edgeExists, hedges]
+      have hf : sMid.index.edgeExists = s.index.edgeExists := by
+        simp [sMid, idx0, hnc.2.2.2.2.1, hn.2.2.2.2.1]
+      rw [hf, hx]
+      exact h3 eid'
+    · intro eid'
+      have hx : (toCore sMid).edgeRetired eid' = (toCore s).edgeRetired eid' := by
+        simp [GraphState.edgeRetired, hedges]
+      have hf : sMid.index.retiredEdges = s.index.retiredEdges := by
+        simp [sMid, idx0, hnc.2.2.2.2.2.1, hn.2.2.2.2.2.1]
+      rw [hf, hx]
+      exact h4 eid'
+  let sNote : RecState :=
+    { sMid with
+      claims := sMid.claims ++ [r2]
+      index := noteClaim sMid.index (sMid.claims ++ [r2]) sMid.claims.length }
+  have hclaimsNote : ClaimsRepresent sNote.index sNote := by
+    have hlen : sMid.claims.length = s.claims.length + 1 := by simp [sMid]
+    have hnote := noteClaim_lease_claims sMid.index sMid r2 hclaimsMid hsetsMid hkind2 hfreshMid hnodeMid
+    have hclN : (toCore sNote).claims = (toCore { sMid with claims := sMid.claims ++ [r2] }).claims := by
+      simp [sNote, toCore]
+    have hnrN :
+        (toCore sNote).nodeRetired = (toCore { sMid with claims := sMid.claims ++ [r2] }).nodeRetired := by
+      funext nid'
+      simp [sNote, toCore, GraphState.nodeRetired]
+    rcases hnote with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro cid'
+      have := h1 cid'
+      simpa [sNote, GraphState.claimExists, hclN] using this
+    · intro cid'
+      have := h2 cid'
+      simpa [sNote, GraphState.claimRetired, hclN] using this
+    · intro cid'
+      have := h3 cid'
+      simpa [sNote, GraphState.claimLease, hclN] using this
+    · intro nid'
+      simpa [sNote] using h4 nid'
+    · have h5' := h5
+      simpa [sNote, LeasesCanonical, hnrN] using h5'
+    · intro cid' i hlook'
+      have : mapLookup (noteClaim sMid.index (sMid.claims ++ [r2]) sMid.claims.length).claimLease cid' =
+          some i := by
+        simpa [sNote] using hlook'
+      simpa [sNote] using h6 cid' i this
+    · intro nid'
+      have := h7 nid'
+      simpa [sNote, hnrN] using this
+  have hseal := sealChanges_stable sNote
+  have hsNoteEq : sNote =
+      { s with
+        events := s.events ++ [ev]
+        claims := s.claims ++ [r1] ++ [r2]
+        index :=
+          noteClaim (noteClaim idx0 (s.claims ++ [r1]) s.claims.length)
+            (s.claims ++ [r1] ++ [r2]) (s.claims.length + 1) } := by
+    simp [sNote, sMid, List.append_assoc]
+  have hclaims' : ClaimsRepresent s'.index s' := by
+    have hs' : s' = { sNote with index := sealChanges sNote } := by
+      have := applyChecked_transfer_eq s ev oldCid newHolder newExp newCid old hQ
+      simp [s', this, hsNoteEq, idx0, r1, r2]
+    rw [hs']
+    have hnrS :
+        (toCore { sNote with index := sealChanges sNote }).nodeRetired = (toCore sNote).nodeRetired := by
+      funext nid'
+      simp [toCore, GraphState.nodeRetired]
+    rcases hclaimsNote with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro cid'
+      have := h1 cid'
+      simpa [GraphState.claimExists, toCore, hseal.2.2.2.2.2.2.2.2.2.1] using this
+    · intro cid'
+      have := h2 cid'
+      simpa [GraphState.claimRetired, toCore, hseal.2.2.2.2.2.2.2.2.2.2.1] using this
+    · intro cid'
+      have hrowEq : claimLeaseRow sNote.claims (sealChanges sNote) cid' =
+          claimLeaseRow sNote.claims sNote.index cid' := by
+        simp [claimLeaseRow, hseal.2.2.2.2.2.2.2.2.2.2.2.1]
+      have := h3 cid'
+      simpa [GraphState.claimLease, toCore, hrowEq] using this
+    · intro nid'
+      simpa [hseal.2.2.2.2.2.2.2.2.2.2.2.2.1] using h4 nid'
+    · have h5' := h5
+      simpa [hnrS, LeasesCanonical, hseal.2.2.2.2.2.2.2.2.2.2.2.2.2.1] using h5'
+    · intro cid' i hlook'
+      have : mapLookup sNote.index.claimLease cid' = some i := by
+        simpa [hseal.2.2.2.2.2.2.2.2.2.2.2.1] using hlook'
+      exact h6 cid' i this
+    · intro nid'
+      have := h7 nid'
+      simpa [hnrS, hseal.2.2.2.2.2.2.2.2.2.2.2.2.2.2] using this
+  have hfld := transfer_index_fields s ev oldCid newHolder newExp newCid old hQ
+  rcases hfld with ⟨hkEq, hnEx, hnRet, haN, heEx, heRet, haE, heFrom, heTo, hnEq, heEq⟩
+  have hkinds : KindsRepresent s'.index (toCore s') := by
+    have hto : (toCore s').vocab = (toCore s).vocab := by
+      simp [hcore, hg']
+    intro k
+    have holdK := hrep.1 k
+    have hex : (toCore s').kindExists k = (toCore s).kindExists k := by
+      simp [GraphState.kindExists, hto]
+    have hretK : (toCore s').kindRetired k = (toCore s).kindRetired k := by
+      simp [GraphState.kindRetired, hto]
+    have hkEq' : s'.index.kinds = s.index.kinds := hkEq
+    simp [hkEq', hex, hretK, holdK]
+  have hslots : SlotsRepresentIndex s'.index s' := by
+    have holdS := hrep.2.1
+    rcases holdS with ⟨h1, h2⟩
+    refine ⟨?_, ?_⟩
+    · rw [haN, hnEq]
+      exact h1
+    · rw [haE, heEq, hnEq]
+      exact h2
+  have hsets : SetsRepresent s'.index (toCore s') := by
+    have hnodes : (toCore s').nodes = (toCore s).nodes := by simp [hcore, hg']
+    have hedges : (toCore s').edges = (toCore s).edges := by simp [hcore, hg']
+    have holdS := hrep.2.2.2.1
+    rcases holdS with ⟨h1, h2, h3, h4, h5, h6⟩
+    rcases hclaims' with ⟨c1, c2, _⟩
+    refine ⟨?_, ?_, ?_, ?_, c1, c2⟩
+    · intro nid'
+      have hx : (toCore s').nodeExists nid' = (toCore s).nodeExists nid' := by
+        simp [GraphState.nodeExists, hnodes]
+      rw [hnEx, hx]
+      exact h1 nid'
+    · intro nid'
+      have hx : (toCore s').nodeRetired nid' = (toCore s).nodeRetired nid' := by
+        simp [GraphState.nodeRetired, hnodes]
+      rw [hnRet, hx]
+      exact h2 nid'
+    · intro eid'
+      have hx : (toCore s').edgeExists eid' = (toCore s).edgeExists eid' := by
+        simp [GraphState.edgeExists, hedges]
+      rw [heEx, hx]
+      exact h3 eid'
+    · intro eid'
+      have hx : (toCore s').edgeRetired eid' = (toCore s).edgeRetired eid' := by
+        simp [GraphState.edgeRetired, hedges]
+      rw [heRet, hx]
+      exact h4 eid'
+  have hedgesF : EdgeFromSound s'.index s'.edges := by
+    have holdS := hrep.2.2.2.2.2.1
+    intro nid' off hmem
+    have hmem' : off ∈ (mapLookup s.index.edgesFrom nid').getD [] := by
+      rw [← heFrom]
+      exact hmem
+    rcases holdS nid' off hmem' with ⟨rowE, hget, hsrc, hoff⟩
+    refine ⟨rowE, ?_, hsrc, ?_⟩
+    · rw [heEq]
+      exact hget
+    · rw [haE]
+      exact hoff
+  have hedgesT : EdgeToSound s'.index s'.edges := by
+    have holdS := hrep.2.2.2.2.2.2
+    intro nid' off hmem
+    have hmem' : off ∈ (mapLookup s.index.edgesTo nid').getD [] := by
+      rw [← heTo]
+      exact hmem
+    rcases holdS nid' off hmem' with ⟨rowE, hget, hdst, hoff⟩
+    refine ⟨rowE, ?_, hdst, ?_⟩
+    · rw [heEq]
+      exact hget
+    · rw [haE]
+      exact hoff
+  have hchanges : ChangesRepresent s'.index (toCore s') := by
+    intro eid'
+    have hs' := applyChecked_transfer_eq s ev oldCid newHolder newExp newCid old hQ
+    have hlast : sNote.events.getLast? = some ev := by
+      simp [sNote, sMid, List.getLast?_concat]
+    have hidEv : ev.eventId = (toCore s).lastEventId + 1 := by
+      simp [ev, nextEventRec, lastEventId_toCore]
+    have holdC : ∀ r ∈ s.claims, r.eventId ≠ ev.eventId := by
+      intro r hr
+      rw [hidEv]
+      exact old_rows_event_ne (fun r : ClaimRow => r.eventId) s.claims (toCore s).lastEventId
+        (reachable_claim_event_le s hreach) r hr
+    have hnewC : ∀ r ∈ [r1, r2], r.eventId = ev.eventId := by
+      intro r hr
+      simp at hr
+      cases hr with
+      | inl h => simp [h, r1, retiredClaimRow]
+      | inr h => simp [h, r2, acquireClaimRow]
+    by_cases hid : eid' = ev.eventId
+    · have hsealEq :=
+        sealChanges_eq_core sNote ev hlast s.vocab [] s.nodes [] s.edges [] s.claims [r1, r2]
+          (by simp [sNote, sMid]) (by simp [sNote, sMid]) (by simp [sNote, sMid])
+          (by simp [sNote, sMid, List.append_assoc])
+          (by
+            intro r hr
+            rw [hidEv]
+            exact old_rows_event_ne (fun r : VocabRow => r.eventId) s.vocab (toCore s).lastEventId
+              (reachable_vocab_event_le s hreach) r hr)
+          (by intro r hr; cases hr)
+          (by intro r hr; cases hr)
+          (by
+            intro r hr
+            rw [hidEv]
+            exact old_rows_event_ne (fun r : NodeRow => r.eventId) s.nodes (toCore s).lastEventId
+              (reachable_node_event_le s hreach) r hr)
+          (by intro r hr; cases hr)
+          (by
+            intro r hr
+            rw [hidEv]
+            exact old_rows_event_ne (fun r : EdgeRow => r.eventId) s.edges (toCore s).lastEventId
+              (reachable_edge_event_le s hreach) r hr)
+          (by intro r hr; cases hr)
+          holdC hnewC
+      have hsidx : s'.index = sealChanges sNote := by
+        simp [s', hs', hsNoteEq, idx0, r1, r2]
+      rw [hsidx, hid]
+      have hch : (toCore s').changesAt ev.eventId = (toCore sNote).changesAt ev.eventId := by
+        have hsEq : s' = { sNote with index := sealChanges sNote } := by
+          simp [s', hs', hsNoteEq, idx0, r1, r2]
+        simp [hsEq, toCore]
+      rw [hch]
+      simp [hsealEq]
+    · have holdLook : mapLookup s'.index.changesAt eid' = mapLookup s.index.changesAt eid' := by
+        have h3 : mapLookup (sealChanges sNote).changesAt eid' = mapLookup sNote.index.changesAt eid' :=
+          sealChanges_changes_other sNote ev eid' hlast hid
+        have hnc2 :=
+          (noteClaim_stable sMid.index (sMid.claims ++ [r2]) sMid.claims.length).2.2.2.2.2.2.2.2.2
+        have hnc1 := (noteClaim_stable idx0 (s.claims ++ [r1]) s.claims.length).2.2.2.2.2.2.2.2.2
+        have h1 := noteEvent_changes_other s.index ev eid' hid
+        have hsidx : s'.index = sealChanges sNote := by
+          simp [s', hs', hsNoteEq, idx0, r1, r2]
+        rw [hsidx, h3]
+        have hch2 : sNote.index.changesAt = sMid.index.changesAt := by
+          simpa [sNote] using hnc2
+        have hch1 : sMid.index.changesAt = idx0.changesAt := by
+          simpa [sMid] using hnc1
+        have hch0 : idx0.changesAt = (noteEvent s.index ev).changesAt := by
+          simp [idx0]
+        rw [hch2, hch1, hch0, h1]
+      have holdRep := hrep.2.2.1 eid'
+      have hbound := old_core_event_ne s hreach
+      have hrow1 : r1.eventId = (toCore s).lastEventId + 1 := by
+        simp [r1, retiredClaimRow, hidEv]
+      have hrow2 : r2.eventId = (toCore s).lastEventId + 1 := by
+        simp [r2, acquireClaimRow, hidEv]
+      have hframe :=
+        changesAt_push_two_claims (toCore s) r1 r2 eid' hrow1 hrow2 hbound.1 hbound.2.1 hbound.2.2.1
+          hbound.2.2.2
+      have hneId : eid' ≠ (toCore s).lastEventId + 1 := by
+        intro heq
+        exact hid (by simp [hidEv, heq])
+      have hcoreCh : (toCore s').changesAt eid' = (toCore s).changesAt eid' := by
+        have hf := hframe
+        simp [hneId] at hf
+        have : toCore s' =
+            { toCore s with events := ev :: (toCore s).events, claims := r2 :: r1 :: (toCore s).claims } := by
+          have hs'' := applyChecked_transfer_eq s ev oldCid newHolder newExp newCid old hQ
+          simp [s', hs'', toCore, reverse_append_row, r1, r2]
+        have hch :
+            ({ toCore s with events := ev :: (toCore s).events, claims := r2 :: r1 :: (toCore s).claims }).changesAt
+                eid' =
+              ({ toCore s with claims := r2 :: r1 :: (toCore s).claims }).changesAt eid' := by
+          simp [GraphState.changesAt]
+        simp [this, hch, hf]
+      simp [holdLook, holdRep, hcoreCh]
+  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims', hedgesF, hedgesT⟩, hcore⟩
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
