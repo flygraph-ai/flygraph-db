@@ -4208,6 +4208,30 @@ theorem rebuild_liveLeases_represents (s : RecState) (hreach : Reachable (toCore
     rfl
   exact hslots ▸ h
 
+def coreOffset (len idx : Nat) : Nat :=
+  len - 1 - idx
+
+theorem coreOffset_lt (len idx : Nat) (h : idx < len) : coreOffset len idx < len := by
+  unfold coreOffset
+  omega
+
+def KindsRepresent (idx : GraphIndex) (s : GraphState) : Prop :=
+  ∀ k, (mapLookup idx.kinds k).isSome = s.kindExists k ∧
+    (mapLookup idx.kinds k).getD false = s.kindRetired k
+
+def ChangesRepresent (idx : GraphIndex) (s : GraphState) : Prop :=
+  ∀ eid, (mapLookup idx.changesAt eid).getD [] = s.changesAt eid
+
+def SlotsRepresentIndex (idx : GraphIndex) (s : RecState) : Prop :=
+  RepresentsSlots idx.activeNodes (nodeSlotKey s.nodes) idx.activeNodes.rows ∧
+    RepresentsSlots idx.activeEdges (edgeSlotKey s.edges) idx.activeEdges.rows ∧
+      RepresentsSlots idx.liveLeases (leaseSlotKey s.claims) idx.liveLeases.rows
+
+def IndexRepresents (s : RecState) : Prop :=
+  KindsRepresent s.index (toCore s) ∧
+    SlotsRepresentIndex s.index s ∧
+      ChangesRepresent s.index (toCore s)
+
 theorem rebuild_activeEdges_rows (s : RecState) :
     (rebuildIndex s).activeEdges.liveRows = (rebuildIndex s).activeEdges.rows := by
   have hlive : (rebuildIndex s).activeEdges.live =
