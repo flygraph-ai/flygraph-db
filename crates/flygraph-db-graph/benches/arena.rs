@@ -513,28 +513,79 @@ fn parse_u64(val: &str, key: &str) -> u64 {
     }
 }
 
+fn apple_os() -> bool {
+    matches!(env::consts::OS, "macos" | "ios")
+}
+
+fn fg_sync_method() -> &'static str {
+    if apple_os() {
+        "fcntl_F_FULLFSYNC"
+    } else if env::consts::OS == "linux" {
+        "fdatasync"
+    } else {
+        "platform_sync_data"
+    }
+}
+
+fn sqlite_sync_method() -> &'static str {
+    if apple_os() {
+        "fsync"
+    } else if env::consts::OS == "linux" {
+        "fdatasync"
+    } else {
+        "platform_default"
+    }
+}
+
+fn like_for_like_durable() -> bool {
+    env::consts::OS == "linux"
+}
+
+fn comparison_label() -> &'static str {
+    if apple_os() {
+        "comparison=default_sqlite fullfsync=OFF sqlite_sync=fsync fg_sync=F_FULLFSYNC like_for_like=no"
+    } else if env::consts::OS == "linux" {
+        "comparison=default_sqlite sqlite_sync=fdatasync fg_sync=fdatasync like_for_like=yes"
+    } else {
+        "comparison=default_sqlite"
+    }
+}
+
+fn workload_note() -> &'static str {
+    "PR #16 changed the generated operation sequence (swap_remove in World), so runs before and after it are not op-for-op identical"
+}
+
+fn like_for_like_note() -> &'static str {
+    "durable_single keeps the default SQLite result so earlier runs stay comparable. On macOS that default is PRAGMA fullfsync=OFF with fsync, which is not like-for-like with flygraph-db F_FULLFSYNC. A like-for-like SQLite PRAGMA fullfsync=ON row is omitted because flygraph-core 1.1.0 GraphStore keeps its rusqlite Connection private, sets synchronous=FULL, and exposes no pragma or connection API. On Linux both engines use fdatasync, so the default durable_single comparison is like-for-like at the sync syscall."
+}
+
 fn sync_disclosure() -> String {
     let os = env::consts::OS;
     format!(
-        "Durability disclosure ({os}): flygraph-db EventLog Durability::Full calls File::sync_data() \
-         (POSIX fdatasync/fsync). SQLite PRAGMA synchronous=FULL uses fsync on Linux and F_FULLFSYNC \
-         on macOS APFS, which flushes the drive cache. Rust File::sync_data()/sync_all() on macOS \
-         issue fsync and do not issue F_FULLFSYNC, so Tier 1/2 disk numbers are not apples-to-apples \
-         with macOS SQLite FULL unless that gap is disclosed. Tier 1 is production defaults: \
-         flygraph-db-graph Durability::Full vs flygraph-core 1.1.0 WAL+synchronous=FULL. Tier 2 \
-         compares flygraph-db-graph buffered writes plus a final sync against the same SQLite FULL \
-         reference to show flush cost; GraphStore public open currently records through EventLog \
-         Durability::Full and does not export set_durability/sync, so Tier 2 GraphStore writes stay \
-         Full-durable on the GraphStore API. The harness times Tier 2 flygraph-db-graph writes \
-         through EventLog Durability::Buffered plus a final sync of identical encoded graph ops. \
-         Tier 3 is open_in_memory on both engines. GraphStore also opens \
-         EventLog at the 64 MiB default segment size; --segment-bytes is recorded in meta."
+        "Durability disclosure ({os}): flygraph-db EventLog Durability::Full calls File::sync_data(). \
+         On macOS, Rust 1.89 and 1.100.1 File::sync_data issue fcntl F_FULLFSYNC. On Linux, Rust 1.89 \
+         and 1.100.1 File::sync_data issue fdatasync. flygraph-core 1.1.0 opens bundled SQLite 3.55.0 \
+         in WAL mode with PRAGMA synchronous=FULL and leaves default PRAGMA fullfsync=OFF. On macOS \
+         that SQLite default issues fsync, which moves data to the drive without flushing the drive \
+         cache; F_FULLFSYNC asks the drive to flush that cache. On Linux that SQLite default issues \
+         fdatasync. Tier 1 durable_single is production defaults: flygraph-db-graph Durability::Full \
+         vs flygraph-core 1.1.0 WAL+synchronous=FULL with SQLite default PRAGMA fullfsync=OFF. {like} \
+         Tier 2 compares flygraph-db-graph buffered writes plus a final sync against the same default \
+         SQLite FULL reference to show flush cost; GraphStore public open currently records through \
+         EventLog Durability::Full and does not export set_durability/sync, so Tier 2 GraphStore \
+         writes stay Full-durable on the GraphStore API. The harness times Tier 2 flygraph-db-graph \
+         writes through EventLog Durability::Buffered plus a final sync of identical encoded graph \
+         ops. Tier 3 is open_in_memory on both engines. GraphStore also opens EventLog at the 64 MiB \
+         default segment size; --segment-bytes is recorded in meta.",
+        like = like_for_like_note()
     )
 }
 
 fn print_banner(cfg: &Config) {
     println!("flygraph head-to-head arena");
     println!("{}", sync_disclosure());
+    println!("{}", comparison_label());
+    println!("{}", workload_note());
     println!(
         "events={} durable_events={} read_iters={} view_iters={} phase_timeout_secs={} segment_bytes={} tail_events={} workers={} seed={}",
         cfg.events,
@@ -3690,6 +3741,24 @@ fn push_meta(out: &mut String, cfg: &Config, report: &Report) {
     out.push_str(&format!(
         "    \"sync_disclosure\": {},\n",
         json_str(&sync_disclosure())
+    ));
+    out.push_str(&format!(
+        "    \"workload_note\": {},\n",
+        json_str(workload_note())
+    ));
+    out.push_str(&format!(
+        "    \"fg_sync\": {},\n",
+        json_str(fg_sync_method())
+    ));
+    out.push_str(&format!(
+        "    \"sqlite_sync\": {},\n",
+        json_str(sqlite_sync_method())
+    ));
+    out.push_str("    \"sqlite_pragma_fullfsync\": \"off\",\n");
+    out.push_str("    \"durable_single_comparison\": \"default_sqlite\",\n");
+    out.push_str(&format!(
+        "    \"like_for_like_durable_single\": {},\n",
+        like_for_like_durable()
     ));
     out.push_str(&format!("    \"rss_bytes\": {},\n", rss_bytes()));
     out.push_str(&format!(
