@@ -18608,4 +18608,167 @@ theorem rebuild_leases_canonical (s : RecState) (hreach : Reachable (toCore s)) 
       simpa [rebuild_liveLease_rows_canonical] using hmem
     exact liveLeaseRows_lt s.claims (toCore s).nodeRetired r this
 
+theorem leasePickFold_byNode_inv (claims : List ClaimRow) (retiredClaims : List ClaimId)
+    (retiredNodes : List NodeId) (xs : List (ClaimRow × Nat))
+    (rows : List Nat) (byNode : List (NodeId × List Nat))
+    (hzip : ∀ p ∈ xs, listGet? claims p.2 = some p.1)
+    (hinv : ∀ nid, ((mapLookup byNode nid).getD []).reverse =
+      rows.filter fun off =>
+        match listGet? claims off with
+        | some row => row.nodeId == nid
+        | none => false) :
+    ∀ nid,
+      ((mapLookup (leasePickFold claims retiredClaims retiredNodes xs (rows, byNode)).2 nid).getD
+          []).reverse =
+        (leasePickFold claims retiredClaims retiredNodes xs (rows, byNode)).1.filter fun off =>
+          match listGet? claims off with
+          | some row => row.nodeId == nid
+          | none => false := by
+  induction xs generalizing rows byNode with
+  | nil =>
+    intro nid
+    simpa [leasePickFold] using hinv nid
+  | cons p rest ih =>
+    have hrestZip : ∀ q ∈ rest, listGet? claims q.2 = some q.1 :=
+      fun q hq => hzip q (List.mem_cons_of_mem p hq)
+    have hp := hzip p (by simp)
+    have hfold :
+        leasePickFold claims retiredClaims retiredNodes (p :: rest) (rows, byNode) =
+          leasePickFold claims retiredClaims retiredNodes rest
+            (leasePickStep claims retiredClaims retiredNodes (rows, byNode) p) :=
+      rfl
+    rw [hfold]
+    cases hlive :
+        (p.1.kind == kLease && !listContains retiredClaims p.1.claimId &&
+          !listContains retiredNodes p.1.nodeId) with
+    | false =>
+      have hstep :
+          leasePickStep claims retiredClaims retiredNodes (rows, byNode) p = (rows, byNode) := by
+        simp [leasePickStep, hlive]
+      rw [hstep]
+      exact ih rows byNode hrestZip hinv
+    | true =>
+      have hstep :
+          leasePickStep claims retiredClaims retiredNodes (rows, byNode) p =
+            (p.2 :: rows, pushListMap byNode p.1.nodeId p.2) := by
+        simp [leasePickStep, hlive]
+      rw [hstep]
+      have hinv' : ∀ nid,
+          ((mapLookup (pushListMap byNode p.1.nodeId p.2) nid).getD []).reverse =
+            (p.2 :: rows).filter fun off =>
+              match listGet? claims off with
+              | some row => row.nodeId == nid
+              | none => false := by
+        intro nid
+        by_cases hs : p.1.nodeId = nid
+        · have hpush := pushListMap_lookup_self byNode nid p.2
+          have hold := hinv nid
+          simp [hs, hpush, hp]
+          rw [hold]
+        · have hne : nid ≠ p.1.nodeId := Ne.symm hs
+          have hpush := pushListMap_lookup_ne byNode p.1.nodeId nid p.2 hne
+          have hbeq : (p.1.nodeId == nid) = false := beq_false_of_ne hs
+          simp [hpush, hp, hbeq]
+          exact hinv nid
+      exact ih _ _ hrestZip hinv'
+
+theorem rebuild_leasesByNode_eq (s : RecState) (nid : NodeId) :
+    (mapLookup (rebuildIndex s).leasesByNode nid).getD [] =
+      leaseNodeRows s.claims (toCore s).nodeRetired nid := by
+  let retiredClaims :=
+    s.claims.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.claimId else acc) []
+  let retiredNodes :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  have hzip : ∀ p ∈ s.claims.zipIdx.reverse, listGet? s.claims p.2 = some p.1 := by
+    intro p hp
+    have hp' : p ∈ s.claims.zipIdx := (List.reverse_perm s.claims.zipIdx).mem_iff.mp hp
+    exact zipIdx_get_claim s.claims p hp'
+  have hinv0 : ∀ nid, ((mapLookup ([] : List (NodeId × List Nat)) nid).getD []).reverse =
+      ([] : List Nat).filter fun off =>
+        match listGet? s.claims off with
+        | some row => row.nodeId == nid
+        | none => false := by
+    intro nid
+    simp [mapLookup]
+  have hfold := leasePickFold_byNode_inv s.claims retiredClaims retiredNodes
+    s.claims.zipIdx.reverse [] [] hzip hinv0 nid
+  have hrows := rebuild_liveLease_rows_canonical s
+  have hmap : (rebuildIndex s).leasesByNode =
+      (leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])).2.map
+        fun p => (p.1, p.2.reverse) := by
+    simp [rebuildIndex, retiredClaims, retiredNodes]
+  have hlook := mapLookup_map_reverse
+    (leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])).2 nid
+  have hrowsFold :
+      (leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])).1 =
+        liveLeaseRows s.claims (toCore s).nodeRetired := by
+    have hre : (rebuildIndex s).liveLeases.rows =
+        (leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])).1 := by
+      simp [rebuildIndex, LiveSlots.reindex, retiredClaims, retiredNodes]
+    simpa [hre] using hrows
+  rw [hmap]
+  cases hl : mapLookup
+      ((leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])).2.map
+        fun p => (p.1, p.2.reverse)) nid with
+  | none =>
+    have hnone :
+        mapLookup
+            (leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])).2
+            nid =
+          none := by
+      simpa [hlook] using hl
+    have hrev := hfold
+    simp [hnone] at hrev
+    have hempty :
+        (liveLeaseRows s.claims (toCore s).nodeRetired).filter (fun off =>
+            match listGet? s.claims off with
+            | some row => row.nodeId == nid
+            | none => false) = [] := by
+      apply List.filter_eq_nil_iff.mpr
+      intro off hoff
+      have := hrev off (by simpa [hrowsFold] using hoff)
+      simp [this]
+    simp [leaseNodeRows, hempty]
+  | some xs =>
+    have hsome :
+        mapLookup
+            (leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])).2
+            nid =
+          some xs.reverse := by
+      have := hlook
+      simp [hl] at this
+      cases hm : mapLookup
+          (leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])).2
+          nid with
+      | none =>
+        simp [hm] at this
+      | some ys =>
+        simp [hm] at this
+        simp [this]
+    have hrev := hfold
+    simp [hsome] at hrev
+    have hfilter :
+        (liveLeaseRows s.claims (toCore s).nodeRetired).filter (fun off =>
+            match listGet? s.claims off with
+            | some row => row.nodeId == nid
+            | none => false) = xs := by
+      have := hrev
+      simpa [hrowsFold] using this.symm
+    simp [leaseNodeRows, hfilter]
+
+theorem rebuild_claims_represent (s : RecState) (hreach : Reachable (toCore s)) :
+    ClaimsRepresent (rebuildIndex s) s := by
+  have hsets := rebuild_sets_represent s
+  refine ⟨?_, ?_, ?_, ?_, rebuild_leases_canonical s hreach, rebuild_claimLease_bound s, ?_⟩
+  · intro cid
+    exact hsets.2.2.2.2.1 cid
+  · intro cid
+    exact hsets.2.2.2.2.2 cid
+  · intro cid
+    exact rebuild_claimLease_eq_core s cid
+  · intro nid
+    exact rebuild_claimHistory_eq s nid
+  · intro nid
+    exact rebuild_leasesByNode_eq s nid
+
 end GraphIndexSpec
