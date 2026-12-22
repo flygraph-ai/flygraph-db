@@ -18060,6 +18060,167 @@ theorem indexedTrace_toCore (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
     rw [runCoreOps_append, ih]
     simp [hstep, hpres.2]
 
+theorem nodePickFold_byId_inv (nodes : List NodeRow) (retired : List NodeId)
+    (xs : List (NodeRow × Nat))
+    (seen : List (NodeId × Kind)) (rows : List Nat) (byId : List (NodeId × List Nat))
+    (hzip : ∀ p ∈ xs, p.2 < nodes.length ∧ listGet? nodes p.2 = some p.1)
+    (hrows : ∀ r ∈ rows, r < nodes.length ∧ ∃ row, listGet? nodes r = some row)
+    (hinv : ∀ nid, ((mapLookup byId nid).getD []).reverse =
+      rows.filter fun off =>
+        match listGet? nodes off with
+        | some row => row.nodeId == nid
+        | none => false) :
+    ∀ nid,
+      ((mapLookup (nodePickFold nodes retired xs (seen, rows, byId)).2.2 nid).getD []).reverse =
+        (nodePickFold nodes retired xs (seen, rows, byId)).2.1.filter fun off =>
+          match listGet? nodes off with
+          | some row => row.nodeId == nid
+          | none => false := by
+  induction xs generalizing seen rows byId with
+  | nil =>
+    intro nid
+    simpa [nodePickFold] using hinv nid
+  | cons p rest ih =>
+    have hrestZip : ∀ q ∈ rest, q.2 < nodes.length ∧ listGet? nodes q.2 = some q.1 :=
+      fun q hq => hzip q (List.mem_cons_of_mem p hq)
+    have hp := hzip p (by simp)
+    have hfold :
+        nodePickFold nodes retired (p :: rest) (seen, rows, byId) =
+          nodePickFold nodes retired rest (nodePickStep nodes retired (seen, rows, byId) p) :=
+      rfl
+    rw [hfold]
+    by_cases hret : listContains retired p.1.nodeId = true
+    · have hstep : nodePickStep nodes retired (seen, rows, byId) p = (seen, rows, byId) := by
+        simp [nodePickStep, hret]
+      rw [hstep]
+      exact ih seen rows byId hrestZip hrows hinv
+    · have hretF : listContains retired p.1.nodeId = false := by
+        cases hb : listContains retired p.1.nodeId <;> simp_all
+      by_cases hseen : (seen.contains (p.1.nodeId, p.1.kind)) = true
+      · have hmem : (p.1.nodeId, p.1.kind) ∈ seen := by
+          simpa [List.contains_eq_mem] using hseen
+        have hstep : nodePickStep nodes retired (seen, rows, byId) p = (seen, rows, byId) := by
+          simp [nodePickStep, hretF, hmem]
+        rw [hstep]
+        exact ih seen rows byId hrestZip hrows hinv
+      · have hseenF : (seen.contains (p.1.nodeId, p.1.kind)) = false := by
+          cases hb : seen.contains (p.1.nodeId, p.1.kind) <;> simp_all
+        have hnin : (p.1.nodeId, p.1.kind) ∉ seen := by
+          simpa [List.contains_eq_mem] using hseenF
+        have hstep :
+            nodePickStep nodes retired (seen, rows, byId) p =
+              ((p.1.nodeId, p.1.kind) :: seen, p.2 :: rows,
+                pushListMap byId p.1.nodeId p.2) := by
+          simp [nodePickStep, hretF, hnin]
+        rw [hstep]
+        have hrows' : ∀ r ∈ p.2 :: rows, r < nodes.length ∧ ∃ row, listGet? nodes r = some row := by
+          intro r hr
+          cases hr with
+          | head =>
+            exact ⟨hp.1, p.1, hp.2⟩
+          | tail _ hr' =>
+            exact hrows r hr'
+        have hinv' : ∀ nid,
+            ((mapLookup (pushListMap byId p.1.nodeId p.2) nid).getD []).reverse =
+              (p.2 :: rows).filter fun off =>
+                match listGet? nodes off with
+                | some row => row.nodeId == nid
+                | none => false := by
+          intro nid
+          by_cases hs : p.1.nodeId = nid
+          · have hpush := pushListMap_lookup_self byId nid p.2
+            have hold := hinv nid
+            simp [hs, hpush, hp.2]
+            rw [hold]
+          · have hne : nid ≠ p.1.nodeId := Ne.symm hs
+            have hpush := pushListMap_lookup_ne byId p.1.nodeId nid p.2 hne
+            have hbeq : (p.1.nodeId == nid) = false := beq_false_of_ne hs
+            simp [hpush, hp.2, hbeq]
+            exact hinv nid
+        exact ih _ _ _ hrestZip hrows' hinv'
+
+theorem rebuild_activeNodesById_represent (s : RecState) :
+    ActiveNodesByIdRepresent (rebuildIndex s) s := by
+  intro nid
+  let retired :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  have hzip : ∀ p ∈ s.nodes.zipIdx.reverse,
+      p.2 < s.nodes.length ∧ listGet? s.nodes p.2 = some p.1 := by
+    intro p hp
+    have hp' : p ∈ s.nodes.zipIdx := (List.reverse_perm s.nodes.zipIdx).mem_iff.mp hp
+    have h := List.mem_zipIdx hp'
+    have hi : p.2 < s.nodes.length := by simpa using h.2.1
+    have hrow : s.nodes[p.2] = p.1 := by simpa using h.2.2.symm
+    have hget : listGet? s.nodes p.2 = some s.nodes[p.2] := List.getElem?_eq_getElem hi
+    exact ⟨hi, by simp [hget, hrow]⟩
+  have hinv0 : ∀ nid, ((mapLookup ([] : List (NodeId × List Nat)) nid).getD []).reverse =
+      ([] : List Nat).filter fun off =>
+        match listGet? s.nodes off with
+        | some row => row.nodeId == nid
+        | none => false := by
+    intro nid
+    simp [mapLookup]
+  have hfold := nodePickFold_byId_inv s.nodes retired s.nodes.zipIdx.reverse [] [] []
+    hzip (by intro r hr; simp at hr) hinv0 nid
+  have hrows := rebuild_activeNode_rows_canonical s
+  have hmap : (rebuildIndex s).activeNodesById =
+      (nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])).2.2.map
+        fun p => (p.1, p.2.reverse) := by
+    simp [rebuildIndex, nodePickFold, nodePickStep, retired]
+  have hlook := mapLookup_map_reverse
+    (nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])).2.2 nid
+  have hrowsFold :
+      (nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])).2.1 =
+        activeNodeRows s.nodes := by
+    have hre : (rebuildIndex s).activeNodes.rows =
+        (nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])).2.1 := by
+      simp [rebuildIndex, LiveSlots.reindex, nodePickFold, nodePickStep, retired]
+    simpa [hre] using hrows
+  rw [hmap]
+  cases hl : mapLookup
+      ((nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])).2.2.map
+        fun p => (p.1, p.2.reverse)) nid with
+  | none =>
+    have hnone :
+        mapLookup (nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])).2.2 nid =
+          none := by
+      simpa [hlook] using hl
+    have hrev := hfold
+    simp [hnone] at hrev
+    have hempty :
+        (activeNodeRows s.nodes).filter (fun off =>
+            match listGet? s.nodes off with
+            | some row => row.nodeId == nid
+            | none => false) = [] := by
+      apply List.filter_eq_nil_iff.mpr
+      intro off hoff
+      have := hrev off (by simpa [hrowsFold] using hoff)
+      simp [this]
+    simp [nodeByIdRows, hempty]
+  | some xs =>
+    have hsome :
+        mapLookup (nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])).2.2 nid =
+          some xs.reverse := by
+      have := hlook
+      simp [hl] at this
+      cases hm : mapLookup
+          (nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])).2.2 nid with
+      | none =>
+        simp [hm] at this
+      | some ys =>
+        simp [hm] at this
+        simp [this]
+    have hrev := hfold
+    simp [hsome] at hrev
+    have hfilter :
+        (activeNodeRows s.nodes).filter (fun off =>
+            match listGet? s.nodes off with
+            | some row => row.nodeId == nid
+            | none => false) = xs := by
+      have := hrev
+      simpa [hrowsFold] using this.symm
+    simp [nodeByIdRows, hfilter]
+
 theorem indexedTrace_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
     (s : RecState) (h : IndexedTrace t0 ops s) :
     (∀ nid now, nodeHasActiveClaimQ s nid now = (toCore s).nodeHasActiveClaim nid now) ∧
