@@ -445,9 +445,7 @@ impl GraphIndex {
         let Some(row) = nodes.get(idx) else {
             return;
         };
-        let Some(key) = node_slot_key(nodes, idx) else {
-            return;
-        };
+        let key = (row.node_id.clone(), row.kind.clone());
         self.active_nodes.tombstone(&key);
         self.active_nodes.insert(key, idx);
         let node_id = row.node_id.clone();
