@@ -1776,4 +1776,437 @@ theorem retire_node_drops_touching_edges (idx : GraphIndex) (nodes : List NodeRo
           edges nid).activeEdges := by
   simp [retireNodeIndex]
 
+theorem keysOfRows_cons_some (keyOf : Nat → Option K) (r : Nat) (rs : List Nat) (k : K)
+    (h : keyOf r = some k) :
+    keysOfRows keyOf (r :: rs) = k :: keysOfRows keyOf rs := by
+  simp [keysOfRows, h]
+
+theorem keysOfRows_tail_nodup [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (r : Nat) (rs : List Nat) (k : K)
+    (hnd : (keysOfRows keyOf (r :: rs)).Nodup) (h : keyOf r = some k) :
+    (keysOfRows keyOf rs).Nodup :=
+  (List.nodup_cons.mp (by simpa [keysOfRows_cons_some keyOf r rs k h] using hnd)).2
+
+theorem allSome_tail (keyOf : Nat → Option K) (r : Nat) (rs : List Nat)
+    (h : ∀ x ∈ r :: rs, (keyOf x).isSome = true) :
+    ∀ x ∈ rs, (keyOf x).isSome = true :=
+  fun x hx => h x (List.mem_cons_of_mem _ hx)
+
+theorem exists_key_of_allSome (keyOf : Nat → Option K) (r : Nat)
+    (h : (keyOf r).isSome = true) : ∃ k, keyOf r = some k :=
+  Option.isSome_iff_exists.mp h
+
+theorem listGet?_of_lt {α : Type} (xs : List α) (i : Nat) (h : i < xs.length) :
+    ∃ x, listGet? xs i = some x :=
+  ⟨xs[i], List.getElem?_eq_getElem h⟩
+
+theorem listGet?_getD_of_lt {α : Type} [Inhabited α] (xs : List α) (i : Nat) (h : i < xs.length) :
+    listGet? xs i = some (xs[i]) :=
+  List.getElem?_eq_getElem h
+
+theorem keysOfRows_get (keyOf : Nat → Option K) (rows : List Nat) (i : Nat) (k : K)
+    (hi : i < rows.length) (h : keyOf rows[i] = some k) :
+    k ∈ keysOfRows keyOf rows := by
+  simp [keysOfRows, List.mem_filterMap]
+  exact ⟨rows[i], List.getElem_mem hi, h⟩
+
+theorem nodup_keys_head_ne_get [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (r : Nat) (rs : List Nat) (k k' : K) (j : Nat)
+    (hnd : (keysOfRows keyOf (r :: rs)).Nodup)
+    (hk : keyOf r = some k)
+    (hj : j < rs.length)
+    (hk' : keyOf rs[j] = some k') : k ≠ k' := by
+  intro heq
+  subst heq
+  have hmem : k ∈ keysOfRows keyOf rs := keysOfRows_get keyOf rs j k hj hk'
+  have hnin : k ∉ keysOfRows keyOf rs :=
+    (List.nodup_cons.mp (by simpa [keysOfRows_cons_some keyOf r rs k hk] using hnd)).1
+  exact hnin hmem
+
+theorem lookup_buildPos_eq_of_lookup_eq [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (rows : List Nat) (i : Nat) (acc1 acc2 : List (K × Nat)) (k : K)
+    (h : mapLookup acc1 k = mapLookup acc2 k) :
+    mapLookup (buildPos keyOf rows i acc1) k =
+      mapLookup (buildPos keyOf rows i acc2) k := by
+  induction rows generalizing i acc1 acc2 with
+  | nil =>
+    simpa [buildPos] using h
+  | cons r rs ih =>
+    simp [buildPos]
+    cases hkey : keyOf r with
+    | none =>
+      simp [hkey]
+      exact ih (i + 1) acc1 acc2 h
+    | some key =>
+      simp [hkey]
+      by_cases hk : key = k
+      · subst hk
+        have h1 : mapLookup (mapInsert acc1 key i) key = some i := mapLookup_insert_eq acc1 key i
+        have h2 : mapLookup (mapInsert acc2 key i) key = some i := mapLookup_insert_eq acc2 key i
+        exact ih (i + 1) (mapInsert acc1 key i) (mapInsert acc2 key i) (h1.trans h2.symm)
+      · have h1 : mapLookup (mapInsert acc1 key i) k = mapLookup acc1 k :=
+          mapLookup_insert_ne acc1 key k i (Ne.symm hk)
+        have h2 : mapLookup (mapInsert acc2 key i) k = mapLookup acc2 k :=
+          mapLookup_insert_ne acc2 key k i (Ne.symm hk)
+        exact ih (i + 1) (mapInsert acc1 key i) (mapInsert acc2 key i) (h1.trans (h.trans h2.symm))
+
+theorem lookup_buildPos_insert_ne [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (rows : List Nat) (i : Nat) (acc : List (K × Nat)) (kh k : K) (v : Nat)
+    (hne : k ≠ kh) :
+    mapLookup (buildPos keyOf rows i (mapInsert acc kh v)) k =
+      mapLookup (buildPos keyOf rows i acc) k :=
+  lookup_buildPos_eq_of_lookup_eq keyOf rows i (mapInsert acc kh v) acc k
+    (mapLookup_insert_ne acc kh k v hne)
+
+theorem lookup_buildPos_index [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (rows : List Nat) (start i : Nat) (k : K)
+    (hsome : ∀ r ∈ rows, (keyOf r).isSome = true)
+    (hnd : (keysOfRows keyOf rows).Nodup)
+    (hi : i < rows.length)
+    (hk : keyOf rows[i] = some k) :
+    mapLookup (buildPos keyOf rows start []) k = some (start + i) := by
+  induction rows generalizing start i with
+  | nil =>
+    cases hi
+  | cons r rs ih =>
+    have hr : (keyOf r).isSome = true := hsome r List.mem_cons_self
+    cases hkey : keyOf r with
+    | none =>
+      simp [hkey] at hr
+    | some kh =>
+      cases i with
+      | zero =>
+        have hk0 : keyOf r = some k := by
+          simpa using hk
+        have hkeq : kh = k := Option.some.inj (hkey.symm.trans hk0)
+        subst hkeq
+        have hnot := nodup_keys_head_not_tail keyOf r rs kh hnd hkey
+        simpa using lookup_buildPos_some_eq keyOf r rs start [] kh hkey hnot
+      | succ j =>
+        have hj : j < rs.length := Nat.lt_of_succ_lt_succ hi
+        have hkj : keyOf rs[j] = some k := by
+          simpa using hk
+        have hne : kh ≠ k :=
+          nodup_keys_head_ne_get keyOf r rs kh k j hnd hkey hj hkj
+        have htail := ih (start + 1) j (allSome_tail keyOf r rs hsome)
+          (keysOfRows_tail_nodup keyOf r rs kh hnd hkey) hj hkj
+        simp [buildPos, hkey]
+        have hne' : k ≠ kh := Ne.symm hne
+        rw [lookup_buildPos_insert_ne keyOf rs (start + 1) [] kh k start hne']
+        simpa [Nat.add_assoc, Nat.add_comm 1 j] using htail
+
+theorem mem_mapKeys_insert_iff [BEq K] [LawfulBEq K] (m : List (K × V)) (k k' : K) (v : V) :
+    k' ∈ mapKeys (mapInsert m k v) ↔ k' = k ∨ k' ∈ mapKeys m := by
+  induction m with
+  | nil =>
+    simp [mapInsert, mapKeys]
+  | cons p rest ih =>
+    rcases p with ⟨k0, v0⟩
+    by_cases hk : k0 = k
+    · subst hk
+      simp [mapInsert, mapKeys]
+    · constructor
+      · intro h
+        have h' : k' = k0 ∨ k' ∈ mapKeys (mapInsert rest k v) := by
+          simpa [mapInsert, mapKeys, beq_false_of_ne hk] using h
+        cases h' with
+        | inl heq =>
+          exact Or.inr (by simp [mapKeys, heq])
+        | inr hin =>
+          rcases (ih.mp hin) with heq | hm
+          · exact Or.inl heq
+          · exact Or.inr (by simpa [mapKeys] using Or.inr hm)
+      · intro h
+        cases h with
+        | inl heq =>
+          have : k' ∈ mapKeys (mapInsert rest k v) := ih.mpr (Or.inl heq)
+          simpa [mapInsert, mapKeys, beq_false_of_ne hk] using Or.inr this
+        | inr hm =>
+          have h' : k' = k0 ∨ k' ∈ mapKeys rest := by
+            simpa [mapKeys] using hm
+          cases h' with
+          | inl heq =>
+            simp [mapInsert, mapKeys, beq_false_of_ne hk, heq]
+          | inr hin =>
+            have : k' ∈ mapKeys (mapInsert rest k v) := ih.mpr (Or.inr hin)
+            simpa [mapInsert, mapKeys, beq_false_of_ne hk] using Or.inr this
+
+theorem mapKeys_insert_nodup [BEq K] [LawfulBEq K] (m : List (K × V)) (k : K) (v : V)
+    (hnd : (mapKeys m).Nodup) : (mapKeys (mapInsert m k v)).Nodup := by
+  induction m with
+  | nil =>
+    simp [mapInsert, mapKeys]
+  | cons p rest ih =>
+    rcases p with ⟨k', v'⟩
+    have hnd' : (k' :: mapKeys rest).Nodup := by
+      simpa [mapKeys] using hnd
+    by_cases hk : k' = k
+    · subst hk
+      simpa [mapInsert, mapKeys] using hnd
+    · have hgoal : (k' :: mapKeys (mapInsert rest k v)).Nodup := by
+        apply List.nodup_cons.mpr
+        refine ⟨?_, ih (List.nodup_cons.mp hnd').2⟩
+        intro hm
+        have := (mem_mapKeys_insert_iff rest k k' v).mp hm
+        cases this with
+        | inl heq =>
+          exact hk heq
+        | inr hin =>
+          exact (List.nodup_cons.mp hnd').1 hin
+      simpa [mapInsert, mapKeys, beq_false_of_ne hk] using hgoal
+
+theorem buildPos_keys_nodup [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (rows : List Nat) (i : Nat) (acc : List (K × Nat))
+    (hnd : (mapKeys acc).Nodup) :
+    (mapKeys (buildPos keyOf rows i acc)).Nodup := by
+  induction rows generalizing i acc with
+  | nil =>
+    simpa [buildPos] using hnd
+  | cons r rs ih =>
+    simp [buildPos]
+    cases keyOf r with
+    | none =>
+      exact ih (i + 1) acc hnd
+    | some key =>
+      exact ih (i + 1) (mapInsert acc key i) (mapKeys_insert_nodup acc key i hnd)
+
+theorem reindex_lenEq [BEq K] (s : LiveSlots K) (keyOf : Nat → Option K) :
+    (s.reindex keyOf).rows.length = (s.reindex keyOf).live.length := by
+  simp [LiveSlots.reindex]
+
+theorem reindex_slotLive [BEq K] (s : LiveSlots K) (keyOf : Nat → Option K) (i : Nat)
+    (hi : i < s.rows.length) :
+    slotLive (s.reindex keyOf) i = true := by
+  simp [slotLive, LiveSlots.reindex, listGet?_replicate_true s.rows.length i hi]
+
+theorem mem_mapVals_insert [BEq K] [LawfulBEq K] (m : List (K × Nat)) (k : K) (v w : Nat)
+    (h : w ∈ mapVals (mapInsert m k v)) : w = v ∨ w ∈ mapVals m := by
+  induction m with
+  | nil =>
+    simp [mapInsert, mapVals] at h
+    exact Or.inl h
+  | cons p rest ih =>
+    rcases p with ⟨k', v'⟩
+    by_cases hk : k' = k
+    · subst hk
+      have h' : w = v ∨ w ∈ mapVals rest := by
+        simpa [mapInsert, mapVals] using h
+      cases h' with
+      | inl heq =>
+        exact Or.inl heq
+      | inr hin =>
+        exact Or.inr (by simpa [mapVals] using Or.inr hin)
+    · have h' : w = v' ∨ w ∈ mapVals (mapInsert rest k v) := by
+        simpa [mapInsert, mapVals, beq_false_of_ne hk] using h
+      cases h' with
+      | inl heq =>
+        exact Or.inr (by simp [mapVals, heq])
+      | inr hin =>
+        rcases ih hin with heq | hm
+        · exact Or.inl heq
+        · exact Or.inr (by simpa [mapVals] using Or.inr hm)
+
+theorem mapVals_insert_bound [BEq K] [LawfulBEq K] (m : List (K × Nat)) (k : K) (start : Nat)
+    (hacc : ∀ w ∈ mapVals m, w < start) :
+    ∀ w ∈ mapVals (mapInsert m k start), w < start + 1 := by
+  intro w hw
+  rcases mem_mapVals_insert m k start w hw with heq | hin
+  · rw [heq]
+    exact Nat.lt_succ_self start
+  · exact Nat.lt_succ_of_lt (hacc w hin)
+
+theorem mapVals_insert_nodup [BEq K] [LawfulBEq K] (m : List (K × Nat)) (k : K) (v : Nat)
+    (hnd : (mapVals m).Nodup) (hfresh : v ∉ mapVals m) :
+    (mapVals (mapInsert m k v)).Nodup := by
+  induction m with
+  | nil =>
+    simp [mapInsert, mapVals]
+  | cons p rest ih =>
+    rcases p with ⟨k', v'⟩
+    have hnd' : (v' :: mapVals rest).Nodup := by
+      simpa [mapVals] using hnd
+    have hfresh' : v ∉ mapVals rest := by
+      intro hm
+      exact hfresh (by simpa [mapVals] using Or.inr hm)
+    have hvne : v ≠ v' := by
+      intro heq
+      exact hfresh (by simp [mapVals, heq])
+    by_cases hk : k' = k
+    · subst hk
+      have hgoal : (v :: mapVals rest).Nodup :=
+        List.nodup_cons.mpr ⟨hfresh', (List.nodup_cons.mp hnd').2⟩
+      simpa [mapInsert, mapVals] using hgoal
+    · have hgoal : (v' :: mapVals (mapInsert rest k v)).Nodup := by
+        apply List.nodup_cons.mpr
+        refine ⟨?_, ih (List.nodup_cons.mp hnd').2 hfresh'⟩
+        intro hm
+        rcases mem_mapVals_insert rest k v v' hm with heq | hin
+        · exact hvne heq.symm
+        · exact (List.nodup_cons.mp hnd').1 hin
+      simpa [mapInsert, mapVals, beq_false_of_ne hk] using hgoal
+
+theorem buildPos_vals_nodup [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (rows : List Nat) (start : Nat) (acc : List (K × Nat))
+    (hnd : (mapVals acc).Nodup)
+    (hacc : ∀ v ∈ mapVals acc, v < start) :
+    (mapVals (buildPos keyOf rows start acc)).Nodup := by
+  induction rows generalizing start acc with
+  | nil =>
+    simpa [buildPos] using hnd
+  | cons r rs ih =>
+    simp [buildPos]
+    cases keyOf r with
+    | none =>
+      exact ih (start + 1) acc hnd (fun v hv => Nat.lt_succ_of_lt (hacc v hv))
+    | some key =>
+      have hfresh : start ∉ mapVals acc := fun hm => Nat.lt_irrefl start (hacc start hm)
+      exact ih (start + 1) (mapInsert acc key start)
+        (mapVals_insert_nodup acc key start hnd hfresh)
+        (mapVals_insert_bound acc key start hacc)
+
+theorem reindex_preserves_wf [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hsome : ∀ r ∈ s.rows, (keyOf r).isSome = true)
+    (hnd : (keysOfRows keyOf s.rows).Nodup) :
+    LiveSlotsWF (s.reindex keyOf) keyOf := by
+  refine ⟨reindex_lenEq s keyOf, ?_, ?_, ?_, ?_⟩
+  · simp [posKeysUnique, LiveSlots.reindex]
+    exact buildPos_keys_nodup keyOf s.rows 0 [] (by simp [mapKeys])
+  · simp [posValsUnique, LiveSlots.reindex]
+    exact buildPos_vals_nodup keyOf s.rows 0 [] (by simp [mapVals]) (by intro v hv; simp [mapVals] at hv)
+  · intro k i hlook
+    have hlook' : mapLookup (buildPos keyOf s.rows 0 []) k = some i := by
+      simpa [LiveSlots.reindex] using hlook
+    have hmem : k ∈ mapKeys (buildPos keyOf s.rows 0 []) :=
+      mem_mapKeys_of_lookup _ k i hlook'
+    have hfrom := mem_buildPos_keys keyOf s.rows 0 [] k hmem
+    have hkrow : ∃ r ∈ s.rows, keyOf r = some k := by
+      cases hfrom with
+      | inl hnil =>
+        simp [mapKeys] at hnil
+      | inr hex =>
+        exact hex
+    rcases hkrow with ⟨r, hr, hkr⟩
+    rcases List.mem_iff_getElem.mp hr with ⟨j, hj, hget⟩
+    have hkj : keyOf s.rows[j] = some k := by
+      simpa [hget] using hkr
+    have hidx := lookup_buildPos_index keyOf s.rows 0 j k hsome hnd hj hkj
+    have hiEq : i = j := Option.some.inj (hlook'.symm.trans (by simpa using hidx))
+    subst hiEq
+    refine ⟨?_, ?_, ?_⟩
+    · simpa [LiveSlots.reindex] using hj
+    · exact reindex_slotLive s keyOf i hj
+    · have hgeti : listGet? s.rows i = some s.rows[i] := List.getElem?_eq_getElem hj
+      have hrow : (listGet? s.rows i).getD 0 = s.rows[i] := by
+        simp [hgeti]
+      simpa [LiveSlots.reindex, hrow] using hkj
+  · intro i hi hlive
+    have hi' : i < s.rows.length := by
+      simpa [LiveSlots.reindex] using hi
+    have hr : s.rows[i] ∈ s.rows := List.getElem_mem hi'
+    have hs : (keyOf s.rows[i]).isSome = true := hsome _ hr
+    rcases exists_key_of_allSome keyOf s.rows[i] hs with ⟨k, hk⟩
+    refine ⟨k, ?_, ?_⟩
+    · have := lookup_buildPos_index keyOf s.rows 0 i k hsome hnd hi' hk
+      simpa [LiveSlots.reindex] using this
+    · have hgeti : listGet? s.rows i = some s.rows[i] := List.getElem?_eq_getElem hi'
+      have hrow : (listGet? s.rows i).getD 0 = s.rows[i] := by
+        simp [hgeti]
+      simpa [LiveSlots.reindex, hrow] using hk
+
+theorem liveRowsOf_mem_index (rows : List Nat) (live : List Bool) (i : Nat)
+    (hlen : rows.length = live.length) (hi : i < rows.length)
+    (hlive : (listGet? live i).getD false = true) :
+    rows[i] ∈ liveRowsOf rows live := by
+  induction rows generalizing live i with
+  | nil =>
+    cases hi
+  | cons r rs ih =>
+    cases live with
+    | nil =>
+      simp at hlen
+    | cons b bs =>
+      have hlen' : rs.length = bs.length := Nat.succ.inj hlen
+      cases i with
+      | zero =>
+        have hb : b = true := by
+          simpa [listGet?] using hlive
+        subst hb
+        simp [liveRowsOf_cons_true]
+      | succ j =>
+        have hj : j < rs.length := Nat.lt_of_succ_lt_succ hi
+        have hlive' : (listGet? bs j).getD false = true := by
+          simpa [listGet?] using hlive
+        have := ih bs j hlen' hj hlive'
+        cases b with
+        | false =>
+          simpa [liveRowsOf_cons_false] using this
+        | true =>
+          simpa [liveRowsOf_cons_true] using Or.inr this
+
+theorem live_index_of_mem_liveRows (rows : List Nat) (live : List Bool) (r : Nat)
+    (hlen : rows.length = live.length) (hr : r ∈ liveRowsOf rows live) :
+    ∃ i, i < rows.length ∧ listGet? rows i = some r ∧ (listGet? live i).getD false = true := by
+  induction rows generalizing live with
+  | nil =>
+    simp [liveRowsOf, zipLive] at hr
+  | cons x xs ih =>
+    cases live with
+    | nil =>
+      simp at hlen
+    | cons b bs =>
+      have hlen' : xs.length = bs.length := Nat.succ.inj hlen
+      cases b with
+      | false =>
+        simp [liveRowsOf_cons_false] at hr
+        rcases ih bs hlen' hr with ⟨i, hi, hget, hlive⟩
+        refine ⟨i + 1, Nat.succ_lt_succ hi, ?_, ?_⟩
+        · simpa [listGet?] using hget
+        · simpa [listGet?] using hlive
+      | true =>
+        simp [liveRowsOf_cons_true] at hr
+        cases hr with
+        | inl heq =>
+          refine ⟨0, by simp, ?_, ?_⟩
+          · simp [listGet?, heq]
+          · simp [listGet?]
+        | inr hin =>
+          rcases ih bs hlen' hin with ⟨i, hi, hget, hlive⟩
+          refine ⟨i + 1, Nat.succ_lt_succ hi, ?_, ?_⟩
+          · simpa [listGet?] using hget
+          · simpa [listGet?] using hlive
+
+theorem keysOfRows_live_allSome [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) :
+    ∀ r ∈ liveRowsOf s.rows s.live, (keyOf r).isSome = true := by
+  intro r hr
+  rcases live_index_of_mem_liveRows s.rows s.live r hwf.lenEq hr with ⟨i, hi, hget, hlive⟩
+  have hlive' : slotLive s i = true := hlive
+  rcases hwf.liveMapped i hi hlive' with ⟨k, _, hkey⟩
+  have hrow : (listGet? s.rows i).getD 0 = r := by
+    simp [hget]
+  have : keyOf r = some k := by
+    simpa [hrow] using hkey
+  simp [this]
+
+theorem compact_fire_rows [BEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (h : ¬ s.rows.length ≤ 2 * s.pos.length + 8) :
+    (s.compact keyOf).rows = liveRowsOf s.rows s.live := by
+  simp [LiveSlots.compact, h, LiveSlots.reindex]
+
+theorem compact_fire_reindex [BEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (h : ¬ s.rows.length ≤ 2 * s.pos.length + 8) :
+    s.compact keyOf =
+      ({ rows := liveRowsOf s.rows s.live
+         live := List.replicate (liveRowsOf s.rows s.live).length true
+         pos := [] } : LiveSlots K).reindex keyOf := by
+  simp [LiveSlots.compact, h, LiveSlots.reindex]
+
+theorem compact_preserves_liveRev [BEq K] (s : LiveSlots K) (keyOf : Nat → Option K) :
+    (s.compact keyOf).liveRev = s.liveRev := by
+  by_cases hskip : s.rows.length ≤ 2 * s.pos.length + 8
+  · exact compact_skip_liveRev s keyOf hskip
+  · have hrows := compact_fire_rows s keyOf hskip
+    simp [LiveSlots.liveRev, liveRevOf, hrows, LiveSlots.compact, hskip, LiveSlots.reindex,
+      liveRowsOf_replicate_true]
+
 end GraphIndexSpec
