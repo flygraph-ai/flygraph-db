@@ -17943,4 +17943,137 @@ theorem recordNode_retire_preserves (s : RecState) (now : Timestamp) (nid : Node
     simpa [hf, hnodes', nodes', idxR] using happ
   exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaimsR, hfrom, hto, hby⟩, hcore⟩
 
+theorem step_ok_isOk (g : GraphState) (now : Timestamp) (op : WriteOp) (eid : EventId)
+    (g' : GraphState) (h : step g now op = .ok (eid, g')) :
+    (step g now op).isOk = true := by
+  rw [h]
+  rfl
+
+theorem applyChecked_preserves (s : RecState) (now : Timestamp) (op : WriteOp)
+    (eid : EventId) (g' : GraphState)
+    (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s)
+    (hstep : step (toCore s) now op = .ok (eid, g')) :
+    IndexRepresents (applyChecked s (nextEventRec s now) op) ∧
+      toCore (applyChecked s (nextEventRec s now) op) = g' := by
+  cases op with
+  | addKind k =>
+    have hokStep := step_ok_isOk (toCore s) now (.addKind k) eid g' hstep
+    have hguard := checkOp_addKind_guards s now k hrep.1
+    have hok : (checkOp s now (.addKind k)).isOk = true := by
+      rw [hguard, hokStep]
+    have h := addKind_preserves s now k hreach hrep hok
+    rcases h.2 with ⟨eid', g'', hstep', hto⟩
+    have hgEq : g'' = g' := by
+      have := Except.ok.inj (hstep'.symm.trans hstep)
+      exact (Prod.mk.inj this).2
+    exact ⟨h.1, by rw [hto, hgEq]⟩
+  | retireKind k =>
+    have hokStep := step_ok_isOk (toCore s) now (.retireKind k) eid g' hstep
+    have hguard := checkOp_retireKind_guards s now k hrep.1
+    have hok : (checkOp s now (.retireKind k)).isOk = true := by
+      rw [hguard, hokStep]
+    have h := retireKind_preserves s now k hreach hrep hok
+    rcases h.2 with ⟨eid', g'', hstep', hto⟩
+    have hgEq : g'' = g' := by
+      have := Except.ok.inj (hstep'.symm.trans hstep)
+      exact (Prod.mk.inj this).2
+    exact ⟨h.1, by rw [hto, hgEq]⟩
+  | recordNode nid k val =>
+    by_cases hk : k = kRetired
+    · subst hk
+      exact recordNode_retire_preserves s now nid val eid g' hreach hrep hstep
+    · exact recordNode_normal_preserves s now nid k val eid g' hk hreach hrep hstep
+  | recordEdge edgeId src dst k =>
+    by_cases hk : k = kRetired
+    · subst hk
+      exact recordEdge_retire_preserves s now edgeId src dst eid g' hreach hrep hstep
+    · exact recordEdge_normal_preserves s now edgeId src dst k eid g' hk hreach hrep hstep
+  | acquireClaim nodeId holder exp claimId =>
+    exact acquireClaim_preserves s now nodeId holder exp claimId eid g' hreach hrep hstep
+  | retireClaim claimId =>
+    exact retireClaim_preserves s now claimId eid g' hreach hrep hstep
+  | transferClaim oldCid newHolder newExp newCid =>
+    exact transferClaim_preserves s now oldCid newHolder newExp newCid eid g' hreach hrep hstep
+
+inductive IndexedTrace (t0 : Timestamp) : List (Timestamp × WriteOp) → RecState → Prop where
+  | genesis : IndexedTrace t0 [] (genesisIndexed t0)
+  | step (ops : List (Timestamp × WriteOp)) (s : RecState) (now : Timestamp) (op : WriteOp)
+      (eid : EventId) (g' : GraphState)
+      (hs : IndexedTrace t0 ops s)
+      (hstep : step (toCore s) now op = .ok (eid, g')) :
+      IndexedTrace t0 (ops ++ [(now, op)]) (applyChecked s (nextEventRec s now) op)
+
+theorem indexedTrace_represents (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    IndexRepresents s ∧ Reachable (toCore s) := by
+  induction h with
+  | genesis =>
+    refine ⟨genesis_index_represents t0, ?_⟩
+    rw [genesisIndexed_toCore]
+    exact Reachable.init t0
+  | step ops s now op eid g' hs hstep ih =>
+    have hpres := applyChecked_preserves s now op eid g' ih.2 ih.1 hstep
+    refine ⟨hpres.1, ?_⟩
+    have hreach' : Reachable g' := Reachable.step (toCore s) g' now op eid ih.2 hstep
+    simpa [hpres.2] using hreach'
+
+def runCoreOps (g : GraphState) : List (Timestamp × WriteOp) → Option GraphState
+  | [] => some g
+  | (now, op) :: rest =>
+    match step g now op with
+    | .ok (_, g') => runCoreOps g' rest
+    | .error _ => none
+
+theorem runCoreOps_append (g : GraphState) (ops : List (Timestamp × WriteOp))
+    (now : Timestamp) (op : WriteOp) :
+    runCoreOps g (ops ++ [(now, op)]) =
+      match runCoreOps g ops with
+      | none => none
+      | some g1 =>
+        match step g1 now op with
+        | .ok (_, g2) => some g2
+        | .error _ => none := by
+  induction ops generalizing g with
+  | nil =>
+    simp [runCoreOps]
+  | cons p rest ih =>
+    cases p with
+    | mk now0 op0 =>
+      simp [runCoreOps]
+      cases hst : step g now0 op0 with
+      | error err =>
+        simp [runCoreOps]
+      | ok pair =>
+        simp [runCoreOps]
+        exact ih pair.2
+
+theorem indexedTrace_toCore (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    runCoreOps (GraphState.init t0) ops = some (toCore s) := by
+  induction h with
+  | genesis =>
+    simp [runCoreOps, genesisIndexed_toCore]
+  | step ops s now op eid g' hs hstep ih =>
+    have hrep := indexedTrace_represents t0 ops s hs
+    have hpres := applyChecked_preserves s now op eid g' hrep.2 hrep.1 hstep
+    rw [runCoreOps_append, ih]
+    simp [hstep, hpres.2]
+
+theorem indexedTrace_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    (∀ nid now, nodeHasActiveClaimQ s nid now = (toCore s).nodeHasActiveClaim nid now) ∧
+      activeNodesQ s = (toCore s).activeNodes ∧
+        activeEdgesQ s = (toCore s).activeEdges ∧
+          (∀ nid, edgesFromQ s nid = (toCore s).edgesFrom nid) ∧
+            (∀ nid, edgesToQ s nid = (toCore s).edgesTo nid) := by
+  have hr := indexedTrace_represents t0 ops s h
+  refine ⟨?_, activeNodesQ_eq_core s hr.2 hr.1, activeEdgesQ_eq_core s hr.2 hr.1, ?_, ?_⟩
+  · intro nid now
+    exact nodeHasActiveClaimQ_eq_core s nid now hr.1
+  · intro nid
+    exact edgesFromQ_eq_core s hr.2 hr.1 nid
+  · intro nid
+    exact edgesToQ_eq_core s hr.2 hr.1 nid
+
 end GraphIndexSpec
