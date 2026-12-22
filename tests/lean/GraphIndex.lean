@@ -20507,4 +20507,117 @@ theorem rebuild_carriedKinds_represent (s : RecState) :
   rw [hmap, carriedFold_contains]
   simp [mapLookup, listContains]
 
+theorem noteVocab_carriedKinds (idx : GraphIndex) (row : VocabRow) :
+    (noteVocab idx row).carriedKinds = idx.carriedKinds := by
+  unfold noteVocab
+  cases row.action <;> rfl
+
+theorem noteEdge_carriedKinds (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) :
+    (noteEdge idx edges i).carriedKinds = idx.carriedKinds := by
+  unfold noteEdge
+  cases hget : listGet? edges i with
+  | none =>
+    rfl
+  | some row =>
+    simp [hget]
+    by_cases hr : row.kind = kRetired
+    · simp [hr, dropActiveEdge_carriedKinds]
+    · simp [hr]
+      by_cases hret : listContains idx.retiredEdges row.edgeId = true
+      · simp [hret]
+      · simp [hret]
+        by_cases hact :
+            nodeActiveIdx
+                  { idx with
+                    edgeExists := setInsert idx.edgeExists row.edgeId
+                    edgeFirst :=
+                      if mapLookup idx.edgeFirst row.edgeId = none then
+                        mapInsert idx.edgeFirst row.edgeId i
+                      else
+                        idx.edgeFirst }
+                  row.srcNodeId = true ∧
+              nodeActiveIdx
+                  { idx with
+                    edgeExists := setInsert idx.edgeExists row.edgeId
+                    edgeFirst :=
+                      if mapLookup idx.edgeFirst row.edgeId = none then
+                        mapInsert idx.edgeFirst row.edgeId i
+                      else
+                        idx.edgeFirst }
+                  row.dstNodeId = true
+        · simp [hact, bumpActiveEdge, dropActiveEdge_carriedKinds, hget]
+        · simp [hact]
+
+theorem noteClaim_carriedKinds (idx : GraphIndex) (claims : List ClaimRow) (i : Nat) :
+    (noteClaim idx claims i).carriedKinds = idx.carriedKinds := by
+  unfold noteClaim
+  cases hget : listGet? claims i with
+  | none =>
+    rfl
+  | some row =>
+    simp [hget]
+    by_cases hr : row.kind = kRetired
+    · simp [hr, dropLiveLease]
+    · simp [hr]
+      by_cases hl :
+          leaseLiveIdx
+              { idx with
+                claimExists := setInsert idx.claimExists row.claimId
+                claimHistory := pushListMap idx.claimHistory row.nodeId i
+                claimLease :=
+                  if row.kind = kLease then mapInsert idx.claimLease row.claimId i
+                  else idx.claimLease }
+              row = true
+      · simp [hl]
+      · simp [hl]
+
+theorem noteEvent_carriedKinds (idx : GraphIndex) (ev : EventRow) :
+    (noteEvent idx ev).carriedKinds = idx.carriedKinds := by
+  unfold noteEvent
+  cases mapLookup idx.changesAt ev.eventId <;> rfl
+
+theorem sealChanges_carriedKinds (s : RecState) :
+    (sealChanges s).carriedKinds = s.index.carriedKinds := by
+  unfold sealChanges
+  cases s.events.getLast? <;> rfl
+
+theorem noteNode_preserves_carriedKinds (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (row : NodeRow)
+    (hrep : CarriedKindsRepresent idx nodes) :
+    CarriedKindsRepresent (noteNode idx (nodes ++ [row]) edges claims nodes.length)
+      (nodes ++ [row]) := by
+  intro nid k
+  have hget : listGet? (nodes ++ [row]) nodes.length = some row := listGet?_append_last nodes row
+  have hnote := noteNode_carriedKinds idx (nodes ++ [row]) edges claims nodes.length row hget
+  rw [hnote, nodeCarriesKind_append]
+  have hlook := carriedKinds_note_lookup idx row nid
+  rw [hlook]
+  by_cases hn : row.nodeId = nid
+  · subst hn
+    cases hl : mapLookup idx.carriedKinds row.nodeId with
+    | none =>
+      have hold : listContains ([] : List Kind) k = false := by
+        simp [listContains]
+      have hcar : nodeCarriesKind nodes row.nodeId k = false := by
+        have := hrep row.nodeId k
+        simpa [hl, hold] using this.symm
+      simp [hl, hcar, listContains, setInsert_contains]
+      by_cases hk : row.kind = k
+      · simp [hk]
+      · have hbeq : (row.kind == k) = false := beq_false_of_ne hk
+        simp [hbeq, Ne.symm hk]
+    | some ks =>
+      have hold := hrep row.nodeId k
+      simp [hl] at hold
+      simp [hl, hold, setInsert_contains]
+  · have hbeq : (row.nodeId == nid) = false := beq_false_of_ne hn
+    simp [hbeq, hrep nid k]
+
+theorem carriedKinds_congr (idx idx' : GraphIndex) (nodes nodes' : List NodeRow)
+    (hidx : idx'.carriedKinds = idx.carriedKinds) (hnodes : nodes' = nodes)
+    (hrep : CarriedKindsRepresent idx nodes) :
+    CarriedKindsRepresent idx' nodes' := by
+  intro nid k
+  simpa [hidx, hnodes] using hrep nid k
+
 end GraphIndexSpec
