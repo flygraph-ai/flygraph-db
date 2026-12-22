@@ -3470,6 +3470,129 @@ theorem represents_key_unique [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf
   have hoff := live_row_offset slots keyOf hrep.wf key i hi hlive' (by simpa [hrow] using hkey)
   simpa [hget] using hoff
 
+theorem findKeyOffset_mem [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (xs : List Nat) (k : K) (row : Nat)
+    (h : findKeyOffset keyOf xs k = some row) :
+    row ∈ xs ∧ keyOf row = some k := by
+  induction xs with
+  | nil =>
+    simp [findKeyOffset] at h
+  | cons r rs ih =>
+    by_cases hr : keyOf r = some k
+    · simp [findKeyOffset, hr] at h
+      subst h
+      exact ⟨by simp, hr⟩
+    · have hbeq : (keyOf r == some k) = false := by
+        cases hkr : keyOf r with
+        | none => simp
+        | some k' =>
+          have : k' ≠ k := by
+            intro heq
+            subst heq
+            exact hr hkr
+          simp [beq_false_of_ne this]
+      have htail : findKeyOffset keyOf rs k = some row := by
+        simpa [findKeyOffset, hbeq] using h
+      rcases ih htail with ⟨hmem, hkey⟩
+      exact ⟨List.mem_cons_of_mem r hmem, hkey⟩
+
+theorem findKeyOffset_none_imp_absent [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (xs : List Nat) (k : K) (h : findKeyOffset keyOf xs k = none) :
+    ∀ r ∈ xs, keyOf r ≠ some k := by
+  induction xs with
+  | nil =>
+    intro r hr
+    simp at hr
+  | cons x xs ih =>
+    intro r hr hkr
+    by_cases hx : keyOf x = some k
+    · simp [findKeyOffset, hx] at h
+    · have hbeq : (keyOf x == some k) = false := by
+        cases hkx : keyOf x with
+        | none => simp
+        | some kx =>
+          have : kx ≠ k := by
+            intro heq
+            subst heq
+            exact hx hkx
+          simp [beq_false_of_ne this]
+      have htail : findKeyOffset keyOf xs k = none := by
+        simpa [findKeyOffset, hbeq] using h
+      cases hr with
+      | head _ =>
+        exact hx hkr
+      | tail _ hin =>
+        exact ih htail r hin hkr
+
+theorem reindex_offset_find [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : Nat → Option K)
+    (k : K) (hsome : ∀ r ∈ slots.rows, (keyOf r).isSome = true)
+    (hnd : (keysOfRows keyOf slots.rows).Nodup) :
+    (slots.reindex keyOf).offset k = findKeyOffset keyOf slots.rows k := by
+  cases hfind : findKeyOffset keyOf slots.rows k with
+  | none =>
+    cases hlook : mapLookup (slots.reindex keyOf).pos k with
+    | none =>
+      simp [LiveSlots.offset, hlook]
+    | some i =>
+      have hwf := reindex_preserves_wf slots keyOf hsome hnd
+      have hs := hwf.posSound k i hlook
+      have hrow : keyOf ((listGet? (slots.reindex keyOf).rows i).getD 0) = some k := hs.2.2
+      have hi : i < slots.rows.length := by
+        simpa [LiveSlots.reindex] using hs.1
+      have hget : listGet? slots.rows i = some slots.rows[i] := List.getElem?_eq_getElem hi
+      have hkey : keyOf slots.rows[i] = some k := by
+        simpa [LiveSlots.reindex, hget] using hrow
+      have hmem : slots.rows[i] ∈ slots.rows := List.getElem_mem hi
+      exact (findKeyOffset_none_imp_absent keyOf slots.rows k hfind _ hmem hkey).elim
+  | some row =>
+    rcases findKeyOffset_mem keyOf slots.rows k row hfind with ⟨hmem, hkey⟩
+    rcases List.mem_iff_getElem.mp hmem with ⟨j, hj, hget⟩
+    have hkj : keyOf slots.rows[j] = some k := by simpa [hget] using hkey
+    have hidx := lookup_buildPos_index keyOf slots.rows 0 j k hsome hnd hj hkj
+    have hpos : mapLookup (slots.reindex keyOf).pos k = some j := by
+      simpa [LiveSlots.reindex] using hidx
+    have hrow : listGet? (slots.reindex keyOf).rows j = some row := by
+      have : listGet? slots.rows j = some slots.rows[j] := List.getElem?_eq_getElem hj
+      simpa [LiveSlots.reindex, hget] using this
+    simp [LiveSlots.offset, hpos, hrow]
+
+theorem reindex_represents [BEq K] [LawfulBEq K] (expected : List Nat) (keyOf : Nat → Option K)
+    (hsome : ∀ r ∈ expected, (keyOf r).isSome = true)
+    (hnd : (keysOfRows keyOf expected).Nodup) :
+    RepresentsSlots
+      (({ rows := expected, live := List.replicate expected.length true, pos := [] } :
+          LiveSlots K).reindex keyOf)
+      keyOf expected := by
+  let slots : LiveSlots K :=
+    { rows := expected, live := List.replicate expected.length true, pos := [] }
+  have hwf := reindex_preserves_wf slots keyOf hsome hnd
+  have hlive : (slots.reindex keyOf).liveRows = expected := by
+    simp [LiveSlots.liveRows, LiveSlots.reindex, slots, liveRowsOf_replicate_true]
+  refine ⟨hwf, hlive, ?_⟩
+  intro k
+  exact reindex_offset_find slots keyOf k hsome hnd
+
+theorem rebuild_activeEdges_rows (s : RecState) :
+    (rebuildIndex s).activeEdges.liveRows = (rebuildIndex s).activeEdges.rows := by
+  have hlive : (rebuildIndex s).activeEdges.live =
+      List.replicate (rebuildIndex s).activeEdges.rows.length true := by
+    simp [rebuildIndex, LiveSlots.reindex]
+  simp [LiveSlots.liveRows, hlive, liveRowsOf_replicate_true]
+
+theorem rebuild_activeNodes_rows (s : RecState) :
+    (rebuildIndex s).activeNodes.liveRows = (rebuildIndex s).activeNodes.rows := by
+  have hlive : (rebuildIndex s).activeNodes.live =
+      List.replicate (rebuildIndex s).activeNodes.rows.length true := by
+    simp [rebuildIndex, LiveSlots.reindex]
+  simp [LiveSlots.liveRows, hlive, liveRowsOf_replicate_true]
+
+theorem rebuild_liveLeases_rows (s : RecState) :
+    (rebuildIndex s).liveLeases.liveRows = (rebuildIndex s).liveLeases.rows := by
+  have hlive : (rebuildIndex s).liveLeases.live =
+      List.replicate (rebuildIndex s).liveLeases.rows.length true := by
+    simp [rebuildIndex, LiveSlots.reindex]
+  simp [LiveSlots.liveRows, hlive, liveRowsOf_replicate_true]
+
 theorem represents_retire [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : Nat → Option K)
     (expected : List Nat) (key : K)
     (hrep : RepresentsSlots slots keyOf expected) :
