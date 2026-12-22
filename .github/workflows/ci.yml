@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
   pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -92,3 +95,59 @@ jobs:
             printf '%s\n' "$out"
             exit 1
           fi
+  test:
+    name: ${{ matrix.check_name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            check_name: test (ubuntu-latest, stable)
+          - os: macos-latest
+            check_name: test (macos-latest, stable)
+          - os: windows-latest
+            check_name: test (windows-latest, stable)
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Install Lean
+        if: runner.os != 'Windows'
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          toolchain=$(tr -d '[:space:]' < lean-toolchain)
+          elan toolchain install "$toolchain"
+          elan default "$toolchain"
+          lean --version
+      - name: Install Lean
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          curl.exe -O --location https://elan.lean-lang.org/elan-init.ps1
+          pwsh -ExecutionPolicy Bypass -File elan-init.ps1 -NoPrompt 1 -DefaultToolchain none
+          Remove-Item elan-init.ps1
+          echo "$HOME\.elan\bin" >> $env:GITHUB_PATH
+          $env:PATH = "$HOME\.elan\bin;$env:PATH"
+          $toolchain = (Get-Content lean-toolchain -Raw).Trim()
+          elan toolchain install $toolchain
+          elan default $toolchain
+          lean --version
+      - name: cargo clippy
+        if: runner.os == 'Linux'
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+      - name: cargo test
+        run: cargo test --workspace --locked
+      - name: cargo bench no-run
+        if: runner.os == 'macOS'
+        run: cargo bench --workspace --locked --no-run
