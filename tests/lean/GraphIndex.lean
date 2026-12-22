@@ -13414,6 +13414,372 @@ theorem recordEdge_normal_preserves (s : RecState) (now : Timestamp) (eid : Edge
       simp [holdLook, holdRep, hcoreCh]
   exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims, hfrom, hto⟩, hcore⟩
 
+theorem mapLookup_map_reverse [BEq K] [LawfulBEq K] (m : List (K × List Nat)) (k : K) :
+    mapLookup (m.map fun p => (p.1, p.2.reverse)) k = (mapLookup m k).map List.reverse := by
+  induction m with
+  | nil =>
+    simp [mapLookup]
+  | cons p rest ih =>
+    cases p with
+    | mk k' xs =>
+      by_cases hk : k' = k
+      · subst hk
+        simp [mapLookup]
+      · have hbeq : (k' == k) = false := beq_false_of_ne hk
+        simp [mapLookup, hbeq, ih]
+
+theorem edgePickFold_from_inv (edges : List EdgeRow) (retired : List EdgeId)
+    (nodeActive : NodeId → Bool) (xs : List (EdgeRow × Nat))
+    (seen : List EdgeId) (rows : List Nat)
+    (froms tos : List (NodeId × List Nat))
+    (hzip : ∀ p ∈ xs, p.2 < edges.length ∧ listGet? edges p.2 = some p.1)
+    (hrows : ∀ r ∈ rows, r < edges.length ∧ ∃ row, listGet? edges r = some row)
+    (hinv : ∀ nid, ((mapLookup froms nid).getD []).reverse =
+      rows.filter fun off =>
+        match listGet? edges off with
+        | some row => row.srcNodeId == nid
+        | none => false) :
+    ∀ nid,
+      ((mapLookup (edgePickFold edges retired nodeActive xs (seen, rows, froms, tos)).2.2.1 nid).getD
+          []).reverse =
+        (edgePickFold edges retired nodeActive xs (seen, rows, froms, tos)).2.1.filter fun off =>
+          match listGet? edges off with
+          | some row => row.srcNodeId == nid
+          | none => false := by
+  induction xs generalizing seen rows froms tos with
+  | nil =>
+    intro nid
+    simpa [edgePickFold] using hinv nid
+  | cons p rest ih =>
+    have hrestZip : ∀ q ∈ rest, q.2 < edges.length ∧ listGet? edges q.2 = some q.1 :=
+      fun q hq => hzip q (List.mem_cons_of_mem p hq)
+    have hp := hzip p (by simp)
+    have hfold :
+        edgePickFold edges retired nodeActive (p :: rest) (seen, rows, froms, tos) =
+          edgePickFold edges retired nodeActive rest
+            (edgePickStep edges retired nodeActive (seen, rows, froms, tos) p) :=
+      rfl
+    rw [hfold]
+    by_cases hskip : (listContains retired p.1.edgeId || seen.contains p.1.edgeId) = true
+    · have hstep :
+          edgePickStep edges retired nodeActive (seen, rows, froms, tos) p =
+            (seen, rows, froms, tos) := by
+        unfold edgePickStep
+        rw [hskip]
+      rw [hstep]
+      exact ih seen rows froms tos hrestZip hrows hinv
+    · have hskip' : (listContains retired p.1.edgeId || seen.contains p.1.edgeId) = false := by
+        cases hb : listContains retired p.1.edgeId || seen.contains p.1.edgeId <;> simp_all
+      by_cases hact : (nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId) = true
+      · have hstep :
+            edgePickStep edges retired nodeActive (seen, rows, froms, tos) p =
+              (p.1.edgeId :: seen, p.2 :: rows, pushListMap froms p.1.srcNodeId p.2,
+                pushListMap tos p.1.dstNodeId p.2) := by
+          unfold edgePickStep
+          rw [hskip', hact]
+        rw [hstep]
+        have hrows' : ∀ r ∈ p.2 :: rows, r < edges.length ∧ ∃ row, listGet? edges r = some row := by
+          intro r hr
+          cases hr with
+          | head =>
+            exact ⟨hp.1, p.1, hp.2⟩
+          | tail _ hr' =>
+            exact hrows r hr'
+        have hinv' : ∀ nid,
+            ((mapLookup (pushListMap froms p.1.srcNodeId p.2) nid).getD []).reverse =
+              (p.2 :: rows).filter fun off =>
+                match listGet? edges off with
+                | some row => row.srcNodeId == nid
+                | none => false := by
+          intro nid
+          by_cases hs : p.1.srcNodeId = nid
+          · have hpush := pushListMap_lookup_self froms nid p.2
+            have hold := hinv nid
+            simp [hs, hpush, hp.2]
+            rw [hold]
+          · have hne : nid ≠ p.1.srcNodeId := Ne.symm hs
+            have hpush := pushListMap_lookup_ne froms p.1.srcNodeId nid p.2 hne
+            have hbeq : (p.1.srcNodeId == nid) = false := beq_false_of_ne hs
+            simp [hpush, hp.2, hbeq]
+            exact hinv nid
+        exact ih _ _ _ _ hrestZip hrows' hinv'
+      · have hact' : (nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId) = false := by
+          cases hb : nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId <;> simp_all
+        have hstep :
+            edgePickStep edges retired nodeActive (seen, rows, froms, tos) p =
+              (p.1.edgeId :: seen, rows, froms, tos) := by
+          unfold edgePickStep
+          rw [hskip', hact']
+        rw [hstep]
+        exact ih _ rows froms tos hrestZip hrows hinv
+
+theorem edgePickFold_to_inv (edges : List EdgeRow) (retired : List EdgeId)
+    (nodeActive : NodeId → Bool) (xs : List (EdgeRow × Nat))
+    (seen : List EdgeId) (rows : List Nat)
+    (froms tos : List (NodeId × List Nat))
+    (hzip : ∀ p ∈ xs, p.2 < edges.length ∧ listGet? edges p.2 = some p.1)
+    (hrows : ∀ r ∈ rows, r < edges.length ∧ ∃ row, listGet? edges r = some row)
+    (hinv : ∀ nid, ((mapLookup tos nid).getD []).reverse =
+      rows.filter fun off =>
+        match listGet? edges off with
+        | some row => row.dstNodeId == nid
+        | none => false) :
+    ∀ nid,
+      ((mapLookup (edgePickFold edges retired nodeActive xs (seen, rows, froms, tos)).2.2.2 nid).getD
+          []).reverse =
+        (edgePickFold edges retired nodeActive xs (seen, rows, froms, tos)).2.1.filter fun off =>
+          match listGet? edges off with
+          | some row => row.dstNodeId == nid
+          | none => false := by
+  induction xs generalizing seen rows froms tos with
+  | nil =>
+    intro nid
+    simpa [edgePickFold] using hinv nid
+  | cons p rest ih =>
+    have hrestZip : ∀ q ∈ rest, q.2 < edges.length ∧ listGet? edges q.2 = some q.1 :=
+      fun q hq => hzip q (List.mem_cons_of_mem p hq)
+    have hp := hzip p (by simp)
+    have hfold :
+        edgePickFold edges retired nodeActive (p :: rest) (seen, rows, froms, tos) =
+          edgePickFold edges retired nodeActive rest
+            (edgePickStep edges retired nodeActive (seen, rows, froms, tos) p) :=
+      rfl
+    rw [hfold]
+    by_cases hskip : (listContains retired p.1.edgeId || seen.contains p.1.edgeId) = true
+    · have hstep :
+          edgePickStep edges retired nodeActive (seen, rows, froms, tos) p =
+            (seen, rows, froms, tos) := by
+        unfold edgePickStep
+        rw [hskip]
+      rw [hstep]
+      exact ih seen rows froms tos hrestZip hrows hinv
+    · have hskip' : (listContains retired p.1.edgeId || seen.contains p.1.edgeId) = false := by
+        cases hb : listContains retired p.1.edgeId || seen.contains p.1.edgeId <;> simp_all
+      by_cases hact : (nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId) = true
+      · have hstep :
+            edgePickStep edges retired nodeActive (seen, rows, froms, tos) p =
+              (p.1.edgeId :: seen, p.2 :: rows, pushListMap froms p.1.srcNodeId p.2,
+                pushListMap tos p.1.dstNodeId p.2) := by
+          unfold edgePickStep
+          rw [hskip', hact]
+        rw [hstep]
+        have hrows' : ∀ r ∈ p.2 :: rows, r < edges.length ∧ ∃ row, listGet? edges r = some row := by
+          intro r hr
+          cases hr with
+          | head =>
+            exact ⟨hp.1, p.1, hp.2⟩
+          | tail _ hr' =>
+            exact hrows r hr'
+        have hinv' : ∀ nid,
+            ((mapLookup (pushListMap tos p.1.dstNodeId p.2) nid).getD []).reverse =
+              (p.2 :: rows).filter fun off =>
+                match listGet? edges off with
+                | some row => row.dstNodeId == nid
+                | none => false := by
+          intro nid
+          by_cases hs : p.1.dstNodeId = nid
+          · have hpush := pushListMap_lookup_self tos nid p.2
+            have hold := hinv nid
+            simp [hs, hpush, hp.2]
+            rw [hold]
+          · have hne : nid ≠ p.1.dstNodeId := Ne.symm hs
+            have hpush := pushListMap_lookup_ne tos p.1.dstNodeId nid p.2 hne
+            have hbeq : (p.1.dstNodeId == nid) = false := beq_false_of_ne hs
+            simp [hpush, hp.2, hbeq]
+            exact hinv nid
+        exact ih _ _ _ _ hrestZip hrows' hinv'
+      · have hact' : (nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId) = false := by
+          cases hb : nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId <;> simp_all
+        have hstep :
+            edgePickStep edges retired nodeActive (seen, rows, froms, tos) p =
+              (p.1.edgeId :: seen, rows, froms, tos) := by
+          unfold edgePickStep
+          rw [hskip', hact']
+        rw [hstep]
+        exact ih _ rows froms tos hrestZip hrows hinv
+
+theorem rebuild_edgesFrom_represent (s : RecState) :
+    EdgesFromRepresent (rebuildIndex s) s := by
+  intro nid
+  let retired :=
+    s.edges.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.edgeId else acc) []
+  let nodeExists := s.nodes.foldl (fun acc row => setInsert acc row.nodeId) []
+  let retiredNodes :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  let nodeActive := fun nid => listContains nodeExists nid && !listContains retiredNodes nid
+  have hzip : ∀ p ∈ s.edges.zipIdx.reverse,
+      p.2 < s.edges.length ∧ listGet? s.edges p.2 = some p.1 := by
+    intro p hp
+    have hp' : p ∈ s.edges.zipIdx := (List.reverse_perm s.edges.zipIdx).mem_iff.mp hp
+    have h := List.mem_zipIdx hp'
+    have hi : p.2 < s.edges.length := by simpa using h.2.1
+    have hrow : s.edges[p.2] = p.1 := by simpa using h.2.2.symm
+    have hget : listGet? s.edges p.2 = some s.edges[p.2] := List.getElem?_eq_getElem hi
+    exact ⟨hi, by simp [hget, hrow]⟩
+  have hinv0 : ∀ nid, ((mapLookup ([] : List (NodeId × List Nat)) nid).getD []).reverse =
+      ([] : List Nat).filter fun off =>
+        match listGet? s.edges off with
+        | some row => row.srcNodeId == nid
+        | none => false := by
+    intro nid
+    simp [mapLookup]
+  have hfold := edgePickFold_from_inv s.edges retired nodeActive s.edges.zipIdx.reverse [] [] [] []
+    hzip (by intro r hr; simp at hr) hinv0 nid
+  have hrows := rebuild_activeEdge_rows_canonical s
+  have hmap : (rebuildIndex s).edgesFrom =
+      (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.1.map
+        fun p => (p.1, p.2.reverse) := by
+    simp [rebuildIndex, edgePickFold, edgePickStep, retired, nodeExists, retiredNodes, nodeActive]
+  have hlook := mapLookup_map_reverse
+    (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.1 nid
+  have hrowsFold :
+      (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.1 =
+        activeEdgeRows s.nodes s.edges := by
+    have hre : (rebuildIndex s).activeEdges.rows =
+        (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.1 := by
+      simp [rebuildIndex, LiveSlots.reindex, edgePickFold, edgePickStep, retired, nodeExists,
+        retiredNodes, nodeActive]
+    simpa [hre] using hrows
+  rw [hmap]
+  cases hl : mapLookup
+      ((edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.1.map
+        fun p => (p.1, p.2.reverse)) nid with
+  | none =>
+    have hnone :
+        mapLookup
+            (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.1
+            nid =
+          none := by
+      simpa [hlook] using hl
+    have hrev := hfold
+    simp [hnone] at hrev
+    have hempty :
+        (activeEdgeRows s.nodes s.edges).filter (fun off =>
+            match listGet? s.edges off with
+            | some row => row.srcNodeId == nid
+            | none => false) = [] := by
+      apply List.filter_eq_nil_iff.mpr
+      intro off hoff
+      have := hrev off (by simpa [hrowsFold] using hoff)
+      simp [this]
+    simp [edgeFromRows, hempty]
+  | some xs =>
+    have hsome :
+        mapLookup
+            (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.1
+            nid =
+          some xs.reverse := by
+      have := hlook
+      simp [hl] at this
+      cases hm : mapLookup
+          (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.1
+          nid with
+      | none =>
+        simp [hm] at this
+      | some ys =>
+        simp [hm] at this
+        simp [this]
+    have hrev := hfold
+    simp [hsome] at hrev
+    have hfilter :
+        (activeEdgeRows s.nodes s.edges).filter (fun off =>
+            match listGet? s.edges off with
+            | some row => row.srcNodeId == nid
+            | none => false) = xs := by
+      simpa [hrowsFold] using Eq.symm hrev
+    simp [edgeFromRows, hfilter]
+
+theorem rebuild_edgesTo_represent (s : RecState) :
+    EdgesToRepresent (rebuildIndex s) s := by
+  intro nid
+  let retired :=
+    s.edges.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.edgeId else acc) []
+  let nodeExists := s.nodes.foldl (fun acc row => setInsert acc row.nodeId) []
+  let retiredNodes :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  let nodeActive := fun nid => listContains nodeExists nid && !listContains retiredNodes nid
+  have hzip : ∀ p ∈ s.edges.zipIdx.reverse,
+      p.2 < s.edges.length ∧ listGet? s.edges p.2 = some p.1 := by
+    intro p hp
+    have hp' : p ∈ s.edges.zipIdx := (List.reverse_perm s.edges.zipIdx).mem_iff.mp hp
+    have h := List.mem_zipIdx hp'
+    have hi : p.2 < s.edges.length := by simpa using h.2.1
+    have hrow : s.edges[p.2] = p.1 := by simpa using h.2.2.symm
+    have hget : listGet? s.edges p.2 = some s.edges[p.2] := List.getElem?_eq_getElem hi
+    exact ⟨hi, by simp [hget, hrow]⟩
+  have hinv0 : ∀ nid, ((mapLookup ([] : List (NodeId × List Nat)) nid).getD []).reverse =
+      ([] : List Nat).filter fun off =>
+        match listGet? s.edges off with
+        | some row => row.dstNodeId == nid
+        | none => false := by
+    intro nid
+    simp [mapLookup]
+  have hfold := edgePickFold_to_inv s.edges retired nodeActive s.edges.zipIdx.reverse [] [] [] []
+    hzip (by intro r hr; simp at hr) hinv0 nid
+  have hrows := rebuild_activeEdge_rows_canonical s
+  have hmap : (rebuildIndex s).edgesTo =
+      (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.2.map
+        fun p => (p.1, p.2.reverse) := by
+    simp [rebuildIndex, edgePickFold, edgePickStep, retired, nodeExists, retiredNodes, nodeActive]
+  have hlook := mapLookup_map_reverse
+    (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.2 nid
+  have hrowsFold :
+      (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.1 =
+        activeEdgeRows s.nodes s.edges := by
+    have hre : (rebuildIndex s).activeEdges.rows =
+        (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.1 := by
+      simp [rebuildIndex, LiveSlots.reindex, edgePickFold, edgePickStep, retired, nodeExists,
+        retiredNodes, nodeActive]
+    simpa [hre] using hrows
+  rw [hmap]
+  cases hl : mapLookup
+      ((edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.2.map
+        fun p => (p.1, p.2.reverse)) nid with
+  | none =>
+    have hnone :
+        mapLookup
+            (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.2
+            nid =
+          none := by
+      simpa [hlook] using hl
+    have hrev := hfold
+    simp [hnone] at hrev
+    have hempty :
+        (activeEdgeRows s.nodes s.edges).filter (fun off =>
+            match listGet? s.edges off with
+            | some row => row.dstNodeId == nid
+            | none => false) = [] := by
+      apply List.filter_eq_nil_iff.mpr
+      intro off hoff
+      have := hrev off (by simpa [hrowsFold] using hoff)
+      simp [this]
+    simp [edgeToRows, hempty]
+  | some xs =>
+    have hsome :
+        mapLookup
+            (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.2
+            nid =
+          some xs.reverse := by
+      have := hlook
+      simp [hl] at this
+      cases hm : mapLookup
+          (edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])).2.2.2
+          nid with
+      | none =>
+        simp [hm] at this
+      | some ys =>
+        simp [hm] at this
+        simp [this]
+    have hrev := hfold
+    simp [hsome] at hrev
+    have hfilter :
+        (activeEdgeRows s.nodes s.edges).filter (fun off =>
+            match listGet? s.edges off with
+            | some row => row.dstNodeId == nid
+            | none => false) = xs := by
+      simpa [hrowsFold] using Eq.symm hrev
+    simp [edgeToRows, hfilter]
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
