@@ -333,6 +333,93 @@ fn assert_core_sha256() {
     assert_eq!(hash, CORE_SHA256);
 }
 
+fn revised_lean_files() -> Vec<PathBuf> {
+    let dir = repo_root().join("tests/lean/revised");
+    let mut files = Vec::new();
+    let entries = fs::read_dir(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    for entry in entries {
+        let path = entry.unwrap_or_else(|e| panic!("{e:?}")).path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.ends_with(".lean") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    assert!(!files.is_empty());
+    files
+}
+
+fn assert_forbidden_in(source: &str) {
+    for token in FORBIDDEN {
+        assert!(
+            !source
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w == token),
+            "forbidden token {token}"
+        );
+    }
+}
+
+fn compile_revised_file(dir: &Path, src: &Path) {
+    let name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_else(|| panic!("revised file name"));
+    let text = fs::read_to_string(src).unwrap_or_else(|e| panic!("{e:?}"));
+    fs::write(dir.join(name), text).unwrap_or_else(|e| panic!("{e:?}"));
+    let stem = name.trim_end_matches(".lean");
+    let output = Command::new("lean")
+        .env("LEAN_PATH", dir)
+        .arg("--root")
+        .arg(dir)
+        .arg("-o")
+        .arg(dir.join(format!("{stem}.olean")))
+        .arg(dir.join(name))
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.is_empty() && stderr.is_empty(),
+        "{stdout}{stderr}"
+    );
+}
+
+fn module_axiom_source(module: &str) -> String {
+    format!(
+        "import Lean\nimport {module}\nopen Lean Elab Command\nrun_cmd do\n  let env ← getEnv\n  let some idx := env.getModuleIdx? `{module} | throwError \"missing module\"\n  let names := env.constants.fold (init := (#[] : Array Name)) fun acc name _ =>\n    if env.getModuleIdxFor? name == some idx then acc.push name else acc\n  for name in names do\n    let some info := env.find? name | throwError \"missing declaration\"\n    match info with\n    | .axiomInfo _ => throwError \"module declares an axiom\"\n    | _ => pure ()\n    let axs ← collectAxioms name\n    for a in axs do\n      unless a == `propext || a == `Classical.choice || a == `Quot.sound do\n        throwError \"nonstandard axiom\"\n"
+    )
+}
+
+fn assert_module_axioms(dir: &Path, module: &str) {
+    let check = dir.join("Check.lean");
+    fs::write(&check, module_axiom_source(module)).unwrap_or_else(|e| panic!("{e:?}"));
+    let output = Command::new("lean")
+        .env("LEAN_PATH", dir)
+        .arg("--root")
+        .arg(dir)
+        .arg(&check)
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.is_empty() && stderr.is_empty(),
+        "{stdout}{stderr}"
+    );
+}
+
+fn assert_revised_axioms(dir: &Path) {
+    for src in revised_lean_files() {
+        let text = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_forbidden_in(&text);
+        compile_revised_file(dir, &src);
+        let file_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let module = file_name.trim_end_matches(".lean");
+        assert_module_axioms(dir, module);
+    }
+}
+
 #[test]
 fn lean_toolchain_and_axioms() {
     assert_lean_version();
@@ -363,6 +450,7 @@ fn lean_toolchain_and_axioms() {
         "CompiledReplay",
         &theorem_names(SOURCES[9]),
     );
+    assert_revised_axioms(&dir);
 }
 
 #[test]
