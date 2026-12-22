@@ -425,15 +425,23 @@ fn chrono_from_wire<T>(mut rows: Vec<T>) -> Vec<T> {
     rows
 }
 
+fn consecutive_event_ids(events: &[crate::model::EventRow]) -> bool {
+    events
+        .iter()
+        .enumerate()
+        .all(|(i, event)| event.event_id == i as u64 + 1)
+}
+
 pub fn decode_graph_state(bs: &[u8]) -> Option<GraphState> {
     let (events, r1) = decode_list(bs, decode_event_row)?;
     let (vocab, r2) = decode_list(r1, decode_vocab_row)?;
     let (nodes, r3) = decode_list(r2, decode_node_row)?;
     let (edges, r4) = decode_list(r3, decode_edge_row)?;
     let (claims, r5) = decode_list(r4, decode_claim_row)?;
-    if r5.is_empty() {
+    let events = chrono_from_wire(events);
+    if r5.is_empty() && consecutive_event_ids(&events) {
         Some(GraphState::assemble(
-            chrono_from_wire(events),
+            events,
             crate::index::vocab_chrono(vocab),
             chrono_from_wire(nodes),
             chrono_from_wire(edges),

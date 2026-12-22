@@ -510,13 +510,21 @@ pub fn encode_graph_state(s: &GraphState) -> Vec<u8> {
     out
 }
 
+fn consecutive_event_ids(events: &[EventRow]) -> bool {
+    let n = events.len() as u64;
+    events
+        .iter()
+        .enumerate()
+        .all(|(i, event)| event.event_id == n - i as u64)
+}
+
 pub fn decode_graph_state(bs: &[u8]) -> Option<GraphState> {
     let (events, r1) = decode_list(bs, decode_event_row)?;
     let (vocab, r2) = decode_list(r1, decode_vocab_row)?;
     let (nodes, r3) = decode_list(r2, decode_node_row)?;
     let (edges, r4) = decode_list(r3, decode_edge_row)?;
     let (claims, r5) = decode_list(r4, decode_claim_row)?;
-    if r5.is_empty() {
+    if r5.is_empty() && consecutive_event_ids(&events) {
         Some(GraphState {
             events,
             vocab,

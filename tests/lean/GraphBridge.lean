@@ -1276,12 +1276,21 @@ theorem op_codec_rejects_malformed :
       omega
     exact (List.ne_nil_of_length_pos hpos) hp.1
 
+def eventIdsFromNewest : Nat → List EventRow → Bool
+  | _, [] => true
+  | 0, _ :: _ => false
+  | n + 1, e :: rest => (e.eventId == n + 1) && eventIdsFromNewest n rest
+
+def consecutiveEventIds (events : List EventRow) : Bool :=
+  eventIdsFromNewest events.length events
+
 def graphStateFits (s : GraphState) : Bool :=
-  listFits eventRowFits s.events &&
-    listFits vocabRowFits s.vocab &&
-      listFits nodeRowFits s.nodes &&
-        listFits edgeRowFits s.edges &&
-          listFits claimRowFits s.claims
+  consecutiveEventIds s.events &&
+    listFits eventRowFits s.events &&
+      listFits vocabRowFits s.vocab &&
+        listFits nodeRowFits s.nodes &&
+          listFits edgeRowFits s.edges &&
+            listFits claimRowFits s.claims
 
 def encodeGraphState (s : GraphState) : Bytes :=
   encodeList encodeEventRow s.events ++
@@ -1306,17 +1315,53 @@ def decodeGraphState (bs : Bytes) : Option GraphState :=
           match decodeList decodeClaimRow r4 with
           | none => none
           | some (claims, r5) =>
-            if r5.isEmpty then
+            if r5.isEmpty && consecutiveEventIds events then
               some { events, vocab, nodes, edges, claims }
             else
               none
+
+theorem eventIdsFromNewest_succ (n : Nat) (e : EventRow) (rest : List EventRow) :
+    eventIdsFromNewest (n + 1) (e :: rest) =
+      ((e.eventId == n + 1) && eventIdsFromNewest n rest) :=
+  rfl
+
+theorem consecutiveEventIds_nil : consecutiveEventIds [] = true :=
+  rfl
+
+theorem consecutiveEventIds_cons (e : EventRow) (rest : List EventRow) :
+    consecutiveEventIds (e :: rest) =
+      ((e.eventId == rest.length + 1) && consecutiveEventIds rest) := by
+  simp [consecutiveEventIds, eventIdsFromNewest_succ]
+
+theorem consecutiveEventIds_cons_iff (e : EventRow) (rest : List EventRow) :
+    consecutiveEventIds (e :: rest) = true ↔
+      e.eventId = rest.length + 1 ∧ consecutiveEventIds rest = true := by
+  simp [consecutiveEventIds_cons, Bool.and_eq_true, beq_iff_eq]
+
+theorem consecutiveEventIds_lastEventId (s : GraphState)
+    (h : consecutiveEventIds s.events = true) :
+    s.lastEventId = s.events.length := by
+  cases he : s.events with
+  | nil =>
+    simp [GraphState.lastEventId, he]
+  | cons e rest =>
+    have hc : consecutiveEventIds (e :: rest) = true := by
+      simpa [he] using h
+    have hid := (consecutiveEventIds_cons_iff e rest).mp hc
+    simp [GraphState.lastEventId, he, hid.1]
+
+theorem consecutiveEventIds_prepend (s : GraphState) (ev : EventRow)
+    (h : consecutiveEventIds s.events = true)
+    (hid : ev.eventId = s.events.length + 1) :
+    consecutiveEventIds (ev :: s.events) = true := by
+  simp [consecutiveEventIds_cons, hid, h]
 
 theorem snapshot_codec_roundtrip (s : GraphState) (h : graphStateFits s = true) :
     decodeGraphState (encodeGraphState s) = some s := by
   simp [graphStateFits, Bool.and_eq_true] at h
   unfold decodeGraphState encodeGraphState
   simp [List.append_assoc]
-  rw [decodeList_encode encodeEventRow decodeEventRow eventRowFits s.events _ h.1.1.1.1
+  rw [decodeList_encode encodeEventRow decodeEventRow eventRowFits s.events _ h.1.1.1.1.2
     (fun x hx r => decodeEventRow_encode x hx r)]
   simp
   rw [decodeList_encode encodeVocabRow decodeVocabRow vocabRowFits s.vocab _ h.1.1.1.2
@@ -1331,7 +1376,7 @@ theorem snapshot_codec_roundtrip (s : GraphState) (h : graphStateFits s = true) 
   rw [← List.append_nil (encodeList encodeClaimRow s.claims)]
   rw [decodeList_encode encodeClaimRow decodeClaimRow claimRowFits s.claims [] h.2
     (fun x hx r => decodeClaimRow_encode x hx r)]
-  simp
+  simp [h.1.1.1.1.1]
 
 theorem decodeGraphState_sound (bs : Bytes) (s : GraphState)
     (h : decodeGraphState bs = some s) :
@@ -1368,10 +1413,10 @@ theorem decodeGraphState_sound (bs : Bytes) (s : GraphState)
             rcases pc with ⟨claims, r5⟩
             simp [hc] at h
             cases h
-            rename_i hempty hs
+            rename_i hok hs
             subst hs
-            have hnil : r5 = [] := by
-              simpa [List.isEmpty_iff] using hempty
+            have hnil : r5 = [] := hok.1
+            have hcons : consecutiveEventIds events = true := hok.2
             subst hnil
             have se := decodeList_sound encodeEventRow decodeEventRow eventRowFits bs events r1
               (fun b x r hx => decodeEventRow_sound b x r hx) he
@@ -1385,7 +1430,7 @@ theorem decodeGraphState_sound (bs : Bytes) (s : GraphState)
               (fun b x r hx => decodeClaimRow_sound b x r hx) hc
             refine ⟨?_, ?_⟩
             · simp [encodeGraphState, se.1, sv.1, sn.1, sg.1, sc.1, List.append_assoc]
-            · simp [graphStateFits, se.2, sv.2, sn.2, sg.2, sc.2]
+            · simp [graphStateFits, hcons, se.2, sv.2, sn.2, sg.2, sc.2]
 
 theorem decodeGraphState_encode_append (s : GraphState) (extra : Bytes)
     (h : graphStateFits s = true) :
@@ -1394,7 +1439,7 @@ theorem decodeGraphState_encode_append (s : GraphState) (extra : Bytes)
   simp [graphStateFits, Bool.and_eq_true] at h
   unfold decodeGraphState encodeGraphState
   simp [List.append_assoc]
-  rw [decodeList_encode encodeEventRow decodeEventRow eventRowFits s.events _ h.1.1.1.1
+  rw [decodeList_encode encodeEventRow decodeEventRow eventRowFits s.events _ h.1.1.1.1.2
     (fun x hx r => decodeEventRow_encode x hx r)]
   simp
   rw [decodeList_encode encodeVocabRow decodeVocabRow vocabRowFits s.vocab _ h.1.1.1.2
@@ -1408,6 +1453,7 @@ theorem decodeGraphState_encode_append (s : GraphState) (extra : Bytes)
   simp
   rw [decodeList_encode encodeClaimRow decodeClaimRow claimRowFits s.claims extra h.2
     (fun x hx r => decodeClaimRow_encode x hx r)]
+  simp [h.1.1.1.1.1]
 
 theorem snapshot_codec_rejects_malformed (s : GraphState) (h : graphStateFits s = true) :
     decodeGraphState [] = none ∧
@@ -1467,6 +1513,86 @@ def applyPayload (s : GraphState) (e : Event) : GraphState :=
 def projectGraphState (t0 : Int64) (events : List Event) : GraphState :=
   events.foldl applyPayload (implicitGenesis t0)
 
+theorem implicitGenesis_consecutive (t0 : Int64) :
+    consecutiveEventIds (implicitGenesis t0).events = true := by
+  simp [implicitGenesis, GraphState.init, consecutiveEventIds, eventIdsFromNewest]
+
+theorem step_preserves_consecutive (s s' : GraphState) (now : Timestamp) (op : WriteOp)
+    (eid : EventId) (hc : consecutiveEventIds s.events = true)
+    (h : step s now op = .ok (eid, s')) :
+    consecutiveEventIds s'.events = true := by
+  have hid := GraphStoreSpec.step_event_id_and_clock s s' now op eid h
+  have hlast := consecutiveEventIds_lastEventId s hc
+  have hev : (nextEvent s now).eventId = s.events.length + 1 := by
+    simp [nextEvent, hlast]
+  rw [hid.2]
+  exact consecutiveEventIds_prepend s (nextEvent s now) hc hev
+
+theorem applyPayload_preserves_consecutive (s : GraphState) (e : Event)
+    (h : consecutiveEventIds s.events = true) :
+    consecutiveEventIds (applyPayload s e).events = true := by
+  unfold applyPayload
+  cases hd : decodeGraphOp e.payload with
+  | none =>
+    simpa [hd] using h
+  | some op =>
+    cases hs : step s e.timestamp.toInt op with
+    | error err =>
+      simpa [hd, hs] using h
+    | ok p =>
+      rcases p with ⟨eid, s'⟩
+      simpa [hd, hs] using step_preserves_consecutive s s' e.timestamp.toInt op eid h hs
+
+theorem foldl_applyPayload_preserves_consecutive (s : GraphState) (events : List Event)
+    (h : consecutiveEventIds s.events = true) :
+    consecutiveEventIds (events.foldl applyPayload s).events = true := by
+  induction events generalizing s with
+  | nil =>
+    simpa using h
+  | cons e rest ih =>
+    simp [List.foldl]
+    exact ih (applyPayload s e) (applyPayload_preserves_consecutive s e h)
+
+theorem projectGraphState_consecutive (t0 : Int64) (events : List Event) :
+    consecutiveEventIds (projectGraphState t0 events).events = true :=
+  foldl_applyPayload_preserves_consecutive (implicitGenesis t0) events
+    (implicitGenesis_consecutive t0)
+
+theorem decodeGraphState_rejects_nonconsecutive (bs : Bytes) (s : GraphState)
+    (h : decodeGraphState bs = some s) :
+    consecutiveEventIds s.events = true := by
+  have hs := decodeGraphState_sound bs s h
+  simp [graphStateFits, Bool.and_eq_true] at hs
+  exact hs.2.1.1.1.1.1
+
+theorem snapshot_codec_rejects_nonconsecutive (s : GraphState)
+    (hlists :
+      listFits eventRowFits s.events = true ∧
+        listFits vocabRowFits s.vocab = true ∧
+          listFits nodeRowFits s.nodes = true ∧
+            listFits edgeRowFits s.edges = true ∧
+              listFits claimRowFits s.claims = true)
+    (hids : consecutiveEventIds s.events = false) :
+    decodeGraphState (encodeGraphState s) = none := by
+  unfold decodeGraphState encodeGraphState
+  simp [List.append_assoc]
+  rw [decodeList_encode encodeEventRow decodeEventRow eventRowFits s.events _ hlists.1
+    (fun x hx r => decodeEventRow_encode x hx r)]
+  simp
+  rw [decodeList_encode encodeVocabRow decodeVocabRow vocabRowFits s.vocab _ hlists.2.1
+    (fun x hx r => decodeVocabRow_encode x hx r)]
+  simp
+  rw [decodeList_encode encodeNodeRow decodeNodeRow nodeRowFits s.nodes _ hlists.2.2.1
+    (fun x hx r => decodeNodeRow_encode x hx r)]
+  simp
+  rw [decodeList_encode encodeEdgeRow decodeEdgeRow edgeRowFits s.edges _ hlists.2.2.2.1
+    (fun x hx r => decodeEdgeRow_encode x hx r)]
+  simp
+  rw [← List.append_nil (encodeList encodeClaimRow s.claims)]
+  rw [decodeList_encode encodeClaimRow decodeClaimRow claimRowFits s.claims [] hlists.2.2.2.2
+    (fun x hx r => decodeClaimRow_encode x hx r)]
+  simp [hids]
+
 def projectGraphQueries (s : GraphState) (now : Timestamp) :
     List Kind × List NodeRow × List EdgeRow × List ClaimRow :=
   (s.activeVocabulary, s.activeNodes, s.activeEdges, s.activeClaims now)
@@ -1482,6 +1608,21 @@ def replayCore (s : GraphState) : List TimedOp → GraphState
     match step s t.timestamp.toInt t.op with
     | .ok (_, s') => replayCore s' rest
     | .error _ => replayCore s rest
+
+theorem replayCore_preserves_consecutive (s : GraphState) (ops : List TimedOp)
+    (h : consecutiveEventIds s.events = true) :
+    consecutiveEventIds (replayCore s ops).events = true := by
+  induction ops generalizing s with
+  | nil =>
+    simpa [replayCore] using h
+  | cons t rest ih =>
+    cases hs : step s t.timestamp.toInt t.op with
+    | error err =>
+      simpa [replayCore, hs] using ih s h
+    | ok p =>
+      rcases p with ⟨eid, s'⟩
+      have hs' := step_preserves_consecutive s s' t.timestamp.toInt t.op eid h hs
+      simpa [replayCore, hs] using ih s' hs'
 
 def opsSucceed : GraphState → List TimedOp → Bool
   | _, [] => true

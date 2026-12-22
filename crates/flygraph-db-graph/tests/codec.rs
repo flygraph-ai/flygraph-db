@@ -177,3 +177,20 @@ fn graph_snapshot_codec_matches_oracle() {
         Some(genesis)
     );
 }
+
+#[test]
+fn graph_snapshot_codec_rejects_nonconsecutive_event_ids() {
+    let mut state = oracle_replay(
+        0,
+        &sample_ops()
+            .iter()
+            .enumerate()
+            .map(|(i, op)| ((i as i64) + 1, to_oracle(op)))
+            .collect::<Vec<_>>(),
+    );
+    assert!(oracle_decode_state(&oracle_encode_state(&state)).is_some());
+    state.events[0].event_id = state.events[0].event_id.saturating_add(1);
+    let gapped = oracle_encode_state(&state);
+    assert_eq!(decode_graph_state(&gapped), None);
+    assert_eq!(oracle_decode_state(&gapped), None);
+}
