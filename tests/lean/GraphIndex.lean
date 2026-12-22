@@ -18869,4 +18869,183 @@ theorem rebuilt_from_represents (s : RecState) (hreach : Reachable (toCore s))
     (rebuild_index_represents s hreach)
     (by simpa [rebuiltState_toCore] using hreach) h
 
+def checkErrToStore : CheckErr → StoreError
+  | .invariantViolation msg => .invariantViolation msg
+  | .claimConflict msg => .claimConflict msg
+  | .notFound msg => .notFound msg
+
+def CheckAgrees (c : Except CheckErr EventRow)
+    (st : Except StoreError (EventId × GraphState)) : Prop :=
+  match c, st with
+  | .ok ev, .ok (eid, _) => ev.eventId = eid
+  | .error e, .error e' => checkErrToStore e = e'
+  | _, _ => False
+
+theorem kindExistsQ_eq_core (s : RecState) (hrep : IndexRepresents s) (k : Kind) :
+    kindExistsQ s k = (toCore s).kindExists k := by
+  simpa [kindExistsQ] using (hrep.1 k).1
+
+theorem kindRetiredQ_eq_core (s : RecState) (hrep : IndexRepresents s) (k : Kind) :
+    kindRetiredQ s k = (toCore s).kindRetired k :=
+  (hrep.1 k).2
+
+theorem kindActiveQ_eq_core (s : RecState) (hrep : IndexRepresents s) (k : Kind) :
+    kindActiveQ s k = (toCore s).kindActive k := by
+  simp [kindActiveQ, GraphState.kindActive, kindExistsQ_eq_core s hrep k,
+    kindRetiredQ_eq_core s hrep k]
+
+theorem nodeExistsQ_eq_core (s : RecState) (hrep : IndexRepresents s) (nid : NodeId) :
+    nodeExistsQ s nid = (toCore s).nodeExists nid :=
+  hrep.2.2.2.1.1 nid
+
+theorem nodeRetiredQ_eq_core (s : RecState) (hrep : IndexRepresents s) (nid : NodeId) :
+    nodeRetiredQ s nid = (toCore s).nodeRetired nid :=
+  hrep.2.2.2.1.2.1 nid
+
+theorem edgeExistsQ_eq_core (s : RecState) (hrep : IndexRepresents s) (eid : EdgeId) :
+    edgeExistsQ s eid = (toCore s).edgeExists eid :=
+  hrep.2.2.2.1.2.2.1 eid
+
+theorem edgeRetiredQ_eq_core (s : RecState) (hrep : IndexRepresents s) (eid : EdgeId) :
+    edgeRetiredQ s eid = (toCore s).edgeRetired eid :=
+  hrep.2.2.2.1.2.2.2.1 eid
+
+theorem claimExistsQ_eq_core (s : RecState) (hrep : IndexRepresents s) (cid : ClaimId) :
+    claimExistsQ s cid = (toCore s).claimExists cid :=
+  hrep.2.2.2.2.1.1 cid
+
+theorem claimRetiredQ_eq_core (s : RecState) (hrep : IndexRepresents s) (cid : ClaimId) :
+    claimRetiredQ s cid = (toCore s).claimRetired cid :=
+  hrep.2.2.2.2.1.2.1 cid
+
+theorem claimLeaseQ_eq_core (s : RecState) (hrep : IndexRepresents s) (cid : ClaimId) :
+    claimLeaseQ s cid = (toCore s).claimLease cid := by
+  have h := hrep.2.2.2.2.1.2.2.1 cid
+  simpa [claimLeaseQ, claimLeaseRow] using h
+
+def edgeFirstOffset (edges : List EdgeRow) (eid : EdgeId) : Option Nat :=
+  (edges.zipIdx.find? fun p => p.1.edgeId == eid).map (·.2)
+
+def EdgeFirstRepresent (idx : GraphIndex) (edges : List EdgeRow) : Prop :=
+  ∀ eid, mapLookup idx.edgeFirst eid = edgeFirstOffset edges eid
+
+theorem zipIdx_get_claim_edge (edges : List EdgeRow) (p : EdgeRow × Nat)
+    (hp : p ∈ edges.zipIdx) :
+    listGet? edges p.2 = some p.1 := by
+  have h := List.mem_zipIdx hp
+  have hi : p.2 < edges.length := by simpa using h.2.1
+  have hrow : edges[p.2] = p.1 := by simpa using h.2.2.symm
+  have hget : listGet? edges p.2 = some edges[p.2] := List.getElem?_eq_getElem hi
+  simp [hget, hrow]
+
+theorem zipIdx_edge_mem (edges : List EdgeRow) (eid : EdgeId) :
+    (∃ p ∈ edges.zipIdx, p.1.edgeId = eid) ↔ ∃ e ∈ edges, e.edgeId = eid := by
+  constructor
+  · intro ⟨p, hp, hid⟩
+    have hget := zipIdx_get_claim_edge edges p hp
+    exact ⟨p.1, mem_of_listGet? edges p.2 p.1 hget, hid⟩
+  · intro ⟨e, he, hid⟩
+    rcases List.mem_iff_getElem.mp he with ⟨i, hi, hrow⟩
+    have hp : (e, i) ∈ edges.zipIdx := by
+      have hget : edges.zipIdx[i]? = some (edges[i], i) := by
+        simp [hi]
+      rw [hrow] at hget
+      exact List.mem_of_getElem? hget
+    exact ⟨(e, i), hp, hid⟩
+
+theorem edgeFirstOffset_row (edges : List EdgeRow) (eid : EdgeId) (i : Nat)
+    (h : edgeFirstOffset edges eid = some i) :
+    ∃ row, listGet? edges i = some row ∧ row.edgeId = eid := by
+  unfold edgeFirstOffset at h
+  cases hf : edges.zipIdx.find? fun p => p.1.edgeId == eid with
+  | none =>
+    simp [hf] at h
+  | some p =>
+    simp [hf] at h
+    subst h
+    have hp : p ∈ edges.zipIdx := List.mem_of_find?_eq_some hf
+    have hget := zipIdx_get_claim_edge edges p hp
+    have hid : p.1.edgeId = eid := by
+      have := List.find?_some hf
+      simpa using this
+    exact ⟨p.1, hget, hid⟩
+
+theorem edgeEndpointsQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) (hfirst : EdgeFirstRepresent s.index s.edges) (eid : EdgeId) :
+    edgeEndpointsQ s eid = (toCore s).edgeEndpoints eid := by
+  have himm := reachable_edge_endpoints s hreach
+  cases hf : mapLookup s.index.edgeFirst eid with
+  | none =>
+    have hnone : edgeFirstOffset s.edges eid = none := by
+      simpa [hfirst eid] using hf
+    have hfind : s.edges.find? (fun e => e.edgeId == eid) = none := by
+      apply List.find?_eq_none.mpr
+      intro e he
+      cases hb : e.edgeId == eid with
+      | false =>
+        simp [hb]
+      | true =>
+        have hid : e.edgeId = eid := by
+          simpa using hb
+        have : ∃ p ∈ s.edges.zipIdx, p.1.edgeId = eid :=
+          (zipIdx_edge_mem s.edges eid).mpr ⟨e, he, hid⟩
+        rcases this with ⟨p, hp, hidp⟩
+        have hany : (s.edges.zipIdx.find? fun q => q.1.edgeId == eid) ≠ none := by
+          intro hnone'
+          have := List.find?_eq_none.mp hnone' p hp
+          simp [hidp] at this
+        unfold edgeFirstOffset at hnone
+        cases hz : s.edges.zipIdx.find? fun q => q.1.edgeId == eid with
+        | none =>
+          exact (hany hz).elim
+        | some q =>
+          simp [hz] at hnone
+    have hcore : (toCore s).edges.find? (fun e => e.edgeId == eid) = none := by
+      apply List.find?_eq_none.mpr
+      intro e he
+      have he' : e ∈ s.edges := by
+        simpa [toCore] using List.mem_reverse.mp he
+      have := List.find?_eq_none.mp hfind e he'
+      simpa using this
+    simp [edgeEndpointsQ, hf, GraphState.edgeEndpoints, hcore]
+  | some i =>
+    have hoff : edgeFirstOffset s.edges eid = some i := by
+      simpa [hfirst eid] using hf
+    rcases edgeFirstOffset_row s.edges eid i hoff with ⟨row, hget, hid⟩
+    have hmem : row ∈ (toCore s).edges := by
+      have : row ∈ s.edges := mem_of_listGet? s.edges i row hget
+      simpa [toCore] using List.mem_reverse.mpr this
+    cases hc : (toCore s).edges.find? (fun e => e.edgeId == eid) with
+    | none =>
+      have := List.find?_eq_none.mp hc row hmem
+      simp [hid] at this
+    | some coreRow =>
+      have hcoreMem : coreRow ∈ (toCore s).edges := List.mem_of_find?_eq_some hc
+      have hcoreId : coreRow.edgeId = eid := by
+        have := List.find?_some hc
+        simpa using this
+      have hrowCore : row ∈ s.edges := mem_of_listGet? s.edges i row hget
+      have hcoreEdges : coreRow ∈ s.edges := by
+        simpa [toCore] using List.mem_reverse.mp hcoreMem
+      have hends := himm row hrowCore coreRow hcoreEdges (hid.trans hcoreId.symm)
+      simp [edgeEndpointsQ, hf, hget, GraphState.edgeEndpoints, hc, hends.1, hends.2]
+
+theorem edgeEndpointsMismatchQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) (hfirst : EdgeFirstRepresent s.index s.edges)
+    (eid : EdgeId) (src dst : NodeId) :
+    edgeEndpointsMismatchQ s eid src dst =
+      (toCore s).edgeEndpointsMismatch eid src dst := by
+  have h := edgeEndpointsQ_eq_core s hreach hrep hfirst eid
+  cases hq : edgeEndpointsQ s eid with
+  | none =>
+    have hc : (toCore s).edgeEndpoints eid = none := by
+      simpa [hq] using h.symm
+    simp [edgeEndpointsMismatchQ, GraphState.edgeEndpointsMismatch, hq, hc]
+  | some ends =>
+    have hc : (toCore s).edgeEndpoints eid = some ends := by
+      simpa [hq] using h.symm
+    cases ends with
+    | mk esrc edst =>
+      simp [edgeEndpointsMismatchQ, GraphState.edgeEndpointsMismatch, hq, hc]
+
 end GraphIndexSpec
