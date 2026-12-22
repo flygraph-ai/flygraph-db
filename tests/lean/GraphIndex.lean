@@ -16005,4 +16005,165 @@ theorem dropLeasesForNode_preserves (idx : GraphIndex) (claims : List ClaimRow)
     have hempty := leaseNodeRows_retire_self claims nr nid
     simp [hself, hempty]
 
+theorem dropActiveEdge_twice (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ off, idx.activeEdges.offset eid = some off → off < edges.length) :
+    dropActiveEdge (dropActiveEdge idx edges eid) edges eid =
+      dropActiveEdge idx edges eid := by
+  have hnone := dropActiveEdge_offset_self idx edges eid hwf hrowOk
+  exact dropActiveEdge_absent _ _ _ hnone
+
+theorem dropEdgeIds_slots (idx : GraphIndex) (edges : List EdgeRow) (ids : List EdgeId)
+    (expected : List Nat)
+    (hrep : RepresentsSlots idx.activeEdges (edgeSlotKey edges) expected)
+    (hvalid : ∀ r ∈ expected, r < edges.length) :
+    RepresentsSlots (ids.foldl (fun acc eid => dropActiveEdge acc edges eid) idx).activeEdges
+      (edgeSlotKey edges)
+      (expected.filter fun r =>
+        match edgeSlotKey edges r with
+        | some eid => !(ids.contains eid)
+        | none => true) := by
+  induction ids generalizing idx expected with
+  | nil =>
+    have hfilter :
+        (expected.filter fun r =>
+            match edgeSlotKey edges r with
+            | some eid => !(List.contains ([] : List EdgeId) eid)
+            | none => true) = expected := by
+      apply List.filter_eq_self.mpr
+      intro r _
+      cases edgeSlotKey edges r <;> simp
+    have hkeep : RepresentsSlots idx.activeEdges (edgeSlotKey edges)
+        (expected.filter fun r =>
+          match edgeSlotKey edges r with
+          | some eid => !(List.contains ([] : List EdgeId) eid)
+          | none => true) := by
+      rw [hfilter]
+      exact hrep
+    exact hkeep
+  | cons eid rest ih =>
+    have hdrop := dropActiveEdge_slots_of idx edges eid expected hrep hvalid
+    have hvalid' : ∀ r ∈ expected.filter (edgeIdPred edges eid), r < edges.length :=
+      fun r hr => hvalid r (List.mem_filter.mp hr).1
+    have hih := ih (dropActiveEdge idx edges eid) (expected.filter (edgeIdPred edges eid))
+      hdrop hvalid'
+    have hfilter :
+        ((expected.filter (edgeIdPred edges eid)).filter fun r =>
+            match edgeSlotKey edges r with
+            | some key => !(rest.contains key)
+            | none => true) =
+          expected.filter fun r =>
+            match edgeSlotKey edges r with
+            | some key => !((eid :: rest).contains key)
+            | none => true := by
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro r hr
+      have ⟨row, hget⟩ := expected_valid_get edges expected r hvalid hr
+      simp [edgeSlotKey, edgeIdPred, hget, List.contains_cons]
+      by_cases hid : row.edgeId = eid
+      · simp [hid]
+      · simp [hid]
+    rw [List.foldl_cons]
+    exact hfilter ▸ hih
+
+theorem expectedFrom_filter_edge (edges : List EdgeRow) (expected : List Nat) (eid : EdgeId)
+    (nid : NodeId) (hvalid : ∀ r ∈ expected, r < edges.length) :
+    expectedFrom edges (expected.filter (edgeIdPred edges eid)) nid =
+      (expectedFrom edges expected nid).filter (retainEdgeId edges eid) := by
+  simp [expectedFrom, List.filter_filter]
+  apply List.filter_congr
+  intro r hr
+  have ⟨row, hget⟩ := expected_valid_get edges expected r hvalid hr
+  simp [edgeIdPred, retainEdgeId, hget]
+  exact Bool.and_comm _ _
+
+theorem expectedTo_filter_edge (edges : List EdgeRow) (expected : List Nat) (eid : EdgeId)
+    (nid : NodeId) (hvalid : ∀ r ∈ expected, r < edges.length) :
+    expectedTo edges (expected.filter (edgeIdPred edges eid)) nid =
+      (expectedTo edges expected nid).filter (retainEdgeId edges eid) := by
+  simp [expectedTo, List.filter_filter]
+  apply List.filter_congr
+  intro r hr
+  have ⟨row, hget⟩ := expected_valid_get edges expected r hvalid hr
+  simp [edgeIdPred, retainEdgeId, hget]
+  exact Bool.and_comm _ _
+
+theorem dropEdgeIds_from (idx : GraphIndex) (edges : List EdgeRow) (ids : List EdgeId)
+    (expected : List Nat)
+    (hrep : RepresentsSlots idx.activeEdges (edgeSlotKey edges) expected)
+    (hvalid : ∀ r ∈ expected, r < edges.length)
+    (hfrom : ∀ n, (mapLookup idx.edgesFrom n).getD [] = expectedFrom edges expected n)
+    (himm : ∀ e1 ∈ edges, ∀ e2 ∈ edges, e1.edgeId = e2.edgeId →
+      e1.srcNodeId = e2.srcNodeId ∧ e1.dstNodeId = e2.dstNodeId) :
+    ∀ n, (mapLookup (ids.foldl (fun acc eid => dropActiveEdge acc edges eid) idx).edgesFrom n).getD
+        [] =
+      expectedFrom edges
+        (expected.filter fun r =>
+          match edgeSlotKey edges r with
+          | some eid => !(ids.contains eid)
+          | none => true)
+        n := by
+  induction ids generalizing idx expected with
+  | nil =>
+    intro n
+    have hfilter :
+        (expected.filter fun r =>
+            match edgeSlotKey edges r with
+            | some eid => !(List.contains ([] : List EdgeId) eid)
+            | none => true) = expected := by
+      apply List.filter_eq_self.mpr
+      intro r _
+      cases edgeSlotKey edges r <;> simp
+    have hkeep :
+        (mapLookup idx.edgesFrom n).getD [] =
+          expectedFrom edges
+            (expected.filter fun r =>
+              match edgeSlotKey edges r with
+              | some eid => !(List.contains ([] : List EdgeId) eid)
+              | none => true)
+            n := by
+      rw [hfilter]
+      exact hfrom n
+    exact hkeep
+  | cons eid rest ih =>
+    have hdropSlots := dropActiveEdge_slots_of idx edges eid expected hrep hvalid
+    have hvalid' : ∀ r ∈ expected.filter (edgeIdPred edges eid), r < edges.length :=
+      fun r hr => hvalid r (List.mem_filter.mp hr).1
+    have hfrom' : ∀ n,
+        (mapLookup (dropActiveEdge idx edges eid).edgesFrom n).getD [] =
+          expectedFrom edges (expected.filter (edgeIdPred edges eid)) n := by
+      intro n
+      have hdrop := dropActiveEdge_from_of idx edges eid expected n hrep hvalid hfrom himm
+      have hkeep : ∀ off ∈ expectedFrom edges expected n,
+          retainEdgeId edges eid off = edgeIdPred edges eid off := by
+        intro off hoff
+        have ⟨_, row, hget, _⟩ := expected_from_mem edges expected n off hoff
+        exact retain_eq_edgeIdPred edges eid off ⟨row, hget⟩
+      rw [hdrop, hfrom n, expectedFrom_filter_edge edges expected eid n hvalid]
+    have hih := ih (dropActiveEdge idx edges eid) (expected.filter (edgeIdPred edges eid))
+      hdropSlots hvalid' hfrom'
+    intro n
+    have hfilter :
+        ((expected.filter (edgeIdPred edges eid)).filter fun r =>
+            match edgeSlotKey edges r with
+            | some key => !(rest.contains key)
+            | none => true) =
+          expected.filter fun r =>
+            match edgeSlotKey edges r with
+            | some key => !((eid :: rest).contains key)
+            | none => true := by
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro r hr
+      have ⟨row, hget⟩ := expected_valid_get edges expected r hvalid hr
+      simp [edgeSlotKey, edgeIdPred, hget, List.contains_cons]
+      by_cases hid : row.edgeId = eid
+      · simp [hid]
+      · simp [hid]
+    rw [List.foldl_cons]
+    have := hih n
+    rw [hfilter] at this
+    exact this
+
 end GraphIndexSpec
