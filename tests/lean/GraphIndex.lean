@@ -19985,4 +19985,301 @@ theorem activeNodeQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
       · simp [hg, hid, ih]
       · simp [hg, hid, ih]
 
+theorem filterMap_add_vocab (rows : List VocabRow) (retired : Kind → Bool) :
+    (rows.filterMap fun v =>
+        if v.action == .add && !retired v.kind then some v.kind else none) =
+      (rows.filter fun v => v.action == .add && !retired v.kind).map (·.kind) := by
+  induction rows with
+  | nil =>
+    rfl
+  | cons v rest ih =>
+    rw [List.filterMap_cons, List.filter_cons]
+    by_cases ha : v.action = VocabAction.add
+    · by_cases hr : retired v.kind = true
+      · have hcond : (v.action == .add && !retired v.kind) = false := by
+          simp [ha, hr]
+        have hif :
+            (if v.action == .add && !retired v.kind then some v.kind else none) = none := by
+          simp [hcond]
+        rw [hif, hcond]
+        simpa using ih
+      · have hr' : retired v.kind = false := by
+          cases h : retired v.kind with
+          | true => exact (hr h).elim
+          | false => rfl
+        have hcond : (v.action == .add && !retired v.kind) = true := by
+          simp [ha, hr']
+        have hif :
+            (if v.action == .add && !retired v.kind then some v.kind else none) = some v.kind := by
+          simp [hcond]
+        rw [hif, hcond]
+        simpa using ih
+    · have hcond : (v.action == .add && !retired v.kind) = false := by
+        simp [ha]
+      have hif :
+          (if v.action == .add && !retired v.kind then some v.kind else none) = none := by
+        simp [hcond]
+      rw [hif, hcond]
+      simpa using ih
+
+theorem activeVocabularyQ_eq_core (s : RecState) (hrep : IndexRepresents s) :
+    activeVocabularyQ s = (toCore s).activeVocabulary := by
+  have hret : kindRetiredQ s = (toCore s).kindRetired := by
+    funext k
+    exact kindRetiredQ_eq_core s hrep k
+  have hmap := filterMap_add_vocab (vocabWire s.vocab) (toCore s).kindRetired
+  have hQ : activeVocabularyQ s =
+      ((vocabWire s.vocab).filter fun v =>
+          v.action == .add && !(toCore s).kindRetired v.kind).map (·.kind) := by
+    simpa [activeVocabularyQ, hret] using hmap
+  simpa [GraphState.activeVocabulary, toCore] using hQ
+
+theorem activeEdgeQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) (eid : EdgeId) :
+    activeEdgeQ s eid = (toCore s).edgeById eid := by
+  have hslots := hrep.2.1.2
+  have hlook := hslots.lookup eid
+  cases hoff : s.index.activeEdges.offset eid with
+  | none =>
+    have hfind :
+        findKeyOffset (edgeSlotKey s.edges) (activeEdgeRows s.nodes s.edges) eid = none := by
+      simpa [hlook] using hoff
+    have hQ : activeEdgeQ s eid = none := by
+      simp [activeEdgeQ, hoff]
+    rw [hQ]
+    refine Eq.symm ((edgeById_eq_none_iff (toCore s) eid).mpr ?_)
+    intro r hr hid
+    have hrList : r ∈ activeEdgeList s.nodes s.edges := by
+      have heq := activeEdgeList_eq_core s hreach
+      simpa [heq] using hr
+    have ⟨off, hget, hact⟩ := (activeEdgeList_mem s.nodes s.edges r).mp hrList
+    have hlt : off < s.edges.length := (List.getElem?_eq_some_iff.mp hget).1
+    have hmem : off ∈ activeEdgeRows s.nodes s.edges :=
+      (activeEdgeRows_mem s.nodes s.edges off).mpr ⟨hlt, hact⟩
+    have hkey : edgeSlotKey s.edges off = some eid := by
+      simp [edgeSlotKey, hget, hid]
+    exact (findKeyOffset_none_imp_absent (edgeSlotKey s.edges)
+      (activeEdgeRows s.nodes s.edges) eid hfind off hmem) hkey
+  | some i =>
+    have hfind :
+        findKeyOffset (edgeSlotKey s.edges) (activeEdgeRows s.nodes s.edges) eid = some i := by
+      simpa [hlook] using hoff
+    have ⟨hmem, hkey⟩ :=
+      findKeyOffset_mem (edgeSlotKey s.edges) (activeEdgeRows s.nodes s.edges) eid i hfind
+    have ⟨row, hget⟩ := activeEdgeRows_get s.nodes s.edges i hmem
+    have hid : row.edgeId = eid := by
+      simp [edgeSlotKey, hget] at hkey
+      exact hkey
+    have hQ : activeEdgeQ s eid = some row := by
+      simp [activeEdgeQ, hoff, hget]
+    have hact := ((activeEdgeRows_mem s.nodes s.edges i).mp hmem).2
+    have hinList : row ∈ activeEdgeList s.nodes s.edges :=
+      (activeEdgeList_mem s.nodes s.edges row).mpr ⟨i, hget, hact⟩
+    have hinCore : row ∈ (toCore s).activeEdges :=
+      (activeEdgeList_mem_core s row).mp hinList
+    have hcore : (toCore s).edgeById eid = some row :=
+      (edgeById_exact (toCore s) eid row).mpr ⟨hinCore, hid⟩
+    simp [hQ, hcore]
+
+theorem range_filterMap_get_claims (claims : List ClaimRow) :
+    (List.range claims.length).filterMap (fun i => listGet? claims i) = claims := by
+  induction claims with
+  | nil =>
+    simp
+  | cons x xs ih =>
+    have hlen : (x :: xs).length = xs.length + 1 := rfl
+    rw [hlen, List.range_succ_eq_map]
+    simp [listGet?, List.filterMap_cons]
+    have hmap : List.filterMap ((fun i => (x :: xs)[i]?) ∘ Nat.succ) (List.range xs.length) =
+        List.filterMap (fun i => xs[i]?) (List.range xs.length) := by
+      have : ((fun i => (x :: xs)[i]?) ∘ Nat.succ) = fun i => xs[i]? := by
+        funext i
+        simp [Function.comp, List.getElem?_cons_succ]
+      simp [this]
+    have ih' : List.filterMap (fun i => xs[i]?) (List.range xs.length) = xs := by
+      simpa [listGet?] using ih
+    simpa [hmap] using ih'
+
+def liveLeasePred (claims : List ClaimRow) (nr : NodeId → Bool) (c : ClaimRow) : Bool :=
+  c.kind == kLease && !claimRetiredIn claims c.claimId && !nr c.nodeId
+
+theorem leaseRowLive_eq_pred (claims : List ClaimRow) (nr : NodeId → Bool)
+    (i : Nat) (c : ClaimRow) (hget : listGet? claims i = some c) :
+    leaseRowLive claims nr i = liveLeasePred claims nr c := by
+  simp [leaseRowLive, liveLeasePred, hget]
+
+theorem filter_range_get_claims (claims : List ClaimRow) (p : ClaimRow → Bool) :
+    ((List.range claims.length).filter fun i =>
+        match listGet? claims i with
+        | some c => p c
+        | none => false).filterMap (fun i => listGet? claims i) =
+      claims.filter p := by
+  induction claims with
+  | nil =>
+    simp
+  | cons x xs ih =>
+    have hlen : (x :: xs).length = xs.length + 1 := rfl
+    rw [hlen, List.range_succ_eq_map]
+    have htailPred :
+        ∀ i,
+          (match listGet? (x :: xs) (i + 1) with
+            | some c => p c
+            | none => false) =
+            (match listGet? xs i with
+              | some c => p c
+              | none => false) := by
+      intro i
+      simp [listGet?]
+    have hmapFilter :
+        ((List.range xs.length).map Nat.succ).filter
+            (fun i =>
+              match listGet? (x :: xs) i with
+              | some c => p c
+              | none => false) =
+          ((List.range xs.length).filter fun i =>
+              match listGet? xs i with
+              | some c => p c
+              | none => false).map Nat.succ := by
+      rw [List.filter_map]
+      refine congrArg (List.map Nat.succ) ?_
+      apply List.filter_congr
+      intro i _
+      simpa [Function.comp] using htailPred i
+    have htailGet :
+        (((List.range xs.length).filter fun i =>
+              match listGet? xs i with
+              | some c => p c
+              | none => false).map Nat.succ).filterMap
+            (fun i => listGet? (x :: xs) i) =
+          xs.filter p := by
+      have hfun :
+          ((fun i => listGet? (x :: xs) i) ∘ Nat.succ) = fun i => listGet? xs i := by
+        funext i
+        simp [listGet?, Function.comp]
+      rw [List.filterMap_map, hfun]
+      exact ih
+    have hget0 : listGet? (x :: xs) 0 = some x := by
+      simp [listGet?]
+    by_cases hx : p x = true
+    · have h0 :
+          (match listGet? (x :: xs) 0 with
+            | some c => p c
+            | none => false) = true := by
+        simp [hget0, hx]
+      rw [List.filter_cons, h0]
+      simp [List.filterMap_cons, hget0, hx]
+      have htail' :
+          ((List.range xs.length).map Nat.succ).filter
+              (fun i =>
+                match listGet? (x :: xs) i with
+                | some c => p c
+                | none => false) =
+            ((List.range xs.length).filter fun i =>
+                match listGet? xs i with
+                | some c => p c
+                | none => false).map Nat.succ :=
+        hmapFilter
+      rw [htail']
+      exact htailGet
+    · have hx' : p x = false := by
+        cases h : p x with
+        | true => exact (hx h).elim
+        | false => rfl
+      have h0 :
+          (match listGet? (x :: xs) 0 with
+            | some c => p c
+            | none => false) = false := by
+        simp [hget0, hx']
+      rw [List.filter_cons, h0]
+      simp [List.filterMap_cons, hx']
+      have htail' :
+          ((List.range xs.length).map Nat.succ).filter
+              (fun i =>
+                match listGet? (x :: xs) i with
+                | some c => p c
+                | none => false) =
+            ((List.range xs.length).filter fun i =>
+                match listGet? xs i with
+                | some c => p c
+                | none => false).map Nat.succ :=
+        hmapFilter
+      rw [htail']
+      exact htailGet
+
+theorem filterMap_get_filter_live (claims : List ClaimRow) (nr : NodeId → Bool) :
+    ((List.range claims.length).filter (leaseRowLive claims nr)).filterMap
+        (fun i => listGet? claims i) =
+      claims.filter (liveLeasePred claims nr) := by
+  have hpred :
+      (fun i =>
+          match listGet? claims i with
+          | some c => liveLeasePred claims nr c
+          | none => false) =
+        leaseRowLive claims nr := by
+    funext i
+    cases hg : listGet? claims i with
+    | none =>
+      simp [leaseRowLive, hg]
+    | some c =>
+      simp [leaseRowLive_eq_pred claims nr i c hg, hg]
+  have := filter_range_get_claims claims (liveLeasePred claims nr)
+  simpa [hpred] using this
+
+theorem liveLeaseRows_filterMap (claims : List ClaimRow) (nr : NodeId → Bool) :
+    (liveLeaseRows claims nr).filterMap (fun i => listGet? claims i) =
+      claims.filter (liveLeasePred claims nr) := by
+  simpa [liveLeaseRows] using filterMap_get_filter_live claims nr
+
+theorem liveLeasesRevQ_eq_filter (s : RecState) (hrep : IndexRepresents s) :
+    liveLeasesRevQ s =
+      (s.claims.filter (liveLeasePred s.claims (toCore s).nodeRetired)).reverse := by
+  have hslots := hrep.2.2.2.2.1.2.2.2.2.1
+  have hlive : s.index.liveLeases.liveRows =
+      liveLeaseRows s.claims (toCore s).nodeRetired :=
+    hslots.1.liveRows
+  have hrev : s.index.liveLeases.liveRev =
+      (liveLeaseRows s.claims (toCore s).nodeRetired).reverse := by
+    simp [liveRev_eq_reverse_liveRows, hlive]
+  simp [liveLeasesRevQ, hrev, List.filterMap_reverse, liveLeaseRows_filterMap]
+
+theorem liveLeasePred_toCore (s : RecState) (c : ClaimRow) :
+    liveLeasePred s.claims (toCore s).nodeRetired c =
+      (c.kind == kLease && !(toCore s).claimRetired c.claimId &&
+        !(toCore s).nodeRetired c.nodeId) := by
+  simp [liveLeasePred, claimRetiredIn_toCore]
+
+theorem activeClaimsQ_eq_core (s : RecState) (hrep : IndexRepresents s) (now : Timestamp) :
+    activeClaimsQ s now = (toCore s).activeClaims now := by
+  have hclock : maxTs (lastRecordedAtRec s) now = maxTs (toCore s).lastRecordedAt now := by
+    simp [lastRecordedAt_toCore]
+  have hlive := liveLeasesRevQ_eq_filter s hrep
+  have hpred :
+      s.claims.filter (liveLeasePred s.claims (toCore s).nodeRetired) =
+        s.claims.filter fun c =>
+          c.kind == kLease && !(toCore s).claimRetired c.claimId &&
+            !(toCore s).nodeRetired c.nodeId := by
+    apply List.filter_congr
+    intro c _
+    exact liveLeasePred_toCore s c
+  have hleft : activeClaimsQ s now =
+      ((s.claims.filter fun c =>
+          c.kind == kLease && !(toCore s).claimRetired c.claimId &&
+            !(toCore s).nodeRetired c.nodeId).reverse.filter fun c =>
+        decide (maxTs (toCore s).lastRecordedAt now < c.expiresAt)) := by
+    simp [activeClaimsQ, hlive, hpred, hclock]
+  have hright : (toCore s).activeClaims now =
+      (s.claims.reverse.filter fun c =>
+        c.kind == kLease && !(toCore s).claimRetired c.claimId &&
+          !(toCore s).nodeRetired c.nodeId &&
+            decide (maxTs (toCore s).lastRecordedAt now < c.expiresAt)) := by
+    simp [GraphState.activeClaims, toCore]
+  rw [hleft, hright, ← List.filter_reverse, List.filter_filter]
+  apply List.filter_congr
+  intro c _
+  cases h1 : c.kind == kLease <;>
+    cases h2 : (toCore s).claimRetired c.claimId <;>
+      cases h3 : (toCore s).nodeRetired c.nodeId <;>
+        cases h4 : decide (maxTs (toCore s).lastRecordedAt now < c.expiresAt) <;>
+          simp [h1, h2, h3, h4]
+
 end GraphIndexSpec
