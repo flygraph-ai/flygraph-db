@@ -992,12 +992,110 @@ def vocabWire (vocab : List VocabRow) : List VocabRow :=
   let split := (vocab.findIdx? fun row => row.eventId != 1).getD vocab.length
   (vocab.drop split).reverse ++ vocab.take split
 
+def vocabIsGenesis (row : VocabRow) : Bool :=
+  row.eventId == 1
+
+theorem vocab_not_genesis_eq (row : VocabRow) :
+    (row.eventId != 1) = !vocabIsGenesis row := by
+  unfold vocabIsGenesis
+  cases h : row.eventId == 1 with
+  | false =>
+    have : ¬ row.eventId = 1 := by
+      intro heq
+      simp [heq] at h
+    simp [h, this]
+  | true =>
+    have : row.eventId = 1 := (beq_iff_eq).mp h
+    simp [h, this]
+
+theorem vocab_split_eq (vocab : List VocabRow) :
+    vocab.drop ((vocab.findIdx? fun row => row.eventId != 1).getD vocab.length) =
+        vocab.dropWhile vocabIsGenesis ∧
+      vocab.take ((vocab.findIdx? fun row => row.eventId != 1).getD vocab.length) =
+        vocab.takeWhile vocabIsGenesis := by
+  induction vocab with
+  | nil =>
+    simp
+  | cons a t ih =>
+    cases h : vocabIsGenesis a with
+    | false =>
+      have hne : (a.eventId != 1) = true := by
+        simp [vocab_not_genesis_eq, h]
+      simp [List.findIdx?_cons, List.dropWhile, List.takeWhile, h, hne]
+    | true =>
+      have hne : (a.eventId != 1) = false := by
+        simp [vocab_not_genesis_eq, h]
+      cases hf : t.findIdx? (fun r => r.eventId != 1) with
+      | none =>
+        simpa [List.findIdx?_cons, List.dropWhile, List.takeWhile, h, hne, hf] using ih
+      | some i =>
+        simpa [List.findIdx?_cons, List.dropWhile, List.takeWhile, h, hne, hf] using ih
+
+theorem vocab_while_append_last (vocab : List VocabRow) (row : VocabRow)
+    (h : vocabIsGenesis row = false) :
+    (vocab ++ [row]).dropWhile vocabIsGenesis = vocab.dropWhile vocabIsGenesis ++ [row] ∧
+      (vocab ++ [row]).takeWhile vocabIsGenesis = vocab.takeWhile vocabIsGenesis := by
+  induction vocab with
+  | nil =>
+    simp [List.dropWhile, List.takeWhile, h]
+  | cons a t ih =>
+    cases ha : vocabIsGenesis a with
+    | false =>
+      simp [List.dropWhile, List.takeWhile, ha]
+    | true =>
+      simpa [List.dropWhile, List.takeWhile, ha] using ih
+
+theorem vocabWire_eq_while (vocab : List VocabRow) :
+    vocabWire vocab =
+      (vocab.dropWhile vocabIsGenesis).reverse ++ vocab.takeWhile vocabIsGenesis := by
+  unfold vocabWire
+  simp only [(vocab_split_eq vocab).1, (vocab_split_eq vocab).2]
+
+theorem vocabWire_append (vocab : List VocabRow) (row : VocabRow)
+    (h : vocabIsGenesis row = false) :
+    vocabWire (vocab ++ [row]) = row :: vocabWire vocab := by
+  rw [vocabWire_eq_while, vocabWire_eq_while, (vocab_while_append_last vocab row h).1,
+    (vocab_while_append_last vocab row h).2, List.reverse_append, List.reverse_singleton,
+    List.singleton_append]
+  simp
+
+theorem reverse_append_row {α : Type} (xs : List α) (row : α) :
+    (xs ++ [row]).reverse = row :: xs.reverse := by
+  simp [List.reverse_append]
+
 def toCore (s : RecState) : GraphState :=
   { events := s.events.reverse
     vocab := vocabWire s.vocab
     nodes := s.nodes.reverse
     edges := s.edges.reverse
     claims := s.claims.reverse }
+
+theorem toCore_push_event (s : RecState) (ev : EventRow) :
+    toCore { s with events := s.events ++ [ev] } =
+      { toCore s with events := ev :: (toCore s).events } := by
+  simp [toCore, reverse_append_row]
+
+theorem toCore_push_vocab (s : RecState) (row : VocabRow) (h : row.eventId ≠ 1) :
+    toCore { s with vocab := s.vocab ++ [row] } =
+      { toCore s with vocab := row :: (toCore s).vocab } := by
+  have hg : vocabIsGenesis row = false := by
+    simp [vocabIsGenesis, h]
+  simp [toCore, vocabWire_append s.vocab row hg]
+
+theorem toCore_push_node (s : RecState) (row : NodeRow) :
+    toCore { s with nodes := s.nodes ++ [row] } =
+      { toCore s with nodes := row :: (toCore s).nodes } := by
+  simp [toCore, reverse_append_row]
+
+theorem toCore_push_edge (s : RecState) (row : EdgeRow) :
+    toCore { s with edges := s.edges ++ [row] } =
+      { toCore s with edges := row :: (toCore s).edges } := by
+  simp [toCore, reverse_append_row]
+
+theorem toCore_push_claim (s : RecState) (row : ClaimRow) :
+    toCore { s with claims := s.claims ++ [row] } =
+      { toCore s with claims := row :: (toCore s).claims } := by
+  simp [toCore, reverse_append_row]
 
 def genesisRec (t0 : Timestamp) : RecState :=
   { events := [{ eventId := 1, recordedAt := t0 }]
