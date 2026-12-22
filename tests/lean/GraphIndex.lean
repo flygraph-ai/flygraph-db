@@ -1212,17 +1212,55 @@ def bumpActiveNode (idx : GraphIndex) (nodes : List NodeRow) (i : Nat) : GraphIn
       activeNodes
       activeNodesById := mapInsert idx.activeNodesById row.nodeId (kept ++ [i]) }
 
-def retireNodeIndex (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
-    (claims : List ClaimRow) (nid : NodeId) : GraphIndex :=
-  let retiredNodes := setInsert idx.retiredNodes nid
-  let rows := (mapLookup idx.activeNodesById nid).getD []
-  let activeNodes :=
-    (rows.foldl
-        (fun slots i =>
-          match nodeSlotKey nodes i with
-          | some key => slots.tombstone key
-          | none => slots)
-        idx.activeNodes).compact (nodeSlotKey nodes)
+def retainEdgeId (edges : List EdgeRow) (edgeId : EdgeId) (item : Nat) : Bool :=
+  match listGet? edges item with
+  | some r => r.edgeId != edgeId
+  | none => true
+
+def retainClaimId (claims : List ClaimRow) (claimId : ClaimId) (item : Nat) : Bool :=
+  match listGet? claims item with
+  | some r => r.claimId != claimId
+  | none => true
+
+def dropActiveEdge (idx : GraphIndex) (edges : List EdgeRow) (edgeId : EdgeId) : GraphIndex :=
+  match idx.activeEdges.offset edgeId with
+  | none => idx
+  | some off =>
+    match listGet? edges off with
+    | none => idx
+    | some row =>
+      let activeEdges := (idx.activeEdges.tombstone edgeId).compact (edgeSlotKey edges)
+      let edgesFrom :=
+        match mapLookup idx.edgesFrom row.srcNodeId with
+        | none => idx.edgesFrom
+        | some xs => mapInsert idx.edgesFrom row.srcNodeId (xs.filter (retainEdgeId edges edgeId))
+      let edgesTo :=
+        match mapLookup idx.edgesTo row.dstNodeId with
+        | none => idx.edgesTo
+        | some xs => mapInsert idx.edgesTo row.dstNodeId (xs.filter (retainEdgeId edges edgeId))
+      { idx with activeEdges, edgesFrom, edgesTo }
+
+def touchingEdgeIds (idx : GraphIndex) (edges : List EdgeRow) (nid : NodeId) : List EdgeId :=
+  let fromIds :=
+    ((mapLookup idx.edgesFrom nid).getD []).filterMap fun i =>
+      match listGet? edges i with
+      | some row => some row.edgeId
+      | none => none
+  let toIds :=
+    ((mapLookup idx.edgesTo nid).getD []).filterMap fun i =>
+      match listGet? edges i with
+      | some row => some row.edgeId
+      | none => none
+  (fromIds ++ toIds).foldl (fun acc eid => setInsert acc eid) []
+
+def dropEdgesTouching (idx : GraphIndex) (edges : List EdgeRow) (nid : NodeId) : GraphIndex :=
+  (touchingEdgeIds idx edges nid).foldl (fun acc eid => dropActiveEdge acc edges eid) idx
+
+def dropEdgesTouchingOrder (idx : GraphIndex) (edges : List EdgeRow) (order : List EdgeId) :
+    GraphIndex :=
+  order.foldl (fun acc eid => dropActiveEdge acc edges eid) idx
+
+def dropLeasesForNode (idx : GraphIndex) (claims : List ClaimRow) (nid : NodeId) : GraphIndex :=
   let leaseRows := (mapLookup idx.leasesByNode nid).getD []
   let liveLeases :=
     (leaseRows.foldl
@@ -1231,12 +1269,26 @@ def retireNodeIndex (idx : GraphIndex) (nodes : List NodeRow) (edges : List Edge
           | some row => slots.tombstone row.claimId
           | none => slots)
         idx.liveLeases).compact (leaseSlotKey claims)
-  { idx with
-    retiredNodes
-    activeNodes
-    activeNodesById := mapRemove idx.activeNodesById nid
-    liveLeases
-    leasesByNode := mapRemove idx.leasesByNode nid }
+  { idx with liveLeases, leasesByNode := mapRemove idx.leasesByNode nid }
+
+def retireNodeIndex (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (claims : List ClaimRow) (nid : NodeId) : GraphIndex :=
+  let retiredNodes := setInsert idx.retiredNodes nid
+  let rows := (mapLookup idx.activeNodesById nid).getD []
+  let afterNodes :=
+    { idx with
+      retiredNodes
+      activeNodes :=
+        rows.foldl
+          (fun slots i =>
+            match nodeSlotKey nodes i with
+            | some key => slots.tombstone key
+            | none => slots)
+          idx.activeNodes
+      activeNodesById := mapRemove idx.activeNodesById nid }
+  let afterLeases := dropLeasesForNode afterNodes claims nid
+  let afterEdges := dropEdgesTouching afterLeases edges nid
+  { afterEdges with activeNodes := afterEdges.activeNodes.compact (nodeSlotKey nodes) }
 
 def noteNode (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
     (claims : List ClaimRow) (i : Nat) : GraphIndex :=
@@ -1261,8 +1313,467 @@ def noteNode (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
     else
       bumpActiveNode idx nodes i
 
+def nodeActiveIdx (idx : GraphIndex) (nid : NodeId) : Bool :=
+  listContains idx.nodeExists nid && !listContains idx.retiredNodes nid
+
+def bumpActiveEdge (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) : GraphIndex :=
+  match listGet? edges i with
+  | none => idx
+  | some row =>
+    { idx with
+      activeEdges := (idx.activeEdges.insert row.edgeId i).compact (edgeSlotKey edges)
+      edgesFrom := pushListMap idx.edgesFrom row.srcNodeId i
+      edgesTo := pushListMap idx.edgesTo row.dstNodeId i }
+
+def noteEdge (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) : GraphIndex :=
+  match listGet? edges i with
+  | none => idx
+  | some row =>
+    let idx :=
+      { idx with
+        edgeExists := setInsert idx.edgeExists row.edgeId
+        edgeFirst :=
+          if mapLookup idx.edgeFirst row.edgeId = none then
+            mapInsert idx.edgeFirst row.edgeId i
+          else
+            idx.edgeFirst }
+    if row.kind == kRetired then
+      dropActiveEdge { idx with retiredEdges := setInsert idx.retiredEdges row.edgeId } edges
+        row.edgeId
+    else if listContains idx.retiredEdges row.edgeId then
+      idx
+    else if nodeActiveIdx idx row.srcNodeId && nodeActiveIdx idx row.dstNodeId then
+      bumpActiveEdge (dropActiveEdge idx edges row.edgeId) edges i
+    else
+      idx
+
+def leaseLiveIdx (idx : GraphIndex) (row : ClaimRow) : Bool :=
+  row.kind == kLease && !listContains idx.retiredClaims row.claimId &&
+    !listContains idx.retiredNodes row.nodeId
+
+def dropLiveLease (idx : GraphIndex) (claims : List ClaimRow) (claimId : ClaimId)
+    (nodeId : NodeId) : GraphIndex :=
+  let liveLeases := (idx.liveLeases.tombstone claimId).compact (leaseSlotKey claims)
+  let leasesByNode :=
+    match mapLookup idx.leasesByNode nodeId with
+    | none => idx.leasesByNode
+    | some xs => mapInsert idx.leasesByNode nodeId (xs.filter (retainClaimId claims claimId))
+  { idx with liveLeases, leasesByNode }
+
+def noteClaim (idx : GraphIndex) (claims : List ClaimRow) (i : Nat) : GraphIndex :=
+  match listGet? claims i with
+  | none => idx
+  | some row =>
+    let idx :=
+      { idx with
+        claimExists := setInsert idx.claimExists row.claimId
+        claimHistory := pushListMap idx.claimHistory row.nodeId i
+        claimLease :=
+          if row.kind == kLease then mapInsert idx.claimLease row.claimId i else idx.claimLease }
+    if row.kind == kRetired then
+      dropLiveLease { idx with retiredClaims := setInsert idx.retiredClaims row.claimId } claims
+        row.claimId row.nodeId
+    else if leaseLiveIdx idx row then
+      { idx with
+        liveLeases := (idx.liveLeases.insert row.claimId i).compact (leaseSlotKey claims)
+        leasesByNode := pushListMap idx.leasesByNode row.nodeId i }
+    else
+      idx
+
+def noteEvent (idx : GraphIndex) (event : EventRow) : GraphIndex :=
+  if mapLookup idx.changesAt event.eventId = none then
+    { idx with changesAt := mapInsert idx.changesAt event.eventId [] }
+  else
+    idx
+
+def takeWhileEvent {α : Type} (eventId : EventId) (eid : α → EventId) : List α → List α
+  | [] => []
+  | x :: xs => if eid x == eventId then x :: takeWhileEvent eventId eid xs else []
+
+def sealChanges (s : RecState) : GraphIndex :=
+  match s.events.getLast? with
+  | none => s.index
+  | some event =>
+    let eid := event.eventId
+    let kindsC :=
+      (takeWhileEvent eid (fun r : VocabRow => r.eventId) s.vocab.reverse).map Change.vocab
+    let nodesC :=
+      (takeWhileEvent eid (fun r : NodeRow => r.eventId) s.nodes.reverse).map Change.node
+    let edgesC :=
+      (takeWhileEvent eid (fun r : EdgeRow => r.eventId) s.edges.reverse).map Change.edge
+    let claimsC :=
+      (takeWhileEvent eid (fun r : ClaimRow => r.eventId) s.claims.reverse).map Change.claim
+    { s.index with
+      changesAt := mapInsert s.index.changesAt eid (kindsC ++ nodesC ++ edgesC ++ claimsC).reverse }
+
+def lastEventIdRec (s : RecState) : EventId :=
+  match s.events.getLast? with
+  | some e => e.eventId
+  | none => 0
+
+def lastRecordedAtRec (s : RecState) : Timestamp :=
+  match s.events.getLast? with
+  | some e => e.recordedAt
+  | none => 0
+
+def vocabVersionRec (s : RecState) : Nat :=
+  match s.vocab.getLast? with
+  | some v => v.version
+  | none => 0
+
+def kindExistsQ (s : RecState) (k : Kind) : Bool :=
+  (mapLookup s.index.kinds k).isSome
+
+def kindRetiredQ (s : RecState) (k : Kind) : Bool :=
+  (mapLookup s.index.kinds k).getD false
+
+def kindActiveQ (s : RecState) (k : Kind) : Bool :=
+  kindExistsQ s k && !kindRetiredQ s k
+
+def nodeExistsQ (s : RecState) (nid : NodeId) : Bool :=
+  listContains s.index.nodeExists nid
+
+def nodeRetiredQ (s : RecState) (nid : NodeId) : Bool :=
+  listContains s.index.retiredNodes nid
+
+def nodeActiveQ (s : RecState) (nid : NodeId) : Bool :=
+  nodeExistsQ s nid && !nodeRetiredQ s nid
+
+def edgeExistsQ (s : RecState) (eid : EdgeId) : Bool :=
+  listContains s.index.edgeExists eid
+
+def edgeRetiredQ (s : RecState) (eid : EdgeId) : Bool :=
+  listContains s.index.retiredEdges eid
+
+def edgeEndpointsQ (s : RecState) (eid : EdgeId) : Option (NodeId × NodeId) :=
+  match mapLookup s.index.edgeFirst eid with
+  | none => none
+  | some i =>
+    match listGet? s.edges i with
+    | none => none
+    | some row => some (row.srcNodeId, row.dstNodeId)
+
+def edgeEndpointsMismatchQ (s : RecState) (eid : EdgeId) (src dst : NodeId) : Bool :=
+  match edgeEndpointsQ s eid with
+  | some (esrc, edst) => esrc != src || edst != dst
+  | none => false
+
+def claimExistsQ (s : RecState) (cid : ClaimId) : Bool :=
+  listContains s.index.claimExists cid
+
+def claimRetiredQ (s : RecState) (cid : ClaimId) : Bool :=
+  listContains s.index.retiredClaims cid
+
+def claimLeaseQ (s : RecState) (cid : ClaimId) : Option ClaimRow :=
+  match mapLookup s.index.claimLease cid with
+  | none => none
+  | some i => listGet? s.claims i
+
+def liveNodesRevQ (s : RecState) : List NodeRow :=
+  s.index.activeNodes.liveRev.filterMap fun i => listGet? s.nodes i
+
+def liveEdgesRevQ (s : RecState) : List EdgeRow :=
+  s.index.activeEdges.liveRev.filterMap fun i => listGet? s.edges i
+
+def liveLeasesRevQ (s : RecState) : List ClaimRow :=
+  s.index.liveLeases.liveRev.filterMap fun i => listGet? s.claims i
+
+def activeNodesQ (s : RecState) : List NodeRow :=
+  liveNodesRevQ s
+
+def activeEdgesQ (s : RecState) : List EdgeRow :=
+  liveEdgesRevQ s
+
+def activeClaimsQ (s : RecState) (now : Timestamp) : List ClaimRow :=
+  let clock := maxTs (lastRecordedAtRec s) now
+  (liveLeasesRevQ s).filter fun c => decide (clock < c.expiresAt)
+
+def leaseRowsQ (s : RecState) (nid : NodeId) : List ClaimRow :=
+  ((mapLookup s.index.leasesByNode nid).getD []).filterMap fun i => listGet? s.claims i
+
+def nodeHasActiveClaimQ (s : RecState) (nid : NodeId) (now : Timestamp) : Bool :=
+  let clock := maxTs (lastRecordedAtRec s) now
+  (leaseRowsQ s nid).any fun c => decide (clock < c.expiresAt)
+
+def activeNodeQ (s : RecState) (nid : NodeId) : List NodeRow :=
+  ((mapLookup s.index.activeNodesById nid).getD []).reverse.filterMap fun i => listGet? s.nodes i
+
+def activeEdgeQ (s : RecState) (eid : EdgeId) : Option EdgeRow :=
+  match s.index.activeEdges.offset eid with
+  | none => none
+  | some i => listGet? s.edges i
+
+def activeLeaseQ (s : RecState) (nid : NodeId) (now : Timestamp) : Option ClaimRow :=
+  let clock := maxTs (lastRecordedAtRec s) now
+  ((mapLookup s.index.leasesByNode nid).getD []).reverse.filterMap (fun i => listGet? s.claims i)
+    |>.find? fun c => decide (clock < c.expiresAt)
+
+def carriesQ (s : RecState) (nid : NodeId) (k : Kind) : Bool :=
+  if nodeRetiredQ s nid then
+    false
+  else
+    listContains ((mapLookup s.index.carriedKinds nid).getD []) k
+
+def matchesKindsQ (s : RecState) (allOf noneOf : List Kind) (nid : NodeId) : Bool :=
+  allOf.all (carriesQ s nid) && !noneOf.any (carriesQ s nid)
+
+def distinctIdsRec : List NodeId → List NodeId
+  | [] => []
+  | x :: xs => x :: (distinctIdsRec xs).filter fun y => y != x
+
+def nodesByKindsQ (s : RecState) (allOf noneOf : List Kind) (limit : Nat) : List NodeRow :=
+  let matching := (liveNodesRevQ s).filter fun r => matchesKindsQ s allOf noneOf r.nodeId
+  let ids := (distinctIdsRec (matching.map (·.nodeId))).take limit
+  (liveNodesRevQ s).filter fun r => ids.contains r.nodeId
+
+def unclaimedMatchQ (s : RecState) (nid : NodeId) (allOf noneOf : List Kind) (now : Timestamp) :
+    Bool :=
+  nodeActiveQ s nid && matchesKindsQ s allOf noneOf nid && !nodeHasActiveClaimQ s nid now
+
+def unclaimedNodesQ (s : RecState) (allOf noneOf : List Kind) (now : Timestamp) (limit : Nat) :
+    List NodeRow :=
+  let rec go (taken : Nat) : List NodeId → List NodeRow
+    | [] => []
+    | nid :: rest =>
+      if taken == limit then
+        []
+      else if unclaimedMatchQ s nid allOf noneOf now then
+        activeNodeQ s nid ++ go (taken + 1) rest
+      else
+        go taken rest
+  go 0 s.index.nodeIdsOldest
+
+def edgesFromQ (s : RecState) (nid : NodeId) : List EdgeRow :=
+  ((mapLookup s.index.edgesFrom nid).getD []).reverse.filterMap fun i => listGet? s.edges i
+
+def edgesToQ (s : RecState) (nid : NodeId) : List EdgeRow :=
+  ((mapLookup s.index.edgesTo nid).getD []).reverse.filterMap fun i => listGet? s.edges i
+
+def recordedAtQ (s : RecState) (eid : EventId) : Timestamp :=
+  match s.events.find? fun e => e.eventId == eid with
+  | some e => e.recordedAt
+  | none => 0
+
+def nodeHistoryQ (s : RecState) (nid : NodeId) : List (Timestamp × NodeRow) :=
+  ((mapLookup s.index.nodeHistory nid).getD []).reverse.filterMap fun i =>
+    match listGet? s.nodes i with
+    | some r => some (recordedAtQ s r.eventId, r)
+    | none => none
+
+def claimHistoryQ (s : RecState) (nid : NodeId) : List (Timestamp × ClaimRow) :=
+  ((mapLookup s.index.claimHistory nid).getD []).reverse.filterMap fun i =>
+    match listGet? s.claims i with
+    | some c => some (recordedAtQ s c.eventId, c)
+    | none => none
+
+def eventsAfterQ (s : RecState) (after : EventId) (limit : Nat) : List (Timestamp × Change) :=
+  let rec go (taken : Nat) : List EventRow → List (Timestamp × Change)
+    | [] => []
+    | event :: rest =>
+      if event.eventId ≤ after then
+        go taken rest
+      else if taken == limit then
+        []
+      else
+        match mapLookup s.index.changesAt event.eventId with
+        | none => go (taken + 1) rest
+        | some changes =>
+          changes.map (fun c => (event.recordedAt, c)) ++ go (taken + 1) rest
+  go 0 s.events
+
+def activeVocabularyQ (s : RecState) : List Kind :=
+  (vocabWire s.vocab).filterMap fun v =>
+    if v.action == .add && !kindRetiredQ s v.kind then some v.kind else none
+
+inductive CheckErr where
+  | invariantViolation (msg : String)
+  | claimConflict (msg : String)
+  | notFound (msg : String)
+  deriving DecidableEq, Repr
+
+def nextEventRec (s : RecState) (now : Timestamp) : EventRow :=
+  { eventId := lastEventIdRec s + 1, recordedAt := maxTs (lastRecordedAtRec s) now }
+
+def checkOp (s : RecState) (now : Timestamp) (op : WriteOp) : Except CheckErr EventRow :=
+  let ev := nextEventRec s now
+  match op with
+  | .addKind k =>
+    if isReserved k then
+      .error (.invariantViolation "INVARIANT: kind name is reserved")
+    else if kindRetiredQ s k then
+      .error (.invariantViolation "INVARIANT: cannot re-add retired kind")
+    else if kindExistsQ s k then
+      .error (.invariantViolation "INVARIANT: kind already exists")
+    else
+      .ok ev
+  | .retireKind k =>
+    if isSeedKind k then
+      .error (.invariantViolation "INVARIANT: seed kind is permanently locked")
+    else if !kindExistsQ s k then
+      .error (.notFound "NOT_FOUND: unknown kind")
+    else if kindRetiredQ s k then
+      .error (.invariantViolation "INVARIANT: kind already retired")
+    else
+      .ok ev
+  | .recordNode nid k val =>
+    if !kindActiveQ s k then
+      .error (.invariantViolation "INVARIANT: kind unknown or retired")
+    else if k == kLease then
+      .error (.invariantViolation "INVARIANT: flygraph:lease cannot label a node or an edge")
+    else if nodeRetiredQ s nid then
+      .error (.invariantViolation "INVARIANT: node is permanently retired")
+    else if k == kRetired && !nodeExistsQ s nid then
+      .error (.notFound "NOT_FOUND: cannot retire unknown node")
+    else if k == kRetired && val.isSome then
+      .error (.invariantViolation "INVARIANT: node retirement value must be None")
+    else
+      .ok ev
+  | .recordEdge eid src dst k =>
+    if !kindActiveQ s k then
+      .error (.invariantViolation "INVARIANT: kind unknown or retired")
+    else if k == kLease then
+      .error (.invariantViolation "INVARIANT: flygraph:lease cannot label a node or an edge")
+    else if edgeRetiredQ s eid then
+      .error (.invariantViolation "INVARIANT: edge is permanently retired")
+    else if !nodeExistsQ s src || !nodeExistsQ s dst then
+      .error (.notFound "NOT_FOUND: edge endpoint node does not exist")
+    else if nodeRetiredQ s src || nodeRetiredQ s dst then
+      .error (.invariantViolation "INVARIANT: edge endpoint node is retired")
+    else if edgeEndpointsMismatchQ s eid src dst then
+      .error (.invariantViolation "INVARIANT: edge endpoints are immutable")
+    else if k == kRetired && !edgeExistsQ s eid then
+      .error (.notFound "NOT_FOUND: cannot retire unknown edge")
+    else
+      .ok ev
+  | .acquireClaim nid _ exp cid =>
+    if !nodeExistsQ s nid then
+      .error (.notFound "NOT_FOUND: claim target node does not exist")
+    else if nodeRetiredQ s nid then
+      .error (.invariantViolation "INVARIANT: cannot claim retired node")
+    else if claimExistsQ s cid then
+      .error (.invariantViolation "INVARIANT: claim_id must be fresh")
+    else if exp ≤ ev.recordedAt then
+      .error (.invariantViolation "INVARIANT: expires_at must be > recorded_at")
+    else if nodeHasActiveClaimQ s nid ev.recordedAt then
+      .error (.claimConflict "CONFLICT: node already holds an active lease")
+    else
+      .ok ev
+  | .retireClaim cid =>
+    match claimLeaseQ s cid with
+    | none => .error (.notFound "NOT_FOUND: unknown claim_id")
+    | some _ =>
+      if claimRetiredQ s cid then
+        .error (.invariantViolation "INVARIANT: claim already retired")
+      else
+        .ok ev
+  | .transferClaim oldCid _ newExp newCid =>
+    match claimLeaseQ s oldCid with
+    | none => .error (.notFound "NOT_FOUND: unknown claim_id")
+    | some old =>
+      if claimRetiredQ s oldCid then
+        .error (.invariantViolation "INVARIANT: claim already retired")
+      else if nodeRetiredQ s old.nodeId then
+        .error (.invariantViolation "INVARIANT: target node is retired")
+      else if ev.recordedAt ≥ old.expiresAt then
+        .error (.claimConflict "CONFLICT: old claim expired at recorded_at")
+      else if claimExistsQ s newCid || newCid == oldCid then
+        .error (.invariantViolation "INVARIANT: new_claim_id must be fresh")
+      else if newExp ≤ ev.recordedAt then
+        .error (.invariantViolation "INVARIANT: new_expires_at must be > recorded_at")
+      else
+        .ok ev
+
+def retiredClaimRow (ev : EventRow) (cid : ClaimId) (old : ClaimRow) : ClaimRow :=
+  { eventId := ev.eventId
+    claimId := cid
+    nodeId := old.nodeId
+    holder := old.holder
+    kind := kRetired
+    expiresAt := old.expiresAt }
+
+def applyChecked (s : RecState) (ev : EventRow) (op : WriteOp) : RecState :=
+  let s := { s with events := s.events ++ [ev], index := noteEvent s.index ev }
+  match op with
+  | .addKind k =>
+    let row : VocabRow :=
+      { eventId := ev.eventId, kind := k, action := .add, version := vocabVersionRec s + 1 }
+    let s := { s with vocab := s.vocab ++ [row], index := noteVocab s.index row }
+    { s with index := sealChanges s }
+  | .retireKind k =>
+    let row : VocabRow :=
+      { eventId := ev.eventId, kind := k, action := .retire, version := vocabVersionRec s + 1 }
+    let s := { s with vocab := s.vocab ++ [row], index := noteVocab s.index row }
+    { s with index := sealChanges s }
+  | .recordNode nid k val =>
+    let row : NodeRow := { eventId := ev.eventId, nodeId := nid, kind := k, value := val }
+    let nodes := s.nodes ++ [row]
+    let s := { s with nodes, index := noteNode s.index nodes s.edges s.claims (nodes.length - 1) }
+    { s with index := sealChanges s }
+  | .recordEdge eid src dst k =>
+    let row : EdgeRow :=
+      { eventId := ev.eventId, edgeId := eid, srcNodeId := src, dstNodeId := dst, kind := k }
+    let edges := s.edges ++ [row]
+    let s := { s with edges, index := noteEdge s.index edges (edges.length - 1) }
+    { s with index := sealChanges s }
+  | .acquireClaim nid holder exp cid =>
+    let row : ClaimRow :=
+      { eventId := ev.eventId, claimId := cid, nodeId := nid, holder := holder, kind := kLease,
+        expiresAt := exp }
+    let claims := s.claims ++ [row]
+    let s := { s with claims, index := noteClaim s.index claims (claims.length - 1) }
+    { s with index := sealChanges s }
+  | .retireClaim cid =>
+    match claimLeaseQ s cid with
+    | none => s
+    | some old =>
+      let claims := s.claims ++ [retiredClaimRow ev cid old]
+      let s := { s with claims, index := noteClaim s.index claims (claims.length - 1) }
+      { s with index := sealChanges s }
+  | .transferClaim oldCid newHolder newExp newCid =>
+    match claimLeaseQ s oldCid with
+    | none => s
+    | some old =>
+      let claims1 := s.claims ++ [retiredClaimRow ev oldCid old]
+      let s1 := { s with claims := claims1, index := noteClaim s.index claims1 (claims1.length - 1) }
+      let row : ClaimRow :=
+        { eventId := ev.eventId, claimId := newCid, nodeId := old.nodeId, holder := newHolder,
+          kind := kLease, expiresAt := newExp }
+      let claims2 := s1.claims ++ [row]
+      let s2 := { s1 with claims := claims2, index := noteClaim s1.index claims2 (claims2.length - 1) }
+      { s2 with index := sealChanges s2 }
+
+def stepIndexed (s : RecState) (now : Timestamp) (op : WriteOp) : Except CheckErr RecState :=
+  match checkOp s now op with
+  | .error err => .error err
+  | .ok ev => .ok (applyChecked s ev op)
+
+def assembledGenesis (t0 : Timestamp) : RecState :=
+  assemble
+    [{ eventId := 1, recordedAt := t0 }]
+    (seedKinds.reverse.map fun k => { eventId := 1, kind := k, action := .add, version := 1 })
+    [] [] []
+
 theorem rebuild_empty_nodes_wf (s : RecState) (h : s.nodes = []) :
     (rebuildIndex s).activeNodes.rows = [] := by
   simp [rebuildIndex, h, LiveSlots.reindex, LiveSlots.empty]
+
+theorem retire_node_drops_touching_edges (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).activeEdges =
+      (dropEdgesTouching
+          (dropLeasesForNode
+            { idx with
+              retiredNodes := setInsert idx.retiredNodes nid
+              activeNodes :=
+                ((mapLookup idx.activeNodesById nid).getD []).foldl
+                  (fun slots i =>
+                    match nodeSlotKey nodes i with
+                    | some key => slots.tombstone key
+                    | none => slots)
+                  idx.activeNodes
+              activeNodesById := mapRemove idx.activeNodesById nid }
+            claims nid)
+          edges nid).activeEdges := by
+  simp [retireNodeIndex]
 
 end GraphIndexSpec
