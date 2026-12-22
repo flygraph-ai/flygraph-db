@@ -392,10 +392,11 @@ fn main() {
     let fixture = run_w4(&cfg, &root, &mut report);
     run_w5(&cfg, &root, &mut report);
     run_w6(&cfg, &fixture, &mut report);
+    let rss = rss_bytes();
     run_fullsync_durable(&cfg, &root, &mut report);
     print_scorecard(&report);
     if let Some(path) = &cfg.json {
-        write_json(path, &cfg, &report);
+        write_json(path, &cfg, &report, rss);
     }
     cleanup_arena_root();
     progress("arena done");
@@ -4109,10 +4110,10 @@ fn us(ns: u64) -> f64 {
     ns as f64 / 1000.0
 }
 
-fn write_json(path: &Path, cfg: &Config, report: &Report) {
+fn write_json(path: &Path, cfg: &Config, report: &Report, rss: u64) {
     let mut out = String::new();
     out.push_str("{\n  \"meta\": {\n");
-    push_meta(&mut out, cfg, report);
+    push_meta(&mut out, cfg, report, rss);
     out.push_str("  },\n  \"results\": [\n");
     push_results(&mut out, report);
     out.push_str("  ],\n  \"speedups\": [\n");
@@ -4121,7 +4122,7 @@ fn write_json(path: &Path, cfg: &Config, report: &Report) {
     must(fs::write(path, out));
 }
 
-fn push_meta(out: &mut String, cfg: &Config, report: &Report) {
+fn push_meta(out: &mut String, cfg: &Config, report: &Report, rss: u64) {
     out.push_str(&format!("    \"events\": {},\n", cfg.events));
     out.push_str(&format!(
         "    \"durable_events\": {},\n",
@@ -4176,7 +4177,7 @@ fn push_meta(out: &mut String, cfg: &Config, report: &Report) {
         "    \"like_for_like_durable_fullsync\": {},\n",
         like_for_like_durable_fullsync()
     ));
-    out.push_str(&format!("    \"rss_bytes\": {},\n", rss_bytes()));
+    out.push_str(&format!("    \"rss_bytes\": {rss},\n"));
     out.push_str(&format!(
         "    \"parity\": {}\n",
         json_str(overall_parity(report).label())
