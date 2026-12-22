@@ -17123,4 +17123,318 @@ theorem retireNodeIndex_leasesByNode (idx : GraphIndex) (nodes : List NodeRow)
         activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).2.2.2.2.1
   simp [hedge]
 
+theorem retireNodeIndex_activeEdges (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).activeEdges =
+      (dropEdgesTouching
+        (dropLeasesForNode
+          { idx with
+            retiredNodes := setInsert idx.retiredNodes nid
+            activeNodes :=
+              ((mapLookup idx.activeNodesById nid).getD []).foldl
+                (fun slots i =>
+                  match nodeSlotKey nodes i with
+                  | some key => slots.tombstone key
+                  | none => slots)
+                idx.activeNodes
+            activeNodesById := mapRemove idx.activeNodesById nid }
+          claims nid)
+        edges nid).activeEdges := by
+  simp [retireNodeIndex]
+
+theorem retireNodeIndex_edgesFrom (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).edgesFrom =
+      (dropEdgesTouching
+        (dropLeasesForNode
+          { idx with
+            retiredNodes := setInsert idx.retiredNodes nid
+            activeNodes :=
+              ((mapLookup idx.activeNodesById nid).getD []).foldl
+                (fun slots i =>
+                  match nodeSlotKey nodes i with
+                  | some key => slots.tombstone key
+                  | none => slots)
+                idx.activeNodes
+            activeNodesById := mapRemove idx.activeNodesById nid }
+          claims nid)
+        edges nid).edgesFrom := by
+  simp [retireNodeIndex]
+
+theorem retireNodeIndex_edgesTo (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).edgesTo =
+      (dropEdgesTouching
+        (dropLeasesForNode
+          { idx with
+            retiredNodes := setInsert idx.retiredNodes nid
+            activeNodes :=
+              ((mapLookup idx.activeNodesById nid).getD []).foldl
+                (fun slots i =>
+                  match nodeSlotKey nodes i with
+                  | some key => slots.tombstone key
+                  | none => slots)
+                idx.activeNodes
+            activeNodesById := mapRemove idx.activeNodesById nid }
+          claims nid)
+        edges nid).edgesTo := by
+  simp [retireNodeIndex]
+
+theorem dropLeasesForNode_edges (idx : GraphIndex) (claims : List ClaimRow) (nid : NodeId) :
+    (dropLeasesForNode idx claims nid).activeEdges = idx.activeEdges ∧
+      (dropLeasesForNode idx claims nid).edgesFrom = idx.edgesFrom ∧
+        (dropLeasesForNode idx claims nid).edgesTo = idx.edgesTo := by
+  simp [dropLeasesForNode]
+
+theorem retireNodeIndex_kinds (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).kinds = idx.kinds := by
+  unfold retireNodeIndex
+  have hlease := (dropLeasesForNode_stable
+    { idx with
+      retiredNodes := setInsert idx.retiredNodes nid
+      activeNodes :=
+        ((mapLookup idx.activeNodesById nid).getD []).foldl
+          (fun slots i =>
+            match nodeSlotKey nodes i with
+            | some key => slots.tombstone key
+            | none => slots)
+          idx.activeNodes
+      activeNodesById := mapRemove idx.activeNodesById nid } claims nid).1
+  have hedge := (dropEdgesTouching_stable
+    (dropLeasesForNode
+      { idx with
+        retiredNodes := setInsert idx.retiredNodes nid
+        activeNodes :=
+          ((mapLookup idx.activeNodesById nid).getD []).foldl
+            (fun slots i =>
+              match nodeSlotKey nodes i with
+              | some key => slots.tombstone key
+              | none => slots)
+            idx.activeNodes
+        activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).1
+  simp [hlease, hedge]
+
+theorem dropEdgesTouching_sets (idx : GraphIndex) (edges : List EdgeRow) (nid : NodeId) :
+    (dropEdgesTouching idx edges nid).nodeExists = idx.nodeExists ∧
+      (dropEdgesTouching idx edges nid).retiredNodes = idx.retiredNodes ∧
+        (dropEdgesTouching idx edges nid).edgeExists = idx.edgeExists ∧
+          (dropEdgesTouching idx edges nid).retiredEdges = idx.retiredEdges ∧
+            (dropEdgesTouching idx edges nid).claimExists = idx.claimExists ∧
+              (dropEdgesTouching idx edges nid).retiredClaims = idx.retiredClaims ∧
+                (dropEdgesTouching idx edges nid).changesAt = idx.changesAt := by
+  unfold dropEdgesTouching
+  induction touchingEdgeIds idx edges nid generalizing idx with
+  | nil =>
+    simp
+  | cons eid rest ih =>
+    have hst := dropActiveEdge_stable idx edges eid
+    simp [List.foldl_cons]
+    have := ih (dropActiveEdge idx edges eid)
+    simp [this, hst]
+
+theorem retireNodeIndex_nodeExists (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).nodeExists = idx.nodeExists := by
+  unfold retireNodeIndex
+  have hlease := (dropLeasesForNode_stable
+    { idx with
+      retiredNodes := setInsert idx.retiredNodes nid
+      activeNodes :=
+        ((mapLookup idx.activeNodesById nid).getD []).foldl
+          (fun slots i =>
+            match nodeSlotKey nodes i with
+            | some key => slots.tombstone key
+            | none => slots)
+          idx.activeNodes
+      activeNodesById := mapRemove idx.activeNodesById nid } claims nid).2.1
+  have hedge := (dropEdgesTouching_sets
+    (dropLeasesForNode
+      { idx with
+        retiredNodes := setInsert idx.retiredNodes nid
+        activeNodes :=
+          ((mapLookup idx.activeNodesById nid).getD []).foldl
+            (fun slots i =>
+              match nodeSlotKey nodes i with
+              | some key => slots.tombstone key
+              | none => slots)
+            idx.activeNodes
+        activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).1
+  simp [hlease, hedge]
+
+theorem retireNodeIndex_retiredNodes (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).retiredNodes =
+      setInsert idx.retiredNodes nid := by
+  unfold retireNodeIndex
+  have hlease := (dropLeasesForNode_stable
+    { idx with
+      retiredNodes := setInsert idx.retiredNodes nid
+      activeNodes :=
+        ((mapLookup idx.activeNodesById nid).getD []).foldl
+          (fun slots i =>
+            match nodeSlotKey nodes i with
+            | some key => slots.tombstone key
+            | none => slots)
+          idx.activeNodes
+      activeNodesById := mapRemove idx.activeNodesById nid } claims nid).2.2.1
+  have hedge := (dropEdgesTouching_sets
+    (dropLeasesForNode
+      { idx with
+        retiredNodes := setInsert idx.retiredNodes nid
+        activeNodes :=
+          ((mapLookup idx.activeNodesById nid).getD []).foldl
+            (fun slots i =>
+              match nodeSlotKey nodes i with
+              | some key => slots.tombstone key
+              | none => slots)
+            idx.activeNodes
+        activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).2.1
+  simp [hlease, hedge]
+
+theorem retireNodeIndex_claimExists (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).claimExists = idx.claimExists := by
+  unfold retireNodeIndex
+  have hlease := (dropLeasesForNode_stable
+    { idx with
+      retiredNodes := setInsert idx.retiredNodes nid
+      activeNodes :=
+        ((mapLookup idx.activeNodesById nid).getD []).foldl
+          (fun slots i =>
+            match nodeSlotKey nodes i with
+            | some key => slots.tombstone key
+            | none => slots)
+          idx.activeNodes
+      activeNodesById := mapRemove idx.activeNodesById nid } claims nid).2.2.2.2.2.2.2.2.2.2.1
+  have hedge := (dropEdgesTouching_sets
+    (dropLeasesForNode
+      { idx with
+        retiredNodes := setInsert idx.retiredNodes nid
+        activeNodes :=
+          ((mapLookup idx.activeNodesById nid).getD []).foldl
+            (fun slots i =>
+              match nodeSlotKey nodes i with
+              | some key => slots.tombstone key
+              | none => slots)
+            idx.activeNodes
+        activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).2.2.2.2.1
+  simp [hlease, hedge]
+
+theorem retireNodeIndex_retiredClaims (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).retiredClaims = idx.retiredClaims := by
+  unfold retireNodeIndex
+  have hlease := (dropLeasesForNode_stable
+    { idx with
+      retiredNodes := setInsert idx.retiredNodes nid
+      activeNodes :=
+        ((mapLookup idx.activeNodesById nid).getD []).foldl
+          (fun slots i =>
+            match nodeSlotKey nodes i with
+            | some key => slots.tombstone key
+            | none => slots)
+          idx.activeNodes
+      activeNodesById := mapRemove idx.activeNodesById nid } claims nid).2.2.2.2.2.2.2.2.2.2.2.1
+  have hedge := (dropEdgesTouching_sets
+    (dropLeasesForNode
+      { idx with
+        retiredNodes := setInsert idx.retiredNodes nid
+        activeNodes :=
+          ((mapLookup idx.activeNodesById nid).getD []).foldl
+            (fun slots i =>
+              match nodeSlotKey nodes i with
+              | some key => slots.tombstone key
+              | none => slots)
+            idx.activeNodes
+        activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).2.2.2.2.2.1
+  simp [hlease, hedge]
+
+theorem retireNodeIndex_edgeExists (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).edgeExists = idx.edgeExists := by
+  unfold retireNodeIndex
+  have hlease := (dropLeasesForNode_stable
+    { idx with
+      retiredNodes := setInsert idx.retiredNodes nid
+      activeNodes :=
+        ((mapLookup idx.activeNodesById nid).getD []).foldl
+          (fun slots i =>
+            match nodeSlotKey nodes i with
+            | some key => slots.tombstone key
+            | none => slots)
+          idx.activeNodes
+      activeNodesById := mapRemove idx.activeNodesById nid } claims nid).2.2.2.2.2.1
+  have hedge := (dropEdgesTouching_sets
+    (dropLeasesForNode
+      { idx with
+        retiredNodes := setInsert idx.retiredNodes nid
+        activeNodes :=
+          ((mapLookup idx.activeNodesById nid).getD []).foldl
+            (fun slots i =>
+              match nodeSlotKey nodes i with
+              | some key => slots.tombstone key
+              | none => slots)
+            idx.activeNodes
+        activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).2.2.1
+  simp [hlease, hedge]
+
+theorem retireNodeIndex_retiredEdges (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).retiredEdges = idx.retiredEdges := by
+  unfold retireNodeIndex
+  have hlease := (dropLeasesForNode_stable
+    { idx with
+      retiredNodes := setInsert idx.retiredNodes nid
+      activeNodes :=
+        ((mapLookup idx.activeNodesById nid).getD []).foldl
+          (fun slots i =>
+            match nodeSlotKey nodes i with
+            | some key => slots.tombstone key
+            | none => slots)
+          idx.activeNodes
+      activeNodesById := mapRemove idx.activeNodesById nid } claims nid).2.2.2.2.2.2.1
+  have hedge := (dropEdgesTouching_sets
+    (dropLeasesForNode
+      { idx with
+        retiredNodes := setInsert idx.retiredNodes nid
+        activeNodes :=
+          ((mapLookup idx.activeNodesById nid).getD []).foldl
+            (fun slots i =>
+              match nodeSlotKey nodes i with
+              | some key => slots.tombstone key
+              | none => slots)
+            idx.activeNodes
+        activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).2.2.2.1
+  simp [hlease, hedge]
+
+theorem retireNodeIndex_changesAt (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).changesAt = idx.changesAt := by
+  unfold retireNodeIndex
+  have hlease := (dropLeasesForNode_stable
+    { idx with
+      retiredNodes := setInsert idx.retiredNodes nid
+      activeNodes :=
+        ((mapLookup idx.activeNodesById nid).getD []).foldl
+          (fun slots i =>
+            match nodeSlotKey nodes i with
+            | some key => slots.tombstone key
+            | none => slots)
+          idx.activeNodes
+      activeNodesById := mapRemove idx.activeNodesById nid } claims nid).2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have hedge := (dropEdgesTouching_sets
+    (dropLeasesForNode
+      { idx with
+        retiredNodes := setInsert idx.retiredNodes nid
+        activeNodes :=
+          ((mapLookup idx.activeNodesById nid).getD []).foldl
+            (fun slots i =>
+              match nodeSlotKey nodes i with
+              | some key => slots.tombstone key
+              | none => slots)
+            idx.activeNodes
+        activeNodesById := mapRemove idx.activeNodesById nid } claims nid) edges nid).2.2.2.2.2.2
+  simp [hlease, hedge]
+
 end GraphIndexSpec
