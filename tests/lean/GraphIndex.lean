@@ -3301,4 +3301,233 @@ theorem dropEdgesTouchingOrder_perm (idx : GraphIndex) (edges : List EdgeRow)
   · intro nid
     simpa [hfold] using dropEdgeIds_edgesTo_perm idx edges order₁ order₂ hp nid hwf hrowOk hto
 
+def findKeyOffset [BEq K] (keyOf : Nat → Option K) : List Nat → K → Option Nat
+  | [], _ => none
+  | r :: rs, k =>
+    if keyOf r == some k then some r else findKeyOffset keyOf rs k
+
+theorem findKeyOffset_append_fresh [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (expected : List Nat) (row : Nat) (key k : K)
+    (hkey : keyOf row = some key)
+    (hnone : findKeyOffset keyOf expected key = none) :
+    findKeyOffset keyOf (expected ++ [row]) k =
+      if k == key then some row else findKeyOffset keyOf expected k := by
+  induction expected with
+  | nil =>
+    by_cases hk : k = key
+    · subst hk
+      simp [findKeyOffset, hkey]
+    · have hbeq : (k == key) = false := beq_false_of_ne hk
+      have hrow : (key == k) = false := beq_false_of_ne (Ne.symm hk)
+      simp [findKeyOffset, hkey, hbeq, hrow]
+  | cons r rs ih =>
+    have hhead : (keyOf r == some key) = false := by
+      cases hkr : keyOf r with
+      | none =>
+        simp
+      | some k' =>
+        have hk' : k' ≠ key := by
+          intro heq
+          subst heq
+          simp [findKeyOffset, hkr] at hnone
+        simp [beq_false_of_ne hk']
+    have hnone' : findKeyOffset keyOf rs key = none := by
+      simpa [findKeyOffset, hhead] using hnone
+    have ih' := ih hnone'
+    by_cases hrk : keyOf r = some k
+    · have hkne : k ≠ key := by
+        intro heq
+        subst heq
+        simp [findKeyOffset, hrk] at hnone
+      simp [findKeyOffset, hrk, beq_false_of_ne hkne]
+    · have hbeq : (keyOf r == some k) = false := by
+        cases hkr : keyOf r with
+        | none => simp
+        | some k' =>
+          have : k' ≠ k := by
+            intro heq
+            subst heq
+            exact hrk hkr
+          simp [beq_false_of_ne this]
+      simp [findKeyOffset, hbeq, ih']
+
+structure RepresentsSlots [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : Nat → Option K)
+    (expected : List Nat) : Prop where
+  wf : LiveSlotsWF slots keyOf
+  liveRows : slots.liveRows = expected
+  lookup : ∀ k, slots.offset k = findKeyOffset keyOf expected k
+
+theorem offset_none_mapLookup [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : Nat → Option K)
+    (key : K) (hwf : LiveSlotsWF slots keyOf) (h : slots.offset key = none) :
+    mapLookup slots.pos key = none := by
+  cases hl : mapLookup slots.pos key with
+  | none =>
+    rfl
+  | some i =>
+    have hs := hwf.posSound key i hl
+    have hget : listGet? slots.rows i = some slots.rows[i] := List.getElem?_eq_getElem hs.1
+    simp [LiveSlots.offset, hl, hget] at h
+
+theorem compact_liveRows [BEq K] (slots : LiveSlots K) (keyOf : Nat → Option K) :
+    (slots.compact keyOf).liveRows = slots.liveRows := by
+  have := compact_preserves_liveRev slots keyOf
+  simpa [LiveSlots.liveRev, liveRevOf, LiveSlots.liveRows] using congrArg List.reverse this
+
+theorem represents_insert [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : Nat → Option K)
+    (expected : List Nat) (key : K) (row : Nat)
+    (hrep : RepresentsSlots slots keyOf expected)
+    (hfresh : slots.offset key = none)
+    (hkey : keyOf row = some key) :
+    RepresentsSlots ((slots.insert key row).compact keyOf) keyOf (expected ++ [row]) := by
+  have hlookNone := offset_none_mapLookup slots keyOf key hrep.wf hfresh
+  have hwfIns := insert_preserves_wf slots keyOf key row hrep.wf hlookNone hkey
+  have hwf := compact_preserves_wf (slots.insert key row) keyOf hwfIns
+  have hliveIns : (slots.insert key row).liveRows = expected ++ [row] := by
+    have happ := liveRowsOf_append_true slots.rows slots.live row hrep.wf.lenEq
+    simp [LiveSlots.liveRows, LiveSlots.insert, happ]
+    exact hrep.liveRows
+  have hlive : ((slots.insert key row).compact keyOf).liveRows = expected ++ [row] := by
+    simpa [hliveIns] using compact_liveRows (slots.insert key row) keyOf
+  refine ⟨hwf, hlive, ?_⟩
+  intro k
+  have hnone : findKeyOffset keyOf expected key = none := by
+    simpa [hrep.lookup] using hfresh
+  have hfind := findKeyOffset_append_fresh keyOf expected row key k hkey hnone
+  rw [compact_preserves_offset _ _ k hwfIns, hfind]
+  by_cases hk : k = key
+  · subst hk
+    simp [insert_offset_eq slots k row hlookNone]
+  · have hne := insert_offset_ne slots keyOf key k row hrep.wf hk
+    have hbeq : (k == key) = false := beq_false_of_ne hk
+    simp [hbeq, hne, hrep.lookup]
+
+theorem represents_inactive [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : Nat → Option K)
+    (expected : List Nat) (hrep : RepresentsSlots slots keyOf expected) :
+    RepresentsSlots slots keyOf expected :=
+  hrep
+
+theorem findKeyOffset_none_of_absent [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (xs : List Nat) (key : K) (h : ∀ r ∈ xs, keyOf r ≠ some key) :
+    findKeyOffset keyOf xs key = none := by
+  induction xs with
+  | nil =>
+    simp [findKeyOffset]
+  | cons r rs ih =>
+    have hr : keyOf r ≠ some key := h r (by simp)
+    have hbeq : (keyOf r == some key) = false := by
+      cases hkr : keyOf r with
+      | none =>
+        simp
+      | some k' =>
+        have : k' ≠ key := by
+          intro heq
+          subst heq
+          exact hr hkr
+        simp [beq_false_of_ne this]
+    simp [findKeyOffset, hbeq]
+    exact ih (fun r' hr' => h r' (List.mem_cons_of_mem r hr'))
+
+theorem findKeyOffset_filter_other [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (xs : List Nat) (row : Nat) (key k : K)
+    (hkey : keyOf row = some key) (hne : k ≠ key) :
+    findKeyOffset keyOf (xs.filter fun r => r != row) k = findKeyOffset keyOf xs k := by
+  induction xs with
+  | nil =>
+    simp [findKeyOffset]
+  | cons r rs ih =>
+    by_cases hr : r = row
+    · subst hr
+      have hbeq : (keyOf r == some k) = false := by
+        have : key ≠ k := Ne.symm hne
+        simp [hkey, beq_false_of_ne this]
+      simp [findKeyOffset, hbeq, ih]
+    · have hkeep : (r != row) = true := by simp [hr]
+      simp [List.filter, hkeep, findKeyOffset, ih]
+
+theorem findKeyOffset_filter_self [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (xs : List Nat) (row : Nat) (key : K)
+    (hkey : keyOf row = some key)
+    (huniq : ∀ r ∈ xs, keyOf r = some key → r = row) :
+    findKeyOffset keyOf (xs.filter fun r => r != row) key = none := by
+  apply findKeyOffset_none_of_absent
+  intro r hr hkr
+  have hmem : r ∈ xs := (List.mem_filter.mp hr).1
+  have hne : (r != row) = true := (List.mem_filter.mp hr).2
+  have hrow : r = row := huniq r hmem hkr
+  subst hrow
+  simp at hne
+
+theorem represents_key_unique [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : Nat → Option K)
+    (expected : List Nat) (hrep : RepresentsSlots slots keyOf expected)
+    (row : Nat) (key : K) (hmem : row ∈ expected) (hkey : keyOf row = some key) :
+    slots.offset key = some row := by
+  have hmemLive : row ∈ slots.liveRows := by
+    simpa [hrep.liveRows] using hmem
+  rcases live_index_of_mem_liveRows slots.rows slots.live row hrep.wf.lenEq hmemLive with
+    ⟨i, hi, hget, hlive⟩
+  have hlive' : slotLive slots i = true := hlive
+  have hrow : (listGet? slots.rows i).getD 0 = row := by simp [hget]
+  have hoff := live_row_offset slots keyOf hrep.wf key i hi hlive' (by simpa [hrow] using hkey)
+  simpa [hget] using hoff
+
+theorem represents_retire [BEq K] [LawfulBEq K] (slots : LiveSlots K) (keyOf : Nat → Option K)
+    (expected : List Nat) (key : K)
+    (hrep : RepresentsSlots slots keyOf expected) :
+    RepresentsSlots ((slots.tombstone key).compact keyOf) keyOf
+      (match slots.offset key with
+        | none => expected
+        | some row => expected.filter fun r => r != row) := by
+  have hwfT := tombstone_preserves_wf slots keyOf key hrep.wf
+  have hwf := compact_preserves_wf (slots.tombstone key) keyOf hwfT
+  cases h : slots.offset key with
+  | none =>
+    have hlook := offset_none_mapLookup slots keyOf key hrep.wf h
+    have htomb : slots.tombstone key = slots := tombstone_absent slots key hlook
+    have hlive : ((slots.tombstone key).compact keyOf).liveRows = expected := by
+      simpa [htomb, hrep.liveRows] using compact_liveRows (slots.tombstone key) keyOf
+    refine ⟨hwf, hlive, ?_⟩
+    intro k
+    have hoff : ((slots.tombstone key).compact keyOf).offset k = slots.offset k := by
+      rw [compact_preserves_offset _ _ k hwfT, htomb]
+    simp [hoff, hrep.lookup]
+  | some row =>
+    have hlook : ∃ i, mapLookup slots.pos key = some i := by
+      cases hl : mapLookup slots.pos key with
+      | none =>
+        simp [LiveSlots.offset, hl] at h
+      | some i =>
+        exact ⟨i, rfl⟩
+    rcases hlook with ⟨i, hi⟩
+    have hfilter := tombstone_liveRows_filter slots keyOf key i hrep.wf hi
+    have hrow : (listGet? slots.rows i).getD 0 = row := by
+      have : listGet? slots.rows i = some row := by
+        simpa [LiveSlots.offset, hi] using h
+      simp [this]
+    have hliveT : (slots.tombstone key).liveRows = expected.filter fun r => r != row := by
+      have := hfilter
+      simp [hrep.liveRows, hrow] at this
+      exact this
+    have hlive : ((slots.tombstone key).compact keyOf).liveRows =
+        expected.filter fun r => r != row := by
+      simpa [hliveT] using compact_liveRows (slots.tombstone key) keyOf
+    have hkey : keyOf row = some key := by
+      rcases offset_eq_live_row slots keyOf hrep.wf key row h with ⟨_, _, _, _, hk⟩
+      exact hk
+    have huniq : ∀ r ∈ expected, keyOf r = some key → r = row := by
+      intro r hr hkr
+      have := represents_key_unique slots keyOf expected hrep r key hr hkr
+      exact Option.some.inj (this.symm.trans h)
+    refine ⟨hwf, hlive, ?_⟩
+    intro k
+    rw [compact_preserves_offset _ _ k hwfT]
+    by_cases hk : k = key
+    · subst hk
+      have hnone : (slots.tombstone k).offset k = none := by
+        simp [LiveSlots.offset, LiveSlots.tombstone, hi, mapLookup_remove_eq _ _ hrep.wf.keysNodup]
+      have hfind := findKeyOffset_filter_self keyOf expected row k hkey huniq
+      simp [hnone, hfind]
+    · have hoff := tombstone_offset_ne slots key k hk
+      have hfind := findKeyOffset_filter_other keyOf expected row key k hkey hk
+      simp [hoff, hfind, hrep.lookup]
+
 end GraphIndexSpec
