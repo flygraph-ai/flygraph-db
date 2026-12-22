@@ -16972,4 +16972,37 @@ theorem retireNodeIndex_byId_append (idx : GraphIndex) (nodes : List NodeRow)
     have hbeq : (nid == row.nodeId) = false := beq_false_of_ne hid
     simp [hother, hby nid, hnew, hbeq]
 
+theorem noteNode_retired_eq (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (claims : List ClaimRow) (i : Nat) (row : NodeRow)
+    (hget : listGet? nodes i = some row)
+    (hkind : row.kind = kRetired) :
+    noteNode idx nodes edges claims i =
+      retireNodeIndex
+        { idx with
+          nodeExists := setInsert idx.nodeExists row.nodeId
+          nodeIdsOldest :=
+            if listContains idx.nodeExists row.nodeId then idx.nodeIdsOldest
+            else idx.nodeIdsOldest ++ [row.nodeId]
+          nodeHistory := pushListMap idx.nodeHistory row.nodeId i
+          carriedKinds :=
+            match mapLookup idx.carriedKinds row.nodeId with
+            | none => mapInsert idx.carriedKinds row.nodeId [row.kind]
+            | some ks => mapInsert idx.carriedKinds row.nodeId (setInsert ks row.kind) }
+        nodes edges claims row.nodeId := by
+  have hk : (row.kind == kRetired) = true := by simp [hkind]
+  simp [noteNode, hget, hk]
+
+theorem nodeRetired_append_retired (s : RecState) (row : NodeRow) (hkind : row.kind = kRetired)
+    (n : NodeId) :
+    (toCore { s with nodes := s.nodes ++ [row] }).nodeRetired n =
+      ((toCore s).nodeRetired n || n == row.nodeId) := by
+  have hto := toCore_push_node s row
+  simp [hto, GraphState.nodeRetired, List.any_cons, hkind]
+  by_cases hid : n = row.nodeId
+  · subst hid
+    simp
+  · have hbeq : (row.nodeId == n) = false := beq_false_of_ne (Ne.symm hid)
+    have hbeq' : (n == row.nodeId) = false := beq_false_of_ne hid
+    simp [hbeq, hbeq']
+
 end GraphIndexSpec
