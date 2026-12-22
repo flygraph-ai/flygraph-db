@@ -4356,6 +4356,24 @@ def edgeRowActive (nodes : List NodeRow) (edges : List EdgeRow) (r : Nat) : Bool
 def activeEdgeRows (nodes : List NodeRow) (edges : List EdgeRow) : List Nat :=
   (List.range edges.length).filter (edgeRowActive nodes edges)
 
+def edgeFromRows (nodes : List NodeRow) (edges : List EdgeRow) (nid : NodeId) : List Nat :=
+  (activeEdgeRows nodes edges).filter fun off =>
+    match listGet? edges off with
+    | some row => row.srcNodeId == nid
+    | none => false
+
+def edgeToRows (nodes : List NodeRow) (edges : List EdgeRow) (nid : NodeId) : List Nat :=
+  (activeEdgeRows nodes edges).filter fun off =>
+    match listGet? edges off with
+    | some row => row.dstNodeId == nid
+    | none => false
+
+def EdgesFromRepresent (idx : GraphIndex) (s : RecState) : Prop :=
+  ∀ nid, (mapLookup idx.edgesFrom nid).getD [] = edgeFromRows s.nodes s.edges nid
+
+def EdgesToRepresent (idx : GraphIndex) (s : RecState) : Prop :=
+  ∀ nid, (mapLookup idx.edgesTo nid).getD [] = edgeToRows s.nodes s.edges nid
+
 def claimRetiredIn (claims : List ClaimRow) (cid : ClaimId) : Bool :=
   claims.any fun c => c.claimId == cid && c.kind == kRetired
 
@@ -4417,8 +4435,8 @@ def IndexRepresents (s : RecState) : Prop :=
       ChangesRepresent s.index (toCore s) ∧
         SetsRepresent s.index (toCore s) ∧
           ClaimsRepresent s.index s ∧
-            EdgeFromSound s.index s.edges ∧
-              EdgeToSound s.index s.edges
+            EdgesFromRepresent s.index s ∧
+              EdgesToRepresent s.index s
 
 theorem setInsert_contains [BEq K] [LawfulBEq K] (acc : List K) (a k : K) :
     listContains (setInsert acc a) k = (listContains acc k || a == k) := by
@@ -7029,12 +7047,20 @@ theorem addKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
         funext n
         simp [GraphState.nodeRetired, hnodes']
       simpa [hidx, hclaims', hnr] using h7 nid
-  have hfrom : EdgeFromSound s'.index s'.edges := by
-    simpa [EdgeFromSound, addKind_edgesFrom, addKind_activeEdges, addKind_edges, s', ev] using
-      hrep.2.2.2.2.2.1
-  have htoE : EdgeToSound s'.index s'.edges := by
-    simpa [EdgeToSound, addKind_edgesTo, addKind_activeEdges, addKind_edges, s', ev] using
-      hrep.2.2.2.2.2.2
+  have hfrom : EdgesFromRepresent s'.index s' := by
+    intro nid
+    have hold := hrep.2.2.2.2.2.1 nid
+    have hedges : s'.edges = s.edges := addKind_edges s ev k
+    have hnodes : s'.nodes = s.nodes := addKind_nodes s ev k
+    have hmap : s'.index.edgesFrom = s.index.edgesFrom := addKind_edgesFrom s ev k
+    simpa [EdgesFromRepresent, edgeFromRows, hmap, hedges, hnodes] using hold
+  have htoE : EdgesToRepresent s'.index s' := by
+    intro nid
+    have hold := hrep.2.2.2.2.2.2 nid
+    have hedges : s'.edges = s.edges := addKind_edges s ev k
+    have hnodes : s'.nodes = s.nodes := addKind_nodes s ev k
+    have hmap : s'.index.edgesTo = s.index.edgesTo := addKind_edgesTo s ev k
+    simpa [EdgesToRepresent, edgeToRows, hmap, hedges, hnodes] using hold
   have hchanges : ChangesRepresent s'.index (toCore s') := by
     intro eid
     by_cases hid : eid = ev.eventId
@@ -7468,12 +7494,20 @@ theorem retireKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
         funext n
         simp [GraphState.nodeRetired, hnodes']
       simpa [hidx, hclaims', hnr] using h7 nid
-  have hfrom : EdgeFromSound s'.index s'.edges := by
-    simpa [EdgeFromSound, retireKind_edgesFrom, retireKind_activeEdges, retireKind_edges, s', ev] using
-      hrep.2.2.2.2.2.1
-  have htoE : EdgeToSound s'.index s'.edges := by
-    simpa [EdgeToSound, retireKind_edgesTo, retireKind_activeEdges, retireKind_edges, s', ev] using
-      hrep.2.2.2.2.2.2
+  have hfrom : EdgesFromRepresent s'.index s' := by
+    intro nid
+    have hold := hrep.2.2.2.2.2.1 nid
+    have hedges : s'.edges = s.edges := retireKind_edges s ev k
+    have hnodes : s'.nodes = s.nodes := retireKind_nodes s ev k
+    have hmap : s'.index.edgesFrom = s.index.edgesFrom := retireKind_edgesFrom s ev k
+    simpa [EdgesFromRepresent, edgeFromRows, hmap, hedges, hnodes] using hold
+  have htoE : EdgesToRepresent s'.index s' := by
+    intro nid
+    have hold := hrep.2.2.2.2.2.2 nid
+    have hedges : s'.edges = s.edges := retireKind_edges s ev k
+    have hnodes : s'.nodes = s.nodes := retireKind_nodes s ev k
+    have hmap : s'.index.edgesTo = s.index.edgesTo := retireKind_edgesTo s ev k
+    simpa [EdgesToRepresent, edgeToRows, hmap, hedges, hnodes] using hold
   have hchanges : ChangesRepresent s'.index (toCore s') := by
     intro eid
     by_cases hid : eid = ev.eventId
@@ -8792,30 +8826,16 @@ theorem acquireClaim_preserves (s : RecState) (now : Timestamp) (nid : NodeId) (
         simp [GraphState.edgeRetired, hedges]
       rw [heRet, hx]
       exact h4 eid'
-  have hedgesF : EdgeFromSound s'.index s'.edges := by
-    have hold := hrep.2.2.2.2.2.1
-    intro nid' off hmem
-    have hmem' : off ∈ (mapLookup s.index.edgesFrom nid').getD [] := by
-      rw [← heFrom]
-      exact hmem
-    rcases hold nid' off hmem' with ⟨rowE, hget, hsrc, hoff⟩
-    refine ⟨rowE, ?_, hsrc, ?_⟩
-    · rw [heEq]
-      exact hget
-    · rw [haE]
-      exact hoff
-  have hedgesT : EdgeToSound s'.index s'.edges := by
-    have hold := hrep.2.2.2.2.2.2
-    intro nid' off hmem
-    have hmem' : off ∈ (mapLookup s.index.edgesTo nid').getD [] := by
-      rw [← heTo]
-      exact hmem
-    rcases hold nid' off hmem' with ⟨rowE, hget, hdst, hoff⟩
-    refine ⟨rowE, ?_, hdst, ?_⟩
-    · rw [heEq]
-      exact hget
-    · rw [haE]
-      exact hoff
+  have hedgesF : EdgesFromRepresent s'.index s' := by
+    intro nid'
+    have hold := hrep.2.2.2.2.2.1 nid'
+    rw [heFrom, hnEq, heEq]
+    exact hold
+  have hedgesT : EdgesToRepresent s'.index s' := by
+    intro nid'
+    have hold := hrep.2.2.2.2.2.2 nid'
+    rw [heTo, hnEq, heEq]
+    exact hold
   have hchanges : ChangesRepresent s'.index (toCore s') := by
     intro eid'
     have hs' := applyChecked_acquire_eq s ev nid holder exp cid
@@ -9163,30 +9183,16 @@ theorem retireClaim_preserves (s : RecState) (now : Timestamp) (cid : ClaimId)
         simp [GraphState.edgeRetired, hedges]
       rw [heRet, hx]
       exact h4 eid'
-  have hedgesF : EdgeFromSound s'.index s'.edges := by
-    have holdS := hrep.2.2.2.2.2.1
-    intro nid' off hmem
-    have hmem' : off ∈ (mapLookup s.index.edgesFrom nid').getD [] := by
-      rw [← heFrom]
-      exact hmem
-    rcases holdS nid' off hmem' with ⟨rowE, hget, hsrc, hoff⟩
-    refine ⟨rowE, ?_, hsrc, ?_⟩
-    · rw [heEq]
-      exact hget
-    · rw [haE]
-      exact hoff
-  have hedgesT : EdgeToSound s'.index s'.edges := by
-    have holdS := hrep.2.2.2.2.2.2
-    intro nid' off hmem
-    have hmem' : off ∈ (mapLookup s.index.edgesTo nid').getD [] := by
-      rw [← heTo]
-      exact hmem
-    rcases holdS nid' off hmem' with ⟨rowE, hget, hdst, hoff⟩
-    refine ⟨rowE, ?_, hdst, ?_⟩
-    · rw [heEq]
-      exact hget
-    · rw [haE]
-      exact hoff
+  have hedgesF : EdgesFromRepresent s'.index s' := by
+    intro nid'
+    have hold := hrep.2.2.2.2.2.1 nid'
+    rw [heFrom, hnEq, heEq]
+    exact hold
+  have hedgesT : EdgesToRepresent s'.index s' := by
+    intro nid'
+    have hold := hrep.2.2.2.2.2.2 nid'
+    rw [heTo, hnEq, heEq]
+    exact hold
   have hchanges : ChangesRepresent s'.index (toCore s') := by
     intro eid'
     have hs' := applyChecked_retire_eq s ev cid old hQ
@@ -9775,30 +9781,16 @@ theorem transferClaim_preserves (s : RecState) (now : Timestamp) (oldCid : Claim
         simp [GraphState.edgeRetired, hedges]
       rw [heRet, hx]
       exact h4 eid'
-  have hedgesF : EdgeFromSound s'.index s'.edges := by
-    have holdS := hrep.2.2.2.2.2.1
-    intro nid' off hmem
-    have hmem' : off ∈ (mapLookup s.index.edgesFrom nid').getD [] := by
-      rw [← heFrom]
-      exact hmem
-    rcases holdS nid' off hmem' with ⟨rowE, hget, hsrc, hoff⟩
-    refine ⟨rowE, ?_, hsrc, ?_⟩
-    · rw [heEq]
-      exact hget
-    · rw [haE]
-      exact hoff
-  have hedgesT : EdgeToSound s'.index s'.edges := by
-    have holdS := hrep.2.2.2.2.2.2
-    intro nid' off hmem
-    have hmem' : off ∈ (mapLookup s.index.edgesTo nid').getD [] := by
-      rw [← heTo]
-      exact hmem
-    rcases holdS nid' off hmem' with ⟨rowE, hget, hdst, hoff⟩
-    refine ⟨rowE, ?_, hdst, ?_⟩
-    · rw [heEq]
-      exact hget
-    · rw [haE]
-      exact hoff
+  have hedgesF : EdgesFromRepresent s'.index s' := by
+    intro nid'
+    have hold := hrep.2.2.2.2.2.1 nid'
+    rw [heFrom, hnEq, heEq]
+    exact hold
+  have hedgesT : EdgesToRepresent s'.index s' := by
+    intro nid'
+    have hold := hrep.2.2.2.2.2.2 nid'
+    rw [heTo, hnEq, heEq]
+    exact hold
   have hchanges : ChangesRepresent s'.index (toCore s') := by
     intro eid'
     have hs' := applyChecked_transfer_eq s ev oldCid newHolder newExp newCid old hQ
