@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #[path = "../../../tests/tempdir/mod.rs"]
 mod tempdir;
 

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #[path = "open_files/mod.rs"]
 mod open_files;
 #[path = "tempdir/mod.rs"]

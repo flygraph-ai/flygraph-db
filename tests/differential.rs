@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #[allow(clippy::cognitive_complexity)]
 mod oracle;
 #[path = "tempdir/mod.rs"]
