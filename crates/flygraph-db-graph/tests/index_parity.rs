@@ -7,12 +7,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flygraph_db::{EventId as LogEventId, EventLog};
 use flygraph_db_graph::{
     ClaimRow, EdgeRow, EventId, GraphStore, NodeRow, WriteOp, encode_graph_op, encode_graph_state,
 };
 use oracle::graph::{
-    ClaimRow as OracleClaim, EdgeRow as OracleEdge, GraphState as OracleState,
-    NodeRow as OracleNode, apply_payload, encode_graph_state as oracle_encode_state,
+    ClaimRow as OracleClaim, EdgeRow as OracleEdge, EventRow as OracleEvent,
+    GraphState as OracleState, NodeRow as OracleNode, VocabAction as OracleVocabAction,
+    VocabRow as OracleVocab, apply_payload, encode_graph_state as oracle_encode_state,
     implicit_genesis,
 };
 use proptest::prelude::*;
@@ -213,6 +215,39 @@ fn compare_stores(left: &mut GraphStore, right: &mut GraphStore, now: i64) {
             .events_after(EventId(0), 16)
             .unwrap_or_else(|e| panic!("{e:?}"))
     );
+    compare_store_node_views(left, right, now);
+}
+
+fn compare_store_node_views(left: &mut GraphStore, right: &mut GraphStore, now: i64) {
+    for nid in ["n1", "n2", "n3", "n4"] {
+        assert_eq!(
+            left.active_node(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.active_node(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.edges_from(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.edges_from(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.edges_to(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.edges_to(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.node_history(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.node_history(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.claim_history(nid).unwrap_or_else(|e| panic!("{e:?}")),
+            right.claim_history(nid).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_eq!(
+            left.active_lease(nid, now)
+                .unwrap_or_else(|e| panic!("{e:?}")),
+            right
+                .active_lease(nid, now)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+        );
+    }
 }
 
 fn replay_oracle(ops: &[(i64, WriteOp)]) -> OracleState {
@@ -435,6 +470,106 @@ fn malformed_payload_is_skipped_on_replay() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn gapped_event_ids(skip: u64) -> [u64; 4] {
+    let mut ids = [1u64, 2, 3, 4];
+    for id in ids.iter_mut().skip(1) {
+        if *id >= skip {
+            *id += 1;
+        }
+    }
+    ids
+}
+
+fn gapped_snapshot(skip: u64) -> OracleState {
+    let ids = gapped_event_ids(skip);
+    let times = [0i64, 40, 50, 90];
+    let mut events = Vec::new();
+    for i in (0..4).rev() {
+        events.push(OracleEvent {
+            event_id: ids[i],
+            recorded_at: times[i],
+        });
+    }
+    OracleState {
+        events,
+        vocab: vec![
+            OracleVocab {
+                event_id: ids[1],
+                kind: "person".into(),
+                action: OracleVocabAction::Add,
+                version: 3,
+            },
+            OracleVocab {
+                event_id: 1,
+                kind: "flygraph:lease".into(),
+                action: OracleVocabAction::Add,
+                version: 1,
+            },
+            OracleVocab {
+                event_id: 1,
+                kind: "flygraph:retired".into(),
+                action: OracleVocabAction::Add,
+                version: 1,
+            },
+        ],
+        nodes: vec![OracleNode {
+            event_id: ids[2],
+            node_id: "n1".into(),
+            kind: "person".into(),
+            value: Some("ann".into()),
+        }],
+        edges: Vec::new(),
+        claims: vec![OracleClaim {
+            event_id: ids[3],
+            claim_id: "c1".into(),
+            node_id: "n1".into(),
+            holder: "ann".into(),
+            kind: "flygraph:lease".into(),
+            expires_at: 1_000,
+        }],
+    }
+}
+
+fn load_gapped_store(skip: u64) -> (PathBuf, GraphStore) {
+    let dir = temp_dir("index-gap");
+    {
+        let _store = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    {
+        let mut log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let payload = oracle_encode_state(&gapped_snapshot(skip));
+        log.write_snapshot(LogEventId(log.last_seq()), &payload)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let store = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    (dir, store)
+}
+
+fn assert_gapped_times(store: &mut GraphStore, skip: u64) {
+    let ids = gapped_event_ids(skip);
+    let times = [0i64, 40, 50, 90];
+    for i in 0..4 {
+        assert_eq!(store.graph_state().recorded_at(ids[i]), times[i]);
+    }
+    let nodes = store.node_history("n1").unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].event_id.0, ids[2] as i64);
+    assert_eq!(nodes[0].recorded_at, 50);
+    let claims = store
+        .claim_history("n1")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].event_id.0, ids[3] as i64);
+    assert_eq!(claims[0].recorded_at, 90);
+}
+
+#[test]
+fn gapped_snapshot_keeps_recorded_at_and_history_times() {
+    let (dir, mut store) = load_gapped_store(2);
+    assert_gapped_times(&mut store, 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn corrupt_log_is_rejected_on_reopen() {
     let dir = temp_dir("index-corrupt");
@@ -482,6 +617,13 @@ proptest! {
         let mut reopened = GraphStore::open_existing(&dir).unwrap();
         compare_stores(&mut memory, &mut reopened, 60);
         compare_store_oracle(&mut reopened, &oracle, 60);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gapped_snapshot_event_ids_keep_history_times(skip in 2u64..5) {
+        let (dir, mut store) = load_gapped_store(skip);
+        assert_gapped_times(&mut store, skip);
         let _ = fs::remove_dir_all(&dir);
     }
 }
