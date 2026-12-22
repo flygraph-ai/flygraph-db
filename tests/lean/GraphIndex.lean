@@ -6480,4 +6480,72 @@ theorem retireKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
       simp [holdLook, holdRep, hcoreCh]
   exact ⟨hkinds, hslots, hchanges, hsets, hfrom, htoE⟩
 
+theorem listGet?_append_lt {α : Type} (xs : List α) (row : α) (i : Nat) (h : i < xs.length) :
+    listGet? (xs ++ [row]) i = listGet? xs i := by
+  simp [listGet?, List.getElem?_append, h]
+
+theorem leaseSlotKey_append_lt (claims : List ClaimRow) (row : ClaimRow) (i : Nat)
+    (h : i < claims.length) :
+    leaseSlotKey (claims ++ [row]) i = leaseSlotKey claims i := by
+  simp [leaseSlotKey, listGet?_append_lt claims row i h]
+
+theorem leaseSlotKey_append_last (claims : List ClaimRow) (row : ClaimRow) :
+    leaseSlotKey (claims ++ [row]) claims.length = some row.claimId := by
+  simp [leaseSlotKey, listGet?, List.getElem?_append]
+
+theorem findKeyOffset_congr [BEq K] (keyOf keyOf' : Nat → Option K) (xs : List Nat) (k : K)
+    (h : ∀ r ∈ xs, keyOf r = keyOf' r) :
+    findKeyOffset keyOf xs k = findKeyOffset keyOf' xs k := by
+  induction xs with
+  | nil =>
+    simp [findKeyOffset]
+  | cons r rs ih =>
+    have hr := h r (by simp)
+    have ih' := ih (fun x hx => h x (List.mem_cons_of_mem r hx))
+    simp [findKeyOffset, hr, ih']
+
+theorem represents_lease_append (slots : LiveSlots ClaimId) (claims : List ClaimRow)
+    (row : ClaimRow) (expected : List Nat)
+    (hrep : RepresentsSlots slots (leaseSlotKey claims) expected)
+    (hbelow : ∀ r ∈ slots.rows, r < claims.length) :
+    RepresentsSlots slots (leaseSlotKey (claims ++ [row])) expected := by
+  have hkey : ∀ r ∈ slots.rows, leaseSlotKey (claims ++ [row]) r = leaseSlotKey claims r := by
+    intro r hr
+    exact leaseSlotKey_append_lt claims row r (hbelow r hr)
+  refine ⟨?_, hrep.liveRows, ?_⟩
+  · rcases hrep.wf with ⟨hlen, hkeys, hvals, hsound, hmapped⟩
+    refine ⟨hlen, hkeys, hvals, ?_, ?_⟩
+    · intro k i hlook
+      have hs := hsound k i hlook
+      have hi : i < slots.rows.length := hs.1
+      have hget : listGet? slots.rows i = some slots.rows[i] := List.getElem?_eq_getElem hi
+      have hmem : slots.rows[i] ∈ slots.rows := List.getElem_mem hi
+      have hslot : (listGet? slots.rows i).getD 0 = slots.rows[i] := by
+        simp [hget]
+      refine ⟨hs.1, hs.2.1, ?_⟩
+      have hold := hs.2.2
+      have hkeq := hkey _ hmem
+      simpa [hslot, hkeq] using hold
+    · intro i hi hlive
+      have hm := hmapped i hi hlive
+      rcases hm with ⟨k, hlook, hk⟩
+      have hget : listGet? slots.rows i = some slots.rows[i] := List.getElem?_eq_getElem hi
+      have hmem : slots.rows[i] ∈ slots.rows := List.getElem_mem hi
+      have hslot : (listGet? slots.rows i).getD 0 = slots.rows[i] := by
+        simp [hget]
+      refine ⟨k, hlook, ?_⟩
+      have hkeq := hkey _ hmem
+      simpa [hslot, hkeq] using hk
+  · intro k
+    have hold := hrep.lookup k
+    have hmemExp : ∀ r ∈ expected, r ∈ slots.rows := by
+      intro r hr
+      have hin : r ∈ slots.liveRows := by
+        simpa [hrep.liveRows] using hr
+      exact mem_liveRowsOf slots.rows slots.live r hin
+    have hfind :=
+      findKeyOffset_congr (leaseSlotKey (claims ++ [row])) (leaseSlotKey claims) expected k
+        (fun r hr => hkey r (hmemExp r hr))
+    simpa [hfind] using hold
+
 end GraphIndexSpec
