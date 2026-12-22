@@ -18237,4 +18237,124 @@ theorem indexedTrace_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp)
   · intro nid
     exact edgesToQ_eq_core s hr.2 hr.1 nid
 
+theorem find?_reverse_getLast {α : Type} (xs : List α) (p : α → Bool) :
+    xs.reverse.find? p = (xs.filter p).getLast? := by
+  induction xs with
+  | nil =>
+    rfl
+  | cons x rest ih =>
+    rw [List.reverse_cons, List.find?_append, List.filter_cons, ih]
+    cases hp : p x with
+    | false =>
+      simp [hp]
+    | true =>
+      cases hg : (rest.filter p).getLast? with
+      | none =>
+        have hnil : rest.filter p = [] := List.getLast?_eq_none_iff.mp hg
+        simp [hp, hnil]
+      | some y =>
+        have hcons : (x :: rest.filter p).getLast? = some y := by
+          simp [List.getLast?_cons, hg]
+        simp [hp, hg, hcons]
+
+theorem zipIdx_get_claim (claims : List ClaimRow) (p : ClaimRow × Nat) (hp : p ∈ claims.zipIdx) :
+    listGet? claims p.2 = some p.1 := by
+  have h := List.mem_zipIdx hp
+  have hi : p.2 < claims.length := by simpa using h.2.1
+  have hrow : claims[p.2] = p.1 := by simpa using h.2.2.symm
+  have hget : listGet? claims p.2 = some claims[p.2] := List.getElem?_eq_getElem hi
+  simp [hget, hrow]
+
+theorem zipIdx_filter_map_fst (claims : List ClaimRow) (pred : ClaimRow → Bool) :
+    (claims.zipIdx.filter fun p => pred p.1).map (·.1) = claims.filter pred := by
+  induction claims with
+  | nil =>
+    rfl
+  | cons c rest ih =>
+    have hzip : (c :: rest).zipIdx = (c, 0) :: rest.zipIdx.map (fun q => (q.1, q.2 + 1)) := by
+      induction rest with
+      | nil =>
+        rfl
+      | cons d ds ih =>
+        simp [List.zipIdx, List.zipIdx_succ]
+    have hmap :
+        ((rest.zipIdx.map fun q => (q.1, q.2 + 1)).filter fun p => pred p.1).map (·.1) =
+          (rest.zipIdx.filter fun p => pred p.1).map (·.1) := by
+      induction rest.zipIdx with
+      | nil =>
+        rfl
+      | cons q qs ihq =>
+        cases hq : pred q.1 with
+        | false =>
+          simp [List.filter_cons, hq, ihq]
+        | true =>
+          simp [List.filter_cons, hq, ihq]
+    rw [hzip, List.filter_cons, List.filter_cons]
+    cases hc : pred c with
+    | false =>
+      simp [hc, hmap, ih]
+    | true =>
+      simp [hc, hmap, ih]
+
+theorem zipIdx_filter_getLast_fst (claims : List ClaimRow) (pred : ClaimRow → Bool) :
+    ((claims.zipIdx.filter fun p => pred p.1).getLast?).map (·.1) =
+      (claims.filter pred).getLast? := by
+  have hmap := zipIdx_filter_map_fst claims pred
+  rw [← hmap]
+  cases hg : (claims.zipIdx.filter fun p => pred p.1).getLast? with
+  | none =>
+    have hnil : claims.zipIdx.filter (fun p => pred p.1) = [] :=
+      List.getLast?_eq_none_iff.mp hg
+    simp [hnil]
+  | some p =>
+    have hne : claims.zipIdx.filter (fun q => pred q.1) ≠ [] := by
+      intro h
+      simp [h] at hg
+    simp [List.getLast?_map, hg]
+
+theorem rebuild_claimLease_eq_core (s : RecState) (cid : ClaimId) :
+    claimLeaseRow s.claims (rebuildIndex s) cid = (toCore s).claimLease cid := by
+  have hmap : (rebuildIndex s).claimLease =
+      s.claims.zipIdx.foldl
+        (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) [] := by
+    simp [rebuildIndex]
+  have hzip : ∀ p ∈ s.claims.zipIdx, listGet? s.claims p.2 = some p.1 :=
+    fun p hp => zipIdx_get_claim s.claims p hp
+  have hlook := claimLeaseFold_lookup s.claims s.claims.zipIdx [] cid hzip
+  let pred := fun c : ClaimRow => c.claimId == cid && c.kind == kLease
+  have hfind := find?_reverse_getLast s.claims pred
+  have hzipLast := zipIdx_filter_getLast_fst s.claims pred
+  have hlook' :
+      mapLookup (rebuildIndex s).claimLease cid =
+        match (s.claims.zipIdx.filter fun p =>
+            p.1.claimId == cid && p.1.kind == kLease).getLast? with
+        | some p => some p.2
+        | none => none := by
+    rw [hmap, hlook]
+    cases (s.claims.zipIdx.filter fun p => p.1.claimId == cid && p.1.kind == kLease).getLast? <;>
+      simp [mapLookup]
+  cases hg : (s.claims.zipIdx.filter fun p =>
+      p.1.claimId == cid && p.1.kind == kLease).getLast? with
+  | none =>
+    have hnone : (s.claims.filter pred).getLast? = none := by
+      simpa [pred, hg] using hzipLast.symm
+    have hrev : s.claims.reverse.find? pred = none := by
+      simpa [hnone] using hfind
+    have hL : mapLookup (rebuildIndex s).claimLease cid = none := by
+      simpa [hg] using hlook'
+    simp [claimLeaseRow, GraphState.claimLease, toCore, hL, hrev, pred]
+  | some p =>
+    have hp : p ∈ s.claims.zipIdx := by
+      have hmem : p ∈ s.claims.zipIdx.filter fun q => pred q.1 := by
+        simpa [pred] using List.mem_of_getLast? hg
+      exact (List.mem_filter.mp hmem).1
+    have hget := zipIdx_get_claim s.claims p hp
+    have hrow : (s.claims.filter pred).getLast? = some p.1 := by
+      simpa [pred, hg] using hzipLast.symm
+    have hrev : s.claims.reverse.find? pred = some p.1 := by
+      simpa [hrow] using hfind
+    have hL : mapLookup (rebuildIndex s).claimLease cid = some p.2 := by
+      simpa [hg] using hlook'
+    simp [claimLeaseRow, GraphState.claimLease, toCore, hL, hget, hrev, pred]
+
 end GraphIndexSpec
