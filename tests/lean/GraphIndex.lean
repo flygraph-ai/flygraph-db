@@ -2764,4 +2764,541 @@ theorem dropActiveEdge_liveRev (idx : GraphIndex) (edges : List EdgeRow) (edgeId
     rw [hliveRev, hfilter, hrowi]
     simp [LiveSlots.liveRev, liveRevOf, LiveSlots.liveRows, List.filter_reverse]
 
+theorem mem_liveRev_live_slot (idx : GraphIndex) (edges : List EdgeRow) (r : Nat)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hr : r ∈ idx.activeEdges.liveRev) :
+    ∃ i, i < idx.activeEdges.rows.length ∧ slotLive idx.activeEdges i = true ∧
+      listGet? idx.activeEdges.rows i = some r := by
+  have hmem : r ∈ idx.activeEdges.liveRows := by
+    have : r ∈ idx.activeEdges.liveRev.reverse := by
+      simpa [LiveSlots.liveRev, liveRevOf] using hr
+    simpa [LiveSlots.liveRows, LiveSlots.liveRev, liveRevOf] using this
+  rcases live_index_of_mem_liveRows idx.activeEdges.rows idx.activeEdges.live r hwf.lenEq hmem with
+    ⟨i, hi, hget, hlive⟩
+  exact ⟨i, hi, hlive, hget⟩
+
+theorem liveRev_key_of_mem (idx : GraphIndex) (edges : List EdgeRow) (r : Nat)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hr : r ∈ idx.activeEdges.liveRev) :
+    ∃ eid, edgeSlotKey edges r = some eid ∧ idx.activeEdges.offset eid = some r := by
+  rcases mem_liveRev_live_slot idx edges r hwf hr with ⟨i, hi, hlive, hget⟩
+  rcases hwf.liveMapped i hi hlive with ⟨eid, _, hkey⟩
+  have hrow : (listGet? idx.activeEdges.rows i).getD 0 = r := by simp [hget]
+  have hkey' : edgeSlotKey edges r = some eid := by simpa [hrow] using hkey
+  have hoff := live_row_offset idx.activeEdges (edgeSlotKey edges) hwf eid i hi hlive
+    (by simpa [hrow] using hkey')
+  refine ⟨eid, hkey', ?_⟩
+  simpa [hget] using hoff
+
+theorem dropActiveEdge_liveRev_key (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ off, idx.activeEdges.offset eid = some off → off < edges.length) :
+    (dropActiveEdge idx edges eid).activeEdges.liveRev =
+      idx.activeEdges.liveRev.filter fun r => decide (edgeSlotKey edges r ≠ some eid) := by
+  have hprev := dropActiveEdge_liveRev idx edges eid hwf hrowOk
+  rw [hprev]
+  apply List.filter_congr
+  intro r hr
+  cases h : idx.activeEdges.offset eid with
+  | none =>
+    rcases liveRev_key_of_mem idx edges r hwf hr with ⟨k, hk, hoff⟩
+    have hne : k ≠ eid := by
+      intro heq
+      subst heq
+      simp [h] at hoff
+    simp [hk, hne]
+  | some dropped =>
+    have hlt : dropped < edges.length := hrowOk dropped h
+    have hkeyDrop : edgeSlotKey edges dropped = some eid := by
+      rcases offset_eq_live_row idx.activeEdges (edgeSlotKey edges) hwf eid dropped h with
+        ⟨_, _, _, _, hkey⟩
+      exact hkey
+    by_cases heq : r = dropped
+    · subst heq
+      simp [hkeyDrop]
+    · rcases liveRev_key_of_mem idx edges r hwf hr with ⟨k, hk, hoff⟩
+      have hne : k ≠ eid := by
+        intro hkEq
+        subst hkEq
+        have : some r = some dropped := hoff.symm.trans h
+        exact heq (Option.some.inj this)
+      simp [heq, hk, hne]
+
+def keepKeyNotIn (edges : List EdgeRow) (ids : List EdgeId) (r : Nat) : Bool :=
+  match edgeSlotKey edges r with
+  | some eid => !ids.contains eid
+  | none => true
+
+theorem keepKeyNotIn_cons (edges : List EdgeRow) (eid : EdgeId) (ids : List EdgeId) (r : Nat) :
+    keepKeyNotIn edges (eid :: ids) r =
+      (decide (edgeSlotKey edges r ≠ some eid) && keepKeyNotIn edges ids r) := by
+  cases hk : edgeSlotKey edges r with
+  | none =>
+    simp [keepKeyNotIn, hk]
+  | some id =>
+    by_cases h : id = eid
+    · subst h
+      simp [keepKeyNotIn, hk]
+    · simp [keepKeyNotIn, hk, h]
+
+theorem dropActiveEdge_range (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length) :
+    ∀ key off, (dropActiveEdge idx edges eid).activeEdges.offset key = some off →
+      off < edges.length := by
+  intro key off hoff
+  by_cases heq : key = eid
+  · have hnone : (dropActiveEdge idx edges eid).activeEdges.offset eid = none :=
+      dropActiveEdge_offset_self idx edges eid hwf (hrowOk eid)
+    rw [heq, hnone] at hoff
+    cases hoff
+  · have hne := dropActiveEdge_offset_ne idx edges eid key hwf heq
+    exact hrowOk key off (by simpa [hne] using hoff)
+
+theorem dropEdgeIds_liveRev (idx : GraphIndex) (edges : List EdgeRow) (ids : List EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length) :
+    (dropEdgeIds idx edges ids).activeEdges.liveRev =
+      idx.activeEdges.liveRev.filter (keepKeyNotIn edges ids) := by
+  induction ids generalizing idx with
+  | nil =>
+    simp [dropEdgeIds]
+    symm
+    apply List.filter_eq_self.mpr
+    intro r _
+    simp [keepKeyNotIn]
+    cases edgeSlotKey edges r <;> simp
+  | cons eid rest ih =>
+    have hdrop := dropActiveEdge_liveRev_key idx edges eid hwf (hrowOk eid)
+    have hwf' := dropActiveEdge_preserves_wf idx edges eid hwf
+    have hrowOk' := dropActiveEdge_range idx edges eid hwf hrowOk
+    have ih' := ih (dropActiveEdge idx edges eid) hwf' hrowOk'
+    simp [dropEdgeIds] at ih' ⊢
+    rw [ih', hdrop, List.filter_filter]
+    apply List.filter_congr
+    intro r _
+    have := keepKeyNotIn_cons edges eid rest r
+    simpa [Bool.and_comm] using this.symm
+
+theorem keepKeyNotIn_perm (edges : List EdgeRow) (ids₁ ids₂ : List EdgeId)
+    (hp : ids₁.Perm ids₂) (r : Nat) :
+    keepKeyNotIn edges ids₁ r = keepKeyNotIn edges ids₂ r := by
+  cases hk : edgeSlotKey edges r with
+  | none =>
+    simp [keepKeyNotIn, hk]
+  | some eid =>
+    simp [keepKeyNotIn, hk, List.contains_eq_mem, hp.mem_iff]
+
+theorem dropEdgeIds_liveRev_perm (idx : GraphIndex) (edges : List EdgeRow)
+    (ids₁ ids₂ : List EdgeId) (hp : ids₁.Perm ids₂)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length) :
+    (dropEdgeIds idx edges ids₁).activeEdges.liveRev =
+      (dropEdgeIds idx edges ids₂).activeEdges.liveRev := by
+  rw [dropEdgeIds_liveRev idx edges ids₁ hwf hrowOk, dropEdgeIds_liveRev idx edges ids₂ hwf hrowOk]
+  apply List.filter_congr
+  intro r _
+  exact keepKeyNotIn_perm edges ids₁ ids₂ hp r
+
+theorem dropEdgeIds_offset (idx : GraphIndex) (edges : List EdgeRow) (ids : List EdgeId)
+    (key : EdgeId) (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ k off, idx.activeEdges.offset k = some off → off < edges.length) :
+    (dropEdgeIds idx edges ids).activeEdges.offset key =
+      if ids.contains key then none else idx.activeEdges.offset key := by
+  induction ids generalizing idx with
+  | nil =>
+    simp [dropEdgeIds]
+  | cons eid rest ih =>
+    have hwf' := dropActiveEdge_preserves_wf idx edges eid hwf
+    have hrowOk' := dropActiveEdge_range idx edges eid hwf hrowOk
+    have ih' := ih (dropActiveEdge idx edges eid) hwf' hrowOk'
+    simp [dropEdgeIds] at ih' ⊢
+    rw [ih']
+    by_cases hmem : key = eid
+    · subst hmem
+      have hnone := dropActiveEdge_offset_self idx edges key hwf (hrowOk key)
+      simp [hnone]
+    · have hne := dropActiveEdge_offset_ne idx edges eid key hwf hmem
+      simp [hmem, hne]
+
+theorem dropEdgeIds_offset_perm (idx : GraphIndex) (edges : List EdgeRow)
+    (ids₁ ids₂ : List EdgeId) (hp : ids₁.Perm ids₂) (key : EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ k off, idx.activeEdges.offset k = some off → off < edges.length) :
+    (dropEdgeIds idx edges ids₁).activeEdges.offset key =
+      (dropEdgeIds idx edges ids₂).activeEdges.offset key := by
+  rw [dropEdgeIds_offset idx edges ids₁ key hwf hrowOk,
+    dropEdgeIds_offset idx edges ids₂ key hwf hrowOk]
+  simp [List.contains_eq_mem, hp.mem_iff]
+
+def EdgeFromSound (idx : GraphIndex) (edges : List EdgeRow) : Prop :=
+  ∀ nid off, off ∈ (mapLookup idx.edgesFrom nid).getD [] →
+    ∃ row, listGet? edges off = some row ∧ row.srcNodeId = nid ∧
+      idx.activeEdges.offset row.edgeId = some off
+
+def EdgeToSound (idx : GraphIndex) (edges : List EdgeRow) : Prop :=
+  ∀ nid off, off ∈ (mapLookup idx.edgesTo nid).getD [] →
+    ∃ row, listGet? edges off = some row ∧ row.dstNodeId = nid ∧
+      idx.activeEdges.offset row.edgeId = some off
+
+theorem retainEdgeId_eq_keep (edges : List EdgeRow) (eid : EdgeId) (off : Nat)
+    (hrow : ∃ row, listGet? edges off = some row) :
+    retainEdgeId edges eid off = decide (edgeSlotKey edges off ≠ some eid) := by
+  rcases hrow with ⟨row, hget⟩
+  simp [retainEdgeId, edgeSlotKey, hget]
+  by_cases h : row.edgeId = eid
+  · subst h
+    simp
+  · simp [h]
+
+theorem dropActiveEdge_edgesFrom (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (nid : NodeId) (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length)
+    (hsound : EdgeFromSound idx edges) :
+    (mapLookup (dropActiveEdge idx edges eid).edgesFrom nid).getD [] =
+      ((mapLookup idx.edgesFrom nid).getD []).filter (retainEdgeId edges eid) := by
+  cases h : idx.activeEdges.offset eid with
+  | none =>
+    have hdrop := dropActiveEdge_absent idx edges eid h
+    rw [hdrop]
+    symm
+    apply List.filter_eq_self.mpr
+    intro off hoff
+    rcases hsound nid off hoff with ⟨row, hget, _, hoffLive⟩
+    have hne : row.edgeId ≠ eid := by
+      intro heq
+      subst heq
+      simp [h] at hoffLive
+    simp [retainEdgeId, hget, hne]
+  | some dropped =>
+    have hlt : dropped < edges.length := hrowOk eid dropped h
+    have hrow : listGet? edges dropped = some edges[dropped] := List.getElem?_eq_getElem hlt
+    have hkey : (edges[dropped]).edgeId = eid := by
+      rcases offset_eq_live_row idx.activeEdges (edgeSlotKey edges) hwf eid dropped h with
+        ⟨_, _, _, _, hk⟩
+      simpa [edgeSlotKey, hrow] using hk
+    by_cases hsrc : nid = (edges[dropped]).srcNodeId
+    · have hsrc' : nid = (edges[dropped]).srcNodeId := hsrc
+      cases hlook : mapLookup idx.edgesFrom nid with
+      | none =>
+        have hlookSrc : mapLookup idx.edgesFrom (edges[dropped]).srcNodeId = none := by
+          simpa [hsrc'] using hlook
+        have hfrom : (dropActiveEdge idx edges eid).edgesFrom = idx.edgesFrom := by
+          simp [dropActiveEdge, h, hrow, hlookSrc]
+        simp [hfrom, hlook]
+      | some xs =>
+        have hlookSrc : mapLookup idx.edgesFrom (edges[dropped]).srcNodeId = some xs := by
+          simpa [hsrc'] using hlook
+        have hfrom :
+            mapLookup (dropActiveEdge idx edges eid).edgesFrom nid =
+              some (xs.filter (retainEdgeId edges eid)) := by
+          simp [dropActiveEdge, h, hrow, hlookSrc, hsrc', mapLookup_insert_eq]
+        simp [hfrom, hlook]
+    · cases hlook : mapLookup idx.edgesFrom nid with
+      | none =>
+        have hsrcNe : (edges[dropped]).srcNodeId ≠ nid := fun heq => hsrc heq.symm
+        have hfrom :
+            mapLookup (dropActiveEdge idx edges eid).edgesFrom nid = none := by
+          cases hsrcLook : mapLookup idx.edgesFrom (edges[dropped]).srcNodeId with
+          | none =>
+            simp [dropActiveEdge, h, hrow, hsrcLook, hlook]
+          | some ys =>
+            simp [dropActiveEdge, h, hrow, hsrcLook]
+            rw [mapLookup_insert_ne _ _ _ _ (Ne.symm hsrcNe), hlook]
+        simp [hfrom, hlook]
+      | some xs =>
+        have hsrcNe : (edges[dropped]).srcNodeId ≠ nid := fun heq => hsrc heq.symm
+        have hfrom :
+            mapLookup (dropActiveEdge idx edges eid).edgesFrom nid = some xs := by
+          cases hsrcLook : mapLookup idx.edgesFrom (edges[dropped]).srcNodeId with
+          | none =>
+            simp [dropActiveEdge, h, hrow, hsrcLook, hlook]
+          | some ys =>
+            simp [dropActiveEdge, h, hrow, hsrcLook]
+            rw [mapLookup_insert_ne _ _ _ _ (Ne.symm hsrcNe), hlook]
+        simp [hfrom, hlook]
+        symm
+        apply List.filter_eq_self.mpr
+        intro off hoff
+        rcases hsound nid off (by simpa [hlook] using hoff) with ⟨row, hget, hsrcRow, hoffLive⟩
+        have hne : row.edgeId ≠ eid := by
+          intro heq
+          have hoffEq : off = dropped := by
+            have : idx.activeEdges.offset eid = some off := by simpa [heq] using hoffLive
+            exact Option.some.inj (this.symm.trans h)
+          have hrowEq : row = edges[dropped] := by
+            have : listGet? edges dropped = some row := by simpa [hoffEq] using hget
+            exact Option.some.inj (this.symm.trans hrow)
+          have : nid = (edges[dropped]).srcNodeId := by
+            simpa [hrowEq] using hsrcRow.symm
+          exact hsrc this
+        simp [retainEdgeId, hget, hne]
+
+theorem dropActiveEdge_from_sound (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length)
+    (hsound : EdgeFromSound idx edges) :
+    EdgeFromSound (dropActiveEdge idx edges eid) edges := by
+  intro nid off hoff
+  have hfilter := dropActiveEdge_edgesFrom idx edges eid nid hwf hrowOk hsound
+  have hoffOld : off ∈ (mapLookup idx.edgesFrom nid).getD [] := by
+    have : off ∈ ((mapLookup idx.edgesFrom nid).getD []).filter (retainEdgeId edges eid) := by
+      simpa [hfilter] using hoff
+    exact (List.mem_filter.mp this).1
+  have hkeep : retainEdgeId edges eid off = true := by
+    have : off ∈ ((mapLookup idx.edgesFrom nid).getD []).filter (retainEdgeId edges eid) := by
+      simpa [hfilter] using hoff
+    exact (List.mem_filter.mp this).2
+  rcases hsound nid off hoffOld with ⟨row, hget, hsrc, hoffLive⟩
+  refine ⟨row, hget, hsrc, ?_⟩
+  have hne : row.edgeId ≠ eid := by
+    simp [retainEdgeId, hget] at hkeep
+    exact hkeep
+  have hwf' := dropActiveEdge_preserves_wf idx edges eid hwf
+  have := dropActiveEdge_offset_ne idx edges eid row.edgeId hwf hne
+  simpa [this] using hoffLive
+
+theorem dropEdgeIds_edgesFrom (idx : GraphIndex) (edges : List EdgeRow) (ids : List EdgeId)
+    (nid : NodeId) (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length)
+    (hsound : EdgeFromSound idx edges) :
+    (mapLookup (dropEdgeIds idx edges ids).edgesFrom nid).getD [] =
+      ((mapLookup idx.edgesFrom nid).getD []).filter fun off =>
+        match edgeSlotKey edges off with
+        | some key => !ids.contains key
+        | none => true := by
+  induction ids generalizing idx with
+  | nil =>
+    simp [dropEdgeIds]
+    symm
+    apply List.filter_eq_self.mpr
+    intro off _
+    cases edgeSlotKey edges off <;> simp
+  | cons eid rest ih =>
+    have hwf' := dropActiveEdge_preserves_wf idx edges eid hwf
+    have hrowOk' := dropActiveEdge_range idx edges eid hwf hrowOk
+    have hsound' := dropActiveEdge_from_sound idx edges eid hwf hrowOk hsound
+    have ih' := ih (dropActiveEdge idx edges eid) hwf' hrowOk' hsound'
+    have hdrop := dropActiveEdge_edgesFrom idx edges eid nid hwf hrowOk hsound
+    simp [dropEdgeIds] at ih' ⊢
+    rw [ih', hdrop, List.filter_filter]
+    apply List.filter_congr
+    intro off hoff
+    rcases hsound nid off hoff with ⟨row, hget, _, _⟩
+    have hret := retainEdgeId_eq_keep edges eid off ⟨row, hget⟩
+    cases hk : edgeSlotKey edges off with
+    | none =>
+      simp [edgeSlotKey, hget] at hk
+    | some key =>
+      simp [hk, hret]
+      by_cases h : key = eid
+      · subst h
+        simp
+      · simp [h]
+
+theorem dropEdgeIds_edgesFrom_perm (idx : GraphIndex) (edges : List EdgeRow)
+    (ids₁ ids₂ : List EdgeId) (hp : ids₁.Perm ids₂) (nid : NodeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length)
+    (hsound : EdgeFromSound idx edges) :
+    (mapLookup (dropEdgeIds idx edges ids₁).edgesFrom nid).getD [] =
+      (mapLookup (dropEdgeIds idx edges ids₂).edgesFrom nid).getD [] := by
+  rw [dropEdgeIds_edgesFrom idx edges ids₁ nid hwf hrowOk hsound,
+    dropEdgeIds_edgesFrom idx edges ids₂ nid hwf hrowOk hsound]
+  apply List.filter_congr
+  intro off _
+  cases edgeSlotKey edges off with
+  | none =>
+    simp
+  | some key =>
+    simp [List.contains_eq_mem, hp.mem_iff]
+
+theorem dropActiveEdge_edgesTo (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (nid : NodeId) (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length)
+    (hsound : EdgeToSound idx edges) :
+    (mapLookup (dropActiveEdge idx edges eid).edgesTo nid).getD [] =
+      ((mapLookup idx.edgesTo nid).getD []).filter (retainEdgeId edges eid) := by
+  cases h : idx.activeEdges.offset eid with
+  | none =>
+    have hdrop := dropActiveEdge_absent idx edges eid h
+    rw [hdrop]
+    symm
+    apply List.filter_eq_self.mpr
+    intro off hoff
+    rcases hsound nid off hoff with ⟨row, hget, _, hoffLive⟩
+    have hne : row.edgeId ≠ eid := by
+      intro heq
+      subst heq
+      simp [h] at hoffLive
+    simp [retainEdgeId, hget, hne]
+  | some dropped =>
+    have hlt : dropped < edges.length := hrowOk eid dropped h
+    have hrow : listGet? edges dropped = some edges[dropped] := List.getElem?_eq_getElem hlt
+    have hkey : (edges[dropped]).edgeId = eid := by
+      rcases offset_eq_live_row idx.activeEdges (edgeSlotKey edges) hwf eid dropped h with
+        ⟨_, _, _, _, hk⟩
+      simpa [edgeSlotKey, hrow] using hk
+    by_cases hdst : nid = (edges[dropped]).dstNodeId
+    · have hdst' : nid = (edges[dropped]).dstNodeId := hdst
+      cases hlook : mapLookup idx.edgesTo nid with
+      | none =>
+        have hlookSrc : mapLookup idx.edgesTo (edges[dropped]).dstNodeId = none := by
+          simpa [hdst'] using hlook
+        have hto : (dropActiveEdge idx edges eid).edgesTo = idx.edgesTo := by
+          simp [dropActiveEdge, h, hrow, hlookSrc]
+        simp [hto, hlook]
+      | some xs =>
+        have hlookSrc : mapLookup idx.edgesTo (edges[dropped]).dstNodeId = some xs := by
+          simpa [hdst'] using hlook
+        have hto :
+            mapLookup (dropActiveEdge idx edges eid).edgesTo nid =
+              some (xs.filter (retainEdgeId edges eid)) := by
+          simp [dropActiveEdge, h, hrow, hlookSrc, hdst', mapLookup_insert_eq]
+        simp [hto, hlook]
+    · cases hlook : mapLookup idx.edgesTo nid with
+      | none =>
+        have hdstNe : (edges[dropped]).dstNodeId ≠ nid := fun heq => hdst heq.symm
+        have hto :
+            mapLookup (dropActiveEdge idx edges eid).edgesTo nid = none := by
+          cases hdstLook : mapLookup idx.edgesTo (edges[dropped]).dstNodeId with
+          | none =>
+            simp [dropActiveEdge, h, hrow, hdstLook, hlook]
+          | some ys =>
+            simp [dropActiveEdge, h, hrow, hdstLook]
+            rw [mapLookup_insert_ne _ _ _ _ (Ne.symm hdstNe), hlook]
+        simp [hto, hlook]
+      | some xs =>
+        have hdstNe : (edges[dropped]).dstNodeId ≠ nid := fun heq => hdst heq.symm
+        have hto :
+            mapLookup (dropActiveEdge idx edges eid).edgesTo nid = some xs := by
+          cases hdstLook : mapLookup idx.edgesTo (edges[dropped]).dstNodeId with
+          | none =>
+            simp [dropActiveEdge, h, hrow, hdstLook, hlook]
+          | some ys =>
+            simp [dropActiveEdge, h, hrow, hdstLook]
+            rw [mapLookup_insert_ne _ _ _ _ (Ne.symm hdstNe), hlook]
+        simp [hto, hlook]
+        symm
+        apply List.filter_eq_self.mpr
+        intro off hoff
+        rcases hsound nid off (by simpa [hlook] using hoff) with ⟨row, hget, hdstRow, hoffLive⟩
+        have hne : row.edgeId ≠ eid := by
+          intro heq
+          have hoffEq : off = dropped := by
+            have : idx.activeEdges.offset eid = some off := by simpa [heq] using hoffLive
+            exact Option.some.inj (this.symm.trans h)
+          have hrowEq : row = edges[dropped] := by
+            have : listGet? edges dropped = some row := by simpa [hoffEq] using hget
+            exact Option.some.inj (this.symm.trans hrow)
+          have : nid = (edges[dropped]).dstNodeId := by
+            simpa [hrowEq] using hdstRow.symm
+          exact hdst this
+        simp [retainEdgeId, hget, hne]
+
+theorem dropActiveEdge_to_sound (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length)
+    (hsound : EdgeToSound idx edges) :
+    EdgeToSound (dropActiveEdge idx edges eid) edges := by
+  intro nid off hoff
+  have hfilter := dropActiveEdge_edgesTo idx edges eid nid hwf hrowOk hsound
+  have hoffOld : off ∈ (mapLookup idx.edgesTo nid).getD [] := by
+    have : off ∈ ((mapLookup idx.edgesTo nid).getD []).filter (retainEdgeId edges eid) := by
+      simpa [hfilter] using hoff
+    exact (List.mem_filter.mp this).1
+  have hkeep : retainEdgeId edges eid off = true := by
+    have : off ∈ ((mapLookup idx.edgesTo nid).getD []).filter (retainEdgeId edges eid) := by
+      simpa [hfilter] using hoff
+    exact (List.mem_filter.mp this).2
+  rcases hsound nid off hoffOld with ⟨row, hget, hdst, hoffLive⟩
+  refine ⟨row, hget, hdst, ?_⟩
+  have hne : row.edgeId ≠ eid := by
+    simp [retainEdgeId, hget] at hkeep
+    exact hkeep
+  have hwf' := dropActiveEdge_preserves_wf idx edges eid hwf
+  have := dropActiveEdge_offset_ne idx edges eid row.edgeId hwf hne
+  simpa [this] using hoffLive
+
+theorem dropEdgeIds_edgesTo (idx : GraphIndex) (edges : List EdgeRow) (ids : List EdgeId)
+    (nid : NodeId) (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length)
+    (hsound : EdgeToSound idx edges) :
+    (mapLookup (dropEdgeIds idx edges ids).edgesTo nid).getD [] =
+      ((mapLookup idx.edgesTo nid).getD []).filter fun off =>
+        match edgeSlotKey edges off with
+        | some key => !ids.contains key
+        | none => true := by
+  induction ids generalizing idx with
+  | nil =>
+    simp [dropEdgeIds]
+    symm
+    apply List.filter_eq_self.mpr
+    intro off _
+    cases edgeSlotKey edges off <;> simp
+  | cons eid rest ih =>
+    have hwf' := dropActiveEdge_preserves_wf idx edges eid hwf
+    have hrowOk' := dropActiveEdge_range idx edges eid hwf hrowOk
+    have hsound' := dropActiveEdge_to_sound idx edges eid hwf hrowOk hsound
+    have ih' := ih (dropActiveEdge idx edges eid) hwf' hrowOk' hsound'
+    have hdrop := dropActiveEdge_edgesTo idx edges eid nid hwf hrowOk hsound
+    simp [dropEdgeIds] at ih' ⊢
+    rw [ih', hdrop, List.filter_filter]
+    apply List.filter_congr
+    intro off hoff
+    rcases hsound nid off hoff with ⟨row, hget, _, _⟩
+    have hret := retainEdgeId_eq_keep edges eid off ⟨row, hget⟩
+    cases hk : edgeSlotKey edges off with
+    | none =>
+      simp [edgeSlotKey, hget] at hk
+    | some key =>
+      simp [hk, hret]
+      by_cases h : key = eid
+      · subst h
+        simp
+      · simp [h]
+
+theorem dropEdgeIds_edgesTo_perm (idx : GraphIndex) (edges : List EdgeRow)
+    (ids₁ ids₂ : List EdgeId) (hp : ids₁.Perm ids₂) (nid : NodeId)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length)
+    (hsound : EdgeToSound idx edges) :
+    (mapLookup (dropEdgeIds idx edges ids₁).edgesTo nid).getD [] =
+      (mapLookup (dropEdgeIds idx edges ids₂).edgesTo nid).getD [] := by
+  rw [dropEdgeIds_edgesTo idx edges ids₁ nid hwf hrowOk hsound,
+    dropEdgeIds_edgesTo idx edges ids₂ nid hwf hrowOk hsound]
+  apply List.filter_congr
+  intro off _
+  cases edgeSlotKey edges off with
+  | none =>
+    simp
+  | some key =>
+    simp [List.contains_eq_mem, hp.mem_iff]
+
+theorem dropEdgesTouchingOrder_perm (idx : GraphIndex) (edges : List EdgeRow)
+    (order₁ order₂ : List EdgeId) (hp : order₁.Perm order₂)
+    (_hnodup : order₁.Nodup)
+    (hwf : LiveSlotsWF idx.activeEdges (edgeSlotKey edges))
+    (hrowOk : ∀ key off, idx.activeEdges.offset key = some off → off < edges.length)
+    (hfrom : EdgeFromSound idx edges) (hto : EdgeToSound idx edges) :
+    (dropEdgesTouchingOrder idx edges order₁).activeEdges.liveRev =
+        (dropEdgesTouchingOrder idx edges order₂).activeEdges.liveRev ∧
+      (∀ key, (dropEdgesTouchingOrder idx edges order₁).activeEdges.offset key =
+        (dropEdgesTouchingOrder idx edges order₂).activeEdges.offset key) ∧
+      (∀ nid, (mapLookup (dropEdgesTouchingOrder idx edges order₁).edgesFrom nid).getD [] =
+        (mapLookup (dropEdgesTouchingOrder idx edges order₂).edgesFrom nid).getD []) ∧
+      (∀ nid, (mapLookup (dropEdgesTouchingOrder idx edges order₁).edgesTo nid).getD [] =
+        (mapLookup (dropEdgesTouchingOrder idx edges order₂).edgesTo nid).getD []) := by
+  have hfold : ∀ order, dropEdgesTouchingOrder idx edges order = dropEdgeIds idx edges order := by
+    intro order
+    rfl
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simpa [hfold] using dropEdgeIds_liveRev_perm idx edges order₁ order₂ hp hwf hrowOk
+  · intro key
+    simpa [hfold] using dropEdgeIds_offset_perm idx edges order₁ order₂ hp key hwf hrowOk
+  · intro nid
+    simpa [hfold] using dropEdgeIds_edgesFrom_perm idx edges order₁ order₂ hp nid hwf hrowOk hfrom
+  · intro nid
+    simpa [hfold] using dropEdgeIds_edgesTo_perm idx edges order₁ order₂ hp nid hwf hrowOk hto
+
 end GraphIndexSpec
