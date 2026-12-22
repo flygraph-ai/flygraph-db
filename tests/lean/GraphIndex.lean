@@ -18357,4 +18357,255 @@ theorem rebuild_claimLease_eq_core (s : RecState) (cid : ClaimId) :
       simpa [hg] using hlook'
     simp [claimLeaseRow, GraphState.claimLease, toCore, hL, hget, hrev, pred]
 
+theorem rebuild_retiredClaims_contains (s : RecState) (cid : ClaimId) :
+    listContains
+        (s.claims.foldl
+          (fun acc row => if row.kind == kRetired then setInsert acc row.claimId else acc) [])
+        cid =
+      claimRetiredIn s.claims cid := by
+  have hfold := retiredFold_contains (fun row : ClaimRow => row.claimId)
+    (fun row => row.kind == kRetired) s.claims [] cid
+  simpa [claimRetiredIn, listContains] using hfold
+
+theorem zipIdx_pairwise_from_claims (claims : List ClaimRow) (i : Nat) :
+    (claims.zipIdx i).Pairwise (fun a b => a.2 < b.2) := by
+  induction claims generalizing i with
+  | nil =>
+    simp
+  | cons row rest ih =>
+    rw [List.zipIdx_cons, List.pairwise_cons]
+    constructor
+    · intro p hp
+      have h := List.mem_zipIdx hp
+      exact Nat.lt_of_succ_le h.1
+    · exact ih (i + 1)
+
+theorem zipIdx_reverse_pairwise_claims (claims : List ClaimRow) :
+    claims.zipIdx.reverse.Pairwise (fun a b => b.2 < a.2) := by
+  simpa [List.pairwise_reverse] using zipIdx_pairwise_from_claims claims 0
+
+theorem leasePick_rows_pairwise (claims : List ClaimRow) (retiredClaims : List ClaimId)
+    (retiredNodes : List NodeId) (xs : List (ClaimRow × Nat))
+    (rows : List Nat) (byNode : List (NodeId × List Nat))
+    (hxs : xs.Pairwise (fun a b => b.2 < a.2))
+    (hrows : rows.Pairwise (· < ·))
+    (hsep : ∀ r ∈ rows, ∀ p ∈ xs, p.2 < r) :
+    (leasePickFold claims retiredClaims retiredNodes xs (rows, byNode)).1.Pairwise (· < ·) := by
+  induction xs generalizing rows byNode with
+  | nil =>
+    simpa [leasePickFold] using hrows
+  | cons p rest ih =>
+    have hrest : rest.Pairwise (fun a b => b.2 < a.2) := (List.pairwise_cons.mp hxs).2
+    have hp : ∀ q ∈ rest, q.2 < p.2 := (List.pairwise_cons.mp hxs).1
+    have hfold :
+        leasePickFold claims retiredClaims retiredNodes (p :: rest) (rows, byNode) =
+          leasePickFold claims retiredClaims retiredNodes rest
+            (leasePickStep claims retiredClaims retiredNodes (rows, byNode) p) :=
+      rfl
+    rw [hfold]
+    cases hlive :
+        (p.1.kind == kLease && !listContains retiredClaims p.1.claimId &&
+          !listContains retiredNodes p.1.nodeId) with
+    | false =>
+      have hstep :
+          leasePickStep claims retiredClaims retiredNodes (rows, byNode) p = (rows, byNode) := by
+        simp [leasePickStep, hlive]
+      rw [hstep]
+      exact ih rows byNode hrest hrows (fun r hr q hq => hsep r hr q (List.mem_cons_of_mem p hq))
+    | true =>
+      have hstep :
+          leasePickStep claims retiredClaims retiredNodes (rows, byNode) p =
+            (p.2 :: rows, pushListMap byNode p.1.nodeId p.2) := by
+        simp [leasePickStep, hlive]
+      rw [hstep]
+      have hrows' : (p.2 :: rows).Pairwise (· < ·) := by
+        rw [List.pairwise_cons]
+        exact ⟨fun r hr => hsep r hr p (by simp), hrows⟩
+      have hsep' : ∀ r ∈ p.2 :: rows, ∀ q ∈ rest, q.2 < r := by
+        intro r hr q hq
+        cases hr with
+        | head =>
+          exact hp q hq
+        | tail _ hr' =>
+          exact Nat.lt_trans (hp q hq) (hsep r hr' p (by simp))
+      exact ih _ _ hrest hrows' hsep'
+
+theorem leaseRowLive_pick (claims : List ClaimRow) (retiredClaims : List ClaimId)
+    (retiredNodes : List NodeId) (nr : NodeId → Bool) (p : ClaimRow × Nat)
+    (hretC : ∀ cid, listContains retiredClaims cid = claimRetiredIn claims cid)
+    (hretN : ∀ nid, listContains retiredNodes nid = nr nid)
+    (hget : listGet? claims p.2 = some p.1) :
+    (p.1.kind == kLease && !listContains retiredClaims p.1.claimId &&
+        !listContains retiredNodes p.1.nodeId) =
+      leaseRowLive claims nr p.2 := by
+  simp [leaseRowLive, hget, hretC, hretN]
+
+theorem leasePick_mem_acc (claims : List ClaimRow) (retiredClaims : List ClaimId)
+    (retiredNodes : List NodeId) (nr : NodeId → Bool)
+    (hretC : ∀ cid, listContains retiredClaims cid = claimRetiredIn claims cid)
+    (hretN : ∀ nid, listContains retiredNodes nid = nr nid)
+    (xs : List (ClaimRow × Nat)) (rows : List Nat) (byNode : List (NodeId × List Nat))
+    (hzip : ∀ p ∈ xs, listGet? claims p.2 = some p.1)
+    (r : Nat) :
+    r ∈ (leasePickFold claims retiredClaims retiredNodes xs (rows, byNode)).1 ↔
+      r ∈ rows ∨
+        ∃ p ∈ xs, p.2 = r ∧ leaseRowLive claims nr r = true := by
+  induction xs generalizing rows byNode with
+  | nil =>
+    simp [leasePickFold]
+  | cons p rest ih =>
+    have hrestZip : ∀ q ∈ rest, listGet? claims q.2 = some q.1 :=
+      fun q hq => hzip q (List.mem_cons_of_mem p hq)
+    have hp := hzip p (by simp)
+    have hfold :
+        leasePickFold claims retiredClaims retiredNodes (p :: rest) (rows, byNode) =
+          leasePickFold claims retiredClaims retiredNodes rest
+            (leasePickStep claims retiredClaims retiredNodes (rows, byNode) p) :=
+      rfl
+    rw [hfold]
+    have hpick := leaseRowLive_pick claims retiredClaims retiredNodes nr p hretC hretN hp
+    cases hlive :
+        (p.1.kind == kLease && !listContains retiredClaims p.1.claimId &&
+          !listContains retiredNodes p.1.nodeId) with
+    | false =>
+      have hstep :
+          leasePickStep claims retiredClaims retiredNodes (rows, byNode) p = (rows, byNode) := by
+        simp [leasePickStep, hlive]
+      rw [hstep, ih rows byNode hrestZip]
+      constructor
+      · intro h
+        rcases h with hin | ⟨q, hq, heq, hliveq⟩
+        · exact Or.inl hin
+        · exact Or.inr ⟨q, List.mem_cons_of_mem p hq, heq, hliveq⟩
+      · intro h
+        rcases h with hin | ⟨q, hq, heq, hliveq⟩
+        · exact Or.inl hin
+        · cases hq with
+          | head =>
+            subst heq
+            have : leaseRowLive claims nr p.2 = false := by
+              simpa [hpick] using hlive
+            simp [this] at hliveq
+          | tail _ hq' =>
+            exact Or.inr ⟨q, hq', heq, hliveq⟩
+    | true =>
+      have hstep :
+          leasePickStep claims retiredClaims retiredNodes (rows, byNode) p =
+            (p.2 :: rows, pushListMap byNode p.1.nodeId p.2) := by
+        simp [leasePickStep, hlive]
+      rw [hstep, ih _ _ hrestZip]
+      constructor
+      · intro h
+        rcases h with hin | ⟨q, hq, heq, hliveq⟩
+        · have hmem : r = p.2 ∨ r ∈ rows := by
+            simpa using hin
+          cases hmem with
+          | inl heq =>
+            have hlivep : leaseRowLive claims nr p.2 = true := by
+              simpa [hpick] using hlive
+            exact Or.inr ⟨p, by simp, heq.symm, by simpa [heq] using hlivep⟩
+          | inr hin' =>
+            exact Or.inl hin'
+        · exact Or.inr ⟨q, List.mem_cons_of_mem p hq, heq, hliveq⟩
+      · intro h
+        rcases h with hin | ⟨q, hq, heq, hliveq⟩
+        · exact Or.inl (List.mem_cons_of_mem p.2 hin)
+        · cases hq with
+          | head =>
+            subst heq
+            exact Or.inl (by simp)
+          | tail _ hq' =>
+            exact Or.inr ⟨q, hq', heq, hliveq⟩
+
+theorem leaseRowLive_toCore (s : RecState) (r : Nat) :
+    leaseRowLive s.claims (toCore s).nodeRetired r =
+      leaseRowLive s.claims (nodeRetiredIn s.nodes) r := by
+  cases hg : listGet? s.claims r with
+  | none =>
+    simp [leaseRowLive, hg]
+  | some c =>
+    have := nodeRetiredIn_toCore s c.nodeId
+    simp [leaseRowLive, hg, this]
+
+theorem rebuild_liveLease_rows_canonical (s : RecState) :
+    (rebuildIndex s).liveLeases.rows =
+      liveLeaseRows s.claims (toCore s).nodeRetired := by
+  let retiredClaims :=
+    s.claims.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.claimId else acc) []
+  let retiredNodes :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  have hrows : (rebuildIndex s).liveLeases.rows =
+      (leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])).1 := by
+    simp [rebuildIndex, LiveSlots.reindex, retiredClaims, retiredNodes]
+  have hretC : ∀ cid, listContains retiredClaims cid = claimRetiredIn s.claims cid :=
+    rebuild_retiredClaims_contains s
+  have hretN : ∀ nid, listContains retiredNodes nid = nodeRetiredIn s.nodes nid :=
+    rebuild_retiredNodes_contains s
+  have hzip : ∀ p ∈ s.claims.zipIdx.reverse, listGet? s.claims p.2 = some p.1 := by
+    intro p hp
+    have hp' : p ∈ s.claims.zipIdx := (List.reverse_perm s.claims.zipIdx).mem_iff.mp hp
+    exact zipIdx_get_claim s.claims p hp'
+  have hpw := leasePick_rows_pairwise s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse
+    [] [] (zipIdx_reverse_pairwise_claims s.claims) (by simp) (by intro r hr; simp at hr)
+  have hcan := range_filter_pairwise s.claims.length
+    (leaseRowLive s.claims (toCore s).nodeRetired)
+  rw [hrows]
+  apply eq_of_pairwise_lt_mem _ _ hpw hcan
+  intro r
+  constructor
+  · intro hr
+    have hmem := (leasePick_mem_acc s.claims retiredClaims retiredNodes (nodeRetiredIn s.nodes)
+      hretC hretN s.claims.zipIdx.reverse [] [] hzip r).mp hr
+    rcases hmem with hin | ⟨p, hp, heq, hlive⟩
+    · simp at hin
+    · have hpz : p ∈ s.claims.zipIdx := (List.reverse_perm s.claims.zipIdx).mem_iff.mp hp
+      have hlt : r < s.claims.length := by
+        have := zipIdx_snd_lt s.claims p hpz
+        simpa [heq] using this
+      have hlive' : leaseRowLive s.claims (toCore s).nodeRetired r = true := by
+        simpa [leaseRowLive_toCore] using hlive
+      exact (mem_range_filter s.claims.length r
+        (leaseRowLive s.claims (toCore s).nodeRetired)).mpr ⟨hlt, hlive'⟩
+  · intro hr
+    have hf := (mem_range_filter s.claims.length r
+      (leaseRowLive s.claims (toCore s).nodeRetired)).mp hr
+    have hget : listGet? s.claims r = some s.claims[r] := List.getElem?_eq_getElem hf.1
+    have hp : (s.claims[r], r) ∈ s.claims.zipIdx := by
+      have hget : s.claims.zipIdx[r]? = some (s.claims[r], r) := by
+        simp [List.getElem?_zipIdx, hf.1]
+      exact List.mem_of_getElem? hget
+    have hp' : (s.claims[r], r) ∈ s.claims.zipIdx.reverse :=
+      (List.reverse_perm s.claims.zipIdx).mem_iff.mpr hp
+    have hlive : leaseRowLive s.claims (nodeRetiredIn s.nodes) r = true := by
+      simpa [leaseRowLive_toCore] using hf.2
+    exact (leasePick_mem_acc s.claims retiredClaims retiredNodes (nodeRetiredIn s.nodes)
+      hretC hretN s.claims.zipIdx.reverse [] [] hzip r).mpr
+      (Or.inr ⟨(s.claims[r], r), hp', rfl, hlive⟩)
+
+theorem rebuild_leases_canonical (s : RecState) (hreach : Reachable (toCore s)) :
+    LeasesCanonical (rebuildIndex s) s.claims (toCore s).nodeRetired := by
+  have hrep := rebuild_liveLeases_represents s hreach
+  have hrows := rebuild_liveLease_rows_canonical s
+  have hlive := rebuild_liveLeases_rows s
+  refine ⟨?_, ?_⟩
+  · have hrep' : RepresentsSlots (rebuildIndex s).liveLeases (leaseSlotKey s.claims)
+        (rebuildIndex s).liveLeases.rows := hrep
+    have hliveRows : (rebuildIndex s).liveLeases.liveRows =
+        liveLeaseRows s.claims (toCore s).nodeRetired := by
+      rw [hlive, hrows]
+    refine ⟨hrep'.wf, hliveRows, ?_⟩
+    intro k
+    have := hrep'.lookup k
+    rw [this]
+    have hrowsEq : (rebuildIndex s).liveLeases.rows =
+        liveLeaseRows s.claims (toCore s).nodeRetired := hrows
+    have hliveEq : (rebuildIndex s).liveLeases.liveRows =
+        (rebuildIndex s).liveLeases.rows := hlive
+    rw [← hliveEq, hliveRows]
+  · intro r hr
+    have hmem : r ∈ (rebuildIndex s).liveLeases.rows := hr
+    have : r ∈ liveLeaseRows s.claims (toCore s).nodeRetired := by
+      simpa [rebuild_liveLease_rows_canonical] using hmem
+    exact liveLeaseRows_lt s.claims (toCore s).nodeRetired r this
+
 end GraphIndexSpec
