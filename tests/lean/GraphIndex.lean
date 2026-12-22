@@ -21021,4 +21021,85 @@ theorem nodeHistoryQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
   intro r hr
   simp [hrec]
 
+theorem zipIdx_get_claim_row (claims : List ClaimRow) (p : ClaimRow × Nat)
+    (hp : p ∈ claims.zipIdx) :
+    listGet? claims p.2 = some p.1 :=
+  zipIdx_get_claim claims p hp
+
+theorem filterMap_zip_claim_offsets (claims : List ClaimRow) (xs : List (ClaimRow × Nat))
+    (hxs : ∀ p ∈ xs, listGet? claims p.2 = some p.1) :
+    (xs.map (·.2)).filterMap (fun i => listGet? claims i) = xs.map (·.1) := by
+  induction xs with
+  | nil =>
+    simp
+  | cons p rest ih =>
+    have hp := hxs p List.mem_cons_self
+    have hrest : ∀ q ∈ rest, listGet? claims q.2 = some q.1 :=
+      fun q hq => hxs q (List.mem_cons_of_mem p hq)
+    simp [hp, ih hrest]
+
+theorem claimHistoryOffsets_filterMap (claims : List ClaimRow) (nid : NodeId) :
+    (claimHistoryOffsets claims nid).filterMap (fun i => listGet? claims i) =
+      claims.filter fun c => c.nodeId == nid := by
+  rw [claimHistoryOffsets_zip]
+  have hxs : ∀ p ∈ claims.zipIdx.filter fun p => p.1.nodeId == nid,
+      listGet? claims p.2 = some p.1 := by
+    intro p hp
+    exact zipIdx_get_claim claims p (List.mem_filter.mp hp).1
+  rw [filterMap_zip_claim_offsets claims _ hxs]
+  exact zipIdx_filter_map_fst claims (fun c => c.nodeId == nid)
+
+theorem claimHistoryOffsets_bound (claims : List ClaimRow) (nid : NodeId) (i : Nat)
+    (hi : i ∈ claimHistoryOffsets claims nid) :
+    (listGet? claims i).isSome := by
+  have hzip := claimHistoryOffsets_zip claims nid
+  have : i ∈ (claims.zipIdx.filter fun p => p.1.nodeId == nid).map (·.2) := by
+    simpa [hzip] using hi
+  have ⟨p, hp, hid⟩ := List.mem_map.mp this
+  have hget := zipIdx_get_claim claims p (List.mem_filter.mp hp).1
+  simp [← hid, hget]
+
+theorem claimHistoryQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) (nid : NodeId) :
+    claimHistoryQ s nid = (toCore s).claimHistory nid := by
+  have hlist := hrep.2.2.2.2.1.2.2.2.1 nid
+  have hbound : ∀ i ∈ claimHistoryOffsets s.claims nid, (listGet? s.claims i).isSome :=
+    fun i hi => claimHistoryOffsets_bound s.claims nid i hi
+  have hrows := claimHistoryOffsets_filterMap s.claims nid
+  have hrec : ∀ eid, recordedAtQ s eid = (toCore s).recordedAt eid :=
+    fun eid => recordedAtQ_eq_core s hreach eid
+  have hcore : (toCore s).claimHistory nid =
+      (s.claims.reverse.filter fun c => c.nodeId == nid).map
+        fun c => ((toCore s).recordedAt c.eventId, c) := by
+    simp [GraphState.claimHistory, toCore]
+  have hmap :
+      ((claimHistoryOffsets s.claims nid).reverse.filterMap fun i =>
+          match listGet? s.claims i with
+          | some c => some (recordedAtQ s c.eventId, c)
+          | none => none) =
+        ((claimHistoryOffsets s.claims nid).reverse.filterMap fun i => listGet? s.claims i).map
+          fun c => (recordedAtQ s c.eventId, c) := by
+    generalize hxs : claimHistoryOffsets s.claims nid = xs
+    have hbound' : ∀ i ∈ xs, (listGet? s.claims i).isSome := by
+      intro i hi
+      exact hbound i (by simpa [hxs] using hi)
+    clear hbound hxs
+    induction xs with
+    | nil =>
+      simp
+    | cons i rest ih =>
+      have hi := hbound' i List.mem_cons_self
+      have hrest : ∀ j ∈ rest, (listGet? s.claims j).isSome :=
+        fun j hj => hbound' j (List.mem_cons_of_mem i hj)
+      cases hg : listGet? s.claims i with
+      | none =>
+        simp [hg] at hi
+      | some c =>
+        simp [List.reverse_cons, List.filterMap_append, hg, ih hrest]
+  unfold claimHistoryQ
+  rw [hlist, hmap, hcore, List.filterMap_reverse, hrows, List.filter_reverse]
+  apply List.map_congr_left
+  intro c hc
+  simp [hrec]
+
 end GraphIndexSpec
