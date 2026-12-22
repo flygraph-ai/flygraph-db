@@ -4400,7 +4400,8 @@ def ClaimsRepresent (idx : GraphIndex) (s : RecState) : Prop :=
     (∀ cid, listContains idx.retiredClaims cid = (toCore s).claimRetired cid) ∧
       (∀ cid, claimLeaseRow s.claims idx cid = (toCore s).claimLease cid) ∧
         (∀ nid, (mapLookup idx.claimHistory nid).getD [] = claimHistoryOffsets s.claims nid) ∧
-          LeasesCanonical idx s.claims (toCore s).nodeRetired
+          LeasesCanonical idx s.claims (toCore s).nodeRetired ∧
+            (∀ cid i, mapLookup idx.claimLease cid = some i → i < s.claims.length)
 
 def IndexRepresents (s : RecState) : Prop :=
   KindsRepresent s.index (toCore s) ∧
@@ -6980,8 +6981,8 @@ theorem addKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
     have hclaims' : s'.claims = s.claims := addKind_claims s ev k
     have hnodes' : (toCore s').nodes = (toCore s).nodes := by simp [hto']
     have hclaimsCore : (toCore s').claims = (toCore s).claims := by simp [hto']
-    rcases hc with ⟨h1, h2, h3, h4, h5⟩
-    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    rcases hc with ⟨h1, h2, h3, h4, h5, h6⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro cid
       simpa [hidx, hclaimsCore, GraphState.claimExists] using h1 cid
     · intro cid
@@ -6996,6 +6997,9 @@ theorem addKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
         funext nid
         simp [GraphState.nodeRetired, hnodes']
       simpa [LeasesCanonical, hidx, hclaims', hnr] using h5
+    · intro cid i hlook
+      have := h6 cid i (by simpa [hidx] using hlook)
+      simpa [hclaims'] using this
   have hfrom : EdgeFromSound s'.index s'.edges := by
     simpa [EdgeFromSound, addKind_edgesFrom, addKind_activeEdges, addKind_edges, s', ev] using
       hrep.2.2.2.2.2.1
@@ -7405,8 +7409,8 @@ theorem retireKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
     have hclaims' : s'.claims = s.claims := retireKind_claims s ev k
     have hnodes' : (toCore s').nodes = (toCore s).nodes := by simp [hto']
     have hclaimsCore : (toCore s').claims = (toCore s).claims := by simp [hto']
-    rcases hc with ⟨h1, h2, h3, h4, h5⟩
-    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    rcases hc with ⟨h1, h2, h3, h4, h5, h6⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro cid
       simpa [hidx, hclaimsCore, GraphState.claimExists] using h1 cid
     · intro cid
@@ -7421,6 +7425,9 @@ theorem retireKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
         funext nid
         simp [GraphState.nodeRetired, hnodes']
       simpa [LeasesCanonical, hidx, hclaims', hnr] using h5
+    · intro cid i hlook
+      have := h6 cid i (by simpa [hidx] using hlook)
+      simpa [hclaims'] using this
   have hfrom : EdgeFromSound s'.index s'.edges := by
     simpa [EdgeFromSound, retireKind_edgesFrom, retireKind_activeEdges, retireKind_edges, s', ev] using
       hrep.2.2.2.2.2.1
@@ -7821,16 +7828,45 @@ theorem claim_fresh_of_not_exists (s : RecState) (cid : ClaimId)
     exact ⟨c, hmem, by simp [heq]⟩
   simp [h] at this
 
+theorem noteClaim_lease_bound (idx : GraphIndex) (claims : List ClaimRow) (row : ClaimRow)
+    (hkind : row.kind = kLease)
+    (hbound : ∀ cid i, mapLookup idx.claimLease cid = some i → i < claims.length) :
+    ∀ cid i, mapLookup (noteClaim idx (claims ++ [row]) claims.length).claimLease cid = some i →
+      i < (claims ++ [row]).length := by
+  intro cid i hlook
+  have hfields := noteClaim_lease_fields idx claims row hkind
+  rw [hfields.2.2.1] at hlook
+  by_cases hid : row.claimId = cid
+  · have : i = claims.length := by
+      have hins := mapLookup_insert_eq idx.claimLease cid claims.length
+      rw [hid] at hlook
+      rw [hins] at hlook
+      exact (Option.some.inj hlook).symm
+    simp [this]
+  · have hne : cid ≠ row.claimId := Ne.symm hid
+    have : mapLookup idx.claimLease cid = some i := by
+      simpa [mapLookup_insert_ne idx.claimLease row.claimId cid claims.length hne] using hlook
+    simpa using Nat.lt_succ_of_lt (hbound cid i this)
+
+theorem noteClaim_retired_bound (idx : GraphIndex) (claims : List ClaimRow) (row : ClaimRow)
+    (hkind : row.kind = kRetired)
+    (hbound : ∀ cid i, mapLookup idx.claimLease cid = some i → i < claims.length) :
+    ∀ cid i, mapLookup (noteClaim idx (claims ++ [row]) claims.length).claimLease cid = some i →
+      i < (claims ++ [row]).length := by
+  intro cid i hlook
+  have hfields := noteClaim_retired_fields idx claims row hkind
+  rw [hfields.2.2.1] at hlook
+  simpa using Nat.lt_succ_of_lt (hbound cid i hlook)
+
 theorem noteClaim_lease_claims (idx : GraphIndex) (s : RecState) (row : ClaimRow)
     (hrep : ClaimsRepresent idx s)
     (hsets : SetsRepresent idx (toCore s))
     (hkind : row.kind = kLease)
     (hfresh : (toCore s).claimExists row.claimId = false)
-    (hnode : (toCore s).nodeRetired row.nodeId = false)
-    (hbound : ∀ cid i, mapLookup idx.claimLease cid = some i → i < s.claims.length) :
+    (hnode : (toCore s).nodeRetired row.nodeId = false) :
     ClaimsRepresent (noteClaim idx (s.claims ++ [row]) s.claims.length)
       { s with claims := s.claims ++ [row] } := by
-  rcases hrep with ⟨h1, h2, h3, h4, h5⟩
+  rcases hrep with ⟨h1, h2, h3, h4, h5, hbound⟩
   have hfields := noteClaim_lease_fields idx s.claims row hkind
   have hto : toCore { s with claims := s.claims ++ [row] } =
       { toCore s with claims := row :: (toCore s).claims } :=
@@ -7847,7 +7883,7 @@ theorem noteClaim_lease_claims (idx : GraphIndex) (s : RecState) (row : ClaimRow
     hsets.2.1
   have hcan := noteClaim_lease_canonical idx s.claims row (toCore s).nodeRetired h5 hkind
     hretC hretN (claim_fresh_of_not_exists s row.claimId hfresh) hnode
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro cid
     have hex := h1 cid
     have hset := setInsert_contains idx.claimExists row.claimId cid
@@ -7908,14 +7944,18 @@ theorem noteClaim_lease_claims (idx : GraphIndex) (s : RecState) (row : ClaimRow
       have hpush := pushListMap_lookup_ne idx.claimHistory row.nodeId nid s.claims.length hne
       simp [hfields.2.1, claimHistoryOffsets_append, hn, hpush, hold]
   · simpa [LeasesCanonical, hnr] using hcan
+  · intro cid i hlook
+    have hfields' := noteClaim_lease_fields idx s.claims row hkind
+    have hpres := noteClaim_lease_bound idx s.claims row hkind hbound cid i (by
+      simpa [hfields'] using hlook)
+    simpa using hpres
 
 theorem noteClaim_retired_claims (idx : GraphIndex) (s : RecState) (row : ClaimRow)
     (hrep : ClaimsRepresent idx s)
-    (hkind : row.kind = kRetired)
-    (hbound : ∀ cid i, mapLookup idx.claimLease cid = some i → i < s.claims.length) :
+    (hkind : row.kind = kRetired) :
     ClaimsRepresent (noteClaim idx (s.claims ++ [row]) s.claims.length)
       { s with claims := s.claims ++ [row] } := by
-  rcases hrep with ⟨h1, h2, h3, h4, h5⟩
+  rcases hrep with ⟨h1, h2, h3, h4, h5, hbound⟩
   have hfields := noteClaim_retired_fields idx s.claims row hkind
   have hto : toCore { s with claims := s.claims ++ [row] } =
       { toCore s with claims := row :: (toCore s).claims } :=
@@ -7925,7 +7965,7 @@ theorem noteClaim_retired_claims (idx : GraphIndex) (s : RecState) (row : ClaimR
     funext nid
     simp [hto, GraphState.nodeRetired]
   have hcan := noteClaim_retired_canonical idx s.claims row (toCore s).nodeRetired h5 hkind
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro cid
     have hex := h1 cid
     have hset := setInsert_contains idx.claimExists row.claimId cid
@@ -7961,36 +8001,85 @@ theorem noteClaim_retired_claims (idx : GraphIndex) (s : RecState) (row : ClaimR
       have hpush := pushListMap_lookup_ne idx.claimHistory row.nodeId nid s.claims.length hne
       simp [hfields.2.1, claimHistoryOffsets_append, hn, hpush, hold]
   · simpa [LeasesCanonical, hnr] using hcan
+  · intro cid i hlook
+    have hfields' := noteClaim_retired_fields idx s.claims row hkind
+    have hpres := noteClaim_retired_bound idx s.claims row hkind hbound cid i (by
+      simpa [hfields'] using hlook)
+    simpa using hpres
 
-theorem noteClaim_lease_bound (idx : GraphIndex) (claims : List ClaimRow) (row : ClaimRow)
-    (hkind : row.kind = kLease)
-    (hbound : ∀ cid i, mapLookup idx.claimLease cid = some i → i < claims.length) :
-    ∀ cid i, mapLookup (noteClaim idx (claims ++ [row]) claims.length).claimLease cid = some i →
-      i < (claims ++ [row]).length := by
-  intro cid i hlook
-  have hfields := noteClaim_lease_fields idx claims row hkind
-  rw [hfields.2.2.1] at hlook
-  by_cases hid : row.claimId = cid
-  · have : i = claims.length := by
-      have hins := mapLookup_insert_eq idx.claimLease cid claims.length
-      rw [hid] at hlook
-      rw [hins] at hlook
-      exact (Option.some.inj hlook).symm
-    simp [this]
-  · have hne : cid ≠ row.claimId := Ne.symm hid
-    have : mapLookup idx.claimLease cid = some i := by
-      simpa [mapLookup_insert_ne idx.claimLease row.claimId cid claims.length hne] using hlook
-    simpa using Nat.lt_succ_of_lt (hbound cid i this)
+theorem zipIdx_snd_lt {α : Type} (xs : List α) (p : α × Nat) (hp : p ∈ xs.zipIdx) :
+    p.2 < xs.length := by
+  have h := List.mem_zipIdx hp
+  simpa using h.2.1
 
-theorem noteClaim_retired_bound (idx : GraphIndex) (claims : List ClaimRow) (row : ClaimRow)
-    (hkind : row.kind = kRetired)
-    (hbound : ∀ cid i, mapLookup idx.claimLease cid = some i → i < claims.length) :
-    ∀ cid i, mapLookup (noteClaim idx (claims ++ [row]) claims.length).claimLease cid = some i →
-      i < (claims ++ [row]).length := by
+theorem claimLeaseFold_bound (claims : List ClaimRow) (xs : List (ClaimRow × Nat))
+    (acc : List (ClaimId × Nat))
+    (hacc : ∀ cid i, mapLookup acc cid = some i → i < claims.length)
+    (hxs : ∀ p ∈ xs, p.2 < claims.length) :
+    ∀ cid i,
+      mapLookup
+          (xs.foldl
+            (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) acc)
+          cid =
+        some i →
+      i < claims.length := by
+  induction xs generalizing acc with
+  | nil =>
+    intro cid i hlook
+    exact hacc cid i hlook
+  | cons p rest ih =>
+    intro cid i hlook
+    have hrest : ∀ q ∈ rest, q.2 < claims.length :=
+      fun q hq => hxs q (List.mem_cons_of_mem p hq)
+    have hp : p.2 < claims.length := hxs p (by simp)
+    by_cases hk : p.1.kind = kLease
+    · have hacc' : ∀ cid i, mapLookup (mapInsert acc p.1.claimId p.2) cid = some i →
+          i < claims.length := by
+        intro cid i hl
+        by_cases hid : p.1.claimId = cid
+        · have hins := mapLookup_insert_eq acc cid p.2
+          rw [hid] at hl
+          rw [hins] at hl
+          have : i = p.2 := (Option.some.inj hl).symm
+          simpa [this] using hp
+        · have hne : cid ≠ p.1.claimId := Ne.symm hid
+          have : mapLookup acc cid = some i := by
+            simpa [mapLookup_insert_ne acc p.1.claimId cid p.2 hne] using hl
+          exact hacc cid i this
+      have hfold :
+          (p :: rest).foldl
+              (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) acc =
+            rest.foldl
+              (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc)
+              (mapInsert acc p.1.claimId p.2) := by
+        simp [List.foldl_cons, hk]
+      rw [hfold] at hlook
+      exact ih _ hacc' hrest cid i hlook
+    · have hfold :
+          (p :: rest).foldl
+              (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) acc =
+            rest.foldl
+              (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) acc := by
+        simp [List.foldl_cons, hk]
+      rw [hfold] at hlook
+      exact ih acc hacc hrest cid i hlook
+
+theorem rebuild_claimLease_bound (s : RecState) :
+    ∀ cid i, mapLookup (rebuildIndex s).claimLease cid = some i → i < s.claims.length := by
   intro cid i hlook
-  have hfields := noteClaim_retired_fields idx claims row hkind
-  rw [hfields.2.2.1] at hlook
-  simpa using Nat.lt_succ_of_lt (hbound cid i hlook)
+  have hmap : (rebuildIndex s).claimLease =
+      s.claims.zipIdx.foldl
+        (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) [] := by
+    simp [rebuildIndex]
+  rw [hmap] at hlook
+  exact claimLeaseFold_bound s.claims s.claims.zipIdx []
+    (by intro cid i h; simp [mapLookup] at h) (fun p hp => zipIdx_snd_lt s.claims p hp) cid i hlook
+
+theorem genesis_claimLease_bound (t0 : Timestamp) :
+    ∀ cid i, mapLookup (genesisRec t0).index.claimLease cid = some i →
+      i < (genesisRec t0).claims.length := by
+  intro cid i hlook
+  simp [genesisRec, GraphIndex.empty, mapLookup] at hlook
 
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
