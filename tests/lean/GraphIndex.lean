@@ -15542,6 +15542,7 @@ theorem represents_tombstoneKeys [BEq K] [LawfulBEq K] (slots : LiveSlots K)
     rw [hfilter] at hih
     exact hih
 
+
 theorem edgeToRows_append_node_retired (nodes : List NodeRow) (edges : List EdgeRow)
     (row : NodeRow) (nid : NodeId) (hkind : row.kind = kRetired) :
     edgeToRows (nodes ++ [row]) edges nid =
