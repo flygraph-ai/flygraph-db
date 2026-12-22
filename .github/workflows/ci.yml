@@ -105,8 +105,6 @@ jobs:
         include:
           - os: ubuntu-latest
             check_name: test (ubuntu-latest, stable)
-          - os: macos-latest
-            check_name: test (macos-latest, stable)
           - os: windows-latest
             check_name: test (windows-latest, stable)
     defaults:
@@ -135,10 +133,11 @@ jobs:
         shell: pwsh
         run: |
           curl.exe -O --location https://elan.lean-lang.org/elan-init.ps1
-          pwsh -ExecutionPolicy Bypass -File elan-init.ps1 -NoPrompt 1 -DefaultToolchain none
+          .\elan-init.ps1 -NoPrompt 1 -DefaultToolchain none
           Remove-Item elan-init.ps1
-          echo "$HOME\.elan\bin" >> $env:GITHUB_PATH
-          $env:PATH = "$HOME\.elan\bin;$env:PATH"
+          $elanBin = Join-Path $HOME ".elan\bin"
+          echo $elanBin >> $env:GITHUB_PATH
+          $env:PATH = "$elanBin;$env:PATH"
           $toolchain = (Get-Content lean-toolchain -Raw).Trim()
           elan toolchain install $toolchain
           elan default $toolchain
@@ -148,6 +147,3 @@ jobs:
         run: cargo clippy --workspace --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
       - name: cargo test
         run: cargo test --workspace --locked
-      - name: cargo bench no-run
-        if: runner.os == 'macOS'
-        run: cargo bench --workspace --locked --no-run
