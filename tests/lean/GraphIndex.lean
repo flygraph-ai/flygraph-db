@@ -6094,4 +6094,390 @@ theorem addKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
       simp [holdLook, holdRep, hcoreCh]
   exact ⟨hkinds, hslots, hchanges, hsets, hfrom, htoE⟩
 
+theorem checkOp_retireKind_guards (s : RecState) (now : Timestamp) (k : Kind)
+    (hk : KindsRepresent s.index (toCore s)) :
+    (checkOp s now (.retireKind k)).isOk = (step (toCore s) now (.retireKind k)).isOk := by
+  have hret : kindRetiredQ s k = (toCore s).kindRetired k := (hk k).2
+  have hex : kindExistsQ s k = (toCore s).kindExists k := by
+    simpa [kindExistsQ] using (hk k).1
+  simp [checkOp, step, nextEvent, nextEventRec_eq, hret, hex, Except.isOk]
+  cases isSeedKind k <;> cases (toCore s).kindExists k <;> cases (toCore s).kindRetired k <;> rfl
+
+def retireKindRow (s : RecState) (ev : EventRow) (k : Kind) : VocabRow :=
+  { eventId := ev.eventId, kind := k, action := .retire, version := vocabVersionRec s + 1 }
+
+theorem applyChecked_retireKind_eq (s : RecState) (ev : EventRow) (k : Kind) :
+    applyChecked s ev (.retireKind k) =
+      { s with
+        events := s.events ++ [ev]
+        vocab := s.vocab ++ [retireKindRow s ev k]
+        index :=
+          sealChanges
+            { s with
+              events := s.events ++ [ev]
+              vocab := s.vocab ++ [retireKindRow s ev k]
+              index := noteVocab (noteEvent s.index ev) (retireKindRow s ev k) } } := by
+  unfold applyChecked
+  have hv :
+      vocabVersionRec
+          { s with events := s.events ++ [ev], index := noteEvent s.index ev } =
+        vocabVersionRec s :=
+    vocabVersionRec_events s (s.events ++ [ev]) (noteEvent s.index ev)
+  simp [retireKindRow, hv]
+
+theorem retireKind_nodes (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).nodes = s.nodes := by
+  simp [applyChecked_retireKind_eq]
+
+theorem retireKind_edges (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).edges = s.edges := by
+  simp [applyChecked_retireKind_eq]
+
+theorem retireKind_claims (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).claims = s.claims := by
+  simp [applyChecked_retireKind_eq]
+
+theorem retireKind_kinds (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.kinds = mapInsert s.index.kinds k true := by
+  have hseal := sealChanges_kinds_eq
+    { s with
+      events := s.events ++ [ev]
+      vocab := s.vocab ++ [retireKindRow s ev k]
+      index := noteVocab (noteEvent s.index ev) (retireKindRow s ev k) }
+  rw [applyChecked_retireKind_eq]
+  have hnote : (noteVocab (noteEvent s.index ev) (retireKindRow s ev k)).kinds =
+      mapInsert s.index.kinds k true := by
+    simp [noteVocab, retireKindRow, noteEvent_kinds]
+  simpa [hseal] using hnote
+
+theorem retireKind_activeNodes (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.activeNodes = s.index.activeNodes := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_activeNodes, noteVocab, retireKindRow, noteEvent_activeNodes]
+
+theorem retireKind_activeEdges (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.activeEdges = s.index.activeEdges := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_activeEdges, noteVocab, retireKindRow, noteEvent_field_activeEdges]
+
+theorem retireKind_liveLeases (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.liveLeases = s.index.liveLeases := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_liveLeases, noteVocab, retireKindRow, noteEvent_liveLeases]
+
+theorem retireKind_nodeExists (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.nodeExists = s.index.nodeExists := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_nodeExists, noteVocab, retireKindRow, noteEvent_nodeExists]
+
+theorem retireKind_retiredNodes (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.retiredNodes = s.index.retiredNodes := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_retiredNodes, noteVocab, retireKindRow, noteEvent_retiredNodes]
+
+theorem retireKind_edgeExists (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.edgeExists = s.index.edgeExists := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_edgeExists, noteVocab, retireKindRow, noteEvent_edgeExists]
+
+theorem retireKind_retiredEdges (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.retiredEdges = s.index.retiredEdges := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_retiredEdges, noteVocab, retireKindRow, noteEvent_retiredEdges]
+
+theorem retireKind_claimExists (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.claimExists = s.index.claimExists := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_claimExists, noteVocab, retireKindRow, noteEvent_claimExists]
+
+theorem retireKind_retiredClaims (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.retiredClaims = s.index.retiredClaims := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_retiredClaims, noteVocab, retireKindRow, noteEvent_retiredClaims]
+
+theorem retireKind_edgesFrom (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.edgesFrom = s.index.edgesFrom := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_edgesFrom, noteVocab, retireKindRow, noteEvent_edgesFrom]
+
+theorem retireKind_edgesTo (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.edgesTo = s.index.edgesTo := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_edgesTo, noteVocab, retireKindRow, noteEvent_edgesTo]
+
+theorem applyChecked_retireKind_toCore (s : RecState) (now : Timestamp) (k : Kind)
+    (h : Reachable (toCore s))
+    (hev : checkOp s now (.retireKind k) = .ok (nextEventRec s now)) :
+    toCore (applyChecked s (nextEventRec s now) (.retireKind k)) =
+      { toCore s with
+        events := nextEvent (toCore s) now :: (toCore s).events
+        vocab :=
+          { eventId := (nextEvent (toCore s) now).eventId, kind := k, action := .retire,
+            version := (toCore s).vocabVersion + 1 } :: (toCore s).vocab } := by
+  let ev := nextEventRec s now
+  let row := retireKindRow s ev k
+  have hne : row.eventId ≠ 1 := by
+    have hpos := reachable_lastEventId_pos (toCore s) h
+    have hid : row.eventId = (toCore s).lastEventId + 1 := by
+      simp [row, retireKindRow, ev, nextEventRec, lastEventId_toCore]
+    have hge : row.eventId ≥ 2 := by
+      rw [hid]
+      exact Nat.succ_le_succ hpos
+    intro h1
+    rw [h1] at hge
+    exact Nat.not_succ_le_self 1 hge
+  have hver : vocabVersionRec s = (toCore s).vocabVersion := vocabVersion_toCore s h
+  have hev' : ev = nextEvent (toCore s) now := nextEventRec_eq s now
+  have happ := applyChecked_retireKind_eq s ev k
+  let sEv : RecState := { s with events := s.events ++ [ev], index := noteEvent s.index ev }
+  have htoEv : toCore sEv = { toCore s with events := ev :: (toCore s).events } := by
+    simp [sEv, toCore]
+  let sVoc : RecState := { sEv with vocab := sEv.vocab ++ [row], index := noteVocab sEv.index row }
+  have htoVoc : toCore sVoc = { toCore sEv with vocab := row :: (toCore sEv).vocab } :=
+    toCore_push_vocab sEv row hne
+  have hsame : toCore (applyChecked s ev (.retireKind k)) = toCore sVoc := by
+    simp [happ, sVoc, sEv, toCore, row]
+  rw [hsame, htoVoc, htoEv]
+  simp [hev', row, retireKindRow, hver, nextEvent]
+
+theorem retireKind_kinds_represent (s : RecState) (k : Kind) (row : VocabRow)
+    (hk : KindsRepresent s.index (toCore s))
+    (hact : row.action = .retire) (hkind : row.kind = k)
+    (hexists : (toCore s).kindExists k = true) :
+    KindsRepresent (noteVocab s.index row)
+      { toCore s with vocab := row :: (toCore s).vocab } := by
+  intro k'
+  have hnote : noteVocab s.index row = { s.index with kinds := mapInsert s.index.kinds row.kind true } := by
+    simp [noteVocab, hact]
+  rw [hnote]
+  by_cases heq : k' = k
+  · subst heq
+    constructor
+    · simp [mapLookup_insert_eq, hkind, kindExists_cons, hexists]
+    · simp [mapLookup_insert_eq, hkind, kindRetired_cons_retire (toCore s) row k' hact]
+  · have hne : row.kind ≠ k' := by
+      intro h
+      exact heq (h.symm.trans hkind)
+    constructor
+    · have hl := mapLookup_insert_ne s.index.kinds row.kind k' true (Ne.symm hne)
+      have hold := (hk k').1
+      simp [hl, hold, kindExists_cons, beq_false_of_ne hne]
+    · have hl := mapLookup_insert_ne s.index.kinds row.kind k' true (Ne.symm hne)
+      have hold := (hk k').2
+      have hr := kindRetired_cons_retire (toCore s) row k' hact
+      simp [hl, hold, hr, beq_false_of_ne hne]
+
+theorem retireKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
+    (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s)
+    (hok : (checkOp s now (.retireKind k)).isOk = true) :
+    IndexRepresents (applyChecked s (nextEventRec s now) (.retireKind k)) ∧
+      ∃ eid g',
+        step (toCore s) now (.retireKind k) = .ok (eid, g') ∧
+          toCore (applyChecked s (nextEventRec s now) (.retireKind k)) = g' := by
+  have hcheck : checkOp s now (.retireKind k) = .ok (nextEventRec s now) := by
+    cases hc : checkOp s now (.retireKind k) with
+    | error err =>
+      have : (Except.error err : Except CheckErr EventRow).isOk = false := rfl
+      simp [hc, this] at hok
+    | ok ev =>
+      have hev : ev = nextEventRec s now := by
+        simp [checkOp] at hc
+        cases hs : isSeedKind k
+        · simp [hs] at hc
+          cases hx : kindExistsQ s k
+          · simp [hx] at hc
+          · simp [hx] at hc
+            cases hrt : kindRetiredQ s k
+            · simp [hrt] at hc
+              exact hc.symm
+            · simp [hrt] at hc
+        · simp [hs] at hc
+      simp [hev]
+  have hexistsQ : kindExistsQ s k = true := by
+    simp [checkOp] at hcheck
+    cases hs : isSeedKind k
+    · simp [hs] at hcheck
+      cases hx : kindExistsQ s k
+      · simp [hx] at hcheck
+      · rfl
+    · simp [hs] at hcheck
+  have hretQ : kindRetiredQ s k = false := by
+    simp [checkOp] at hcheck
+    cases hs : isSeedKind k
+    · simp [hs] at hcheck
+      cases hx : kindExistsQ s k
+      · simp [hx] at hcheck
+      · simp [hx] at hcheck
+        cases hrt : kindRetiredQ s k
+        · rfl
+        · simp [hrt] at hcheck
+    · simp [hs] at hcheck
+  have hexists : (toCore s).kindExists k = true := by
+    have hex : kindExistsQ s k = (toCore s).kindExists k := by
+      simpa [kindExistsQ] using (hrep.1 k).1
+    simpa [hex] using hexistsQ
+  have hret : (toCore s).kindRetired k = false := by
+    have : kindRetiredQ s k = (toCore s).kindRetired k := (hrep.1 k).2
+    simpa [this] using hretQ
+  let ev := nextEventRec s now
+  let row := retireKindRow s ev k
+  let s' := applyChecked s ev (.retireKind k)
+  have hto := applyChecked_retireKind_toCore s now k hreach hcheck
+  have hrowEq : row =
+      { eventId := (nextEvent (toCore s) now).eventId, kind := k, action := .retire,
+        version := (toCore s).vocabVersion + 1 } := by
+    have hver := vocabVersion_toCore s hreach
+    have hev := nextEventRec_eq s now
+    simp [row, retireKindRow, ev, hev, hver]
+  have hcore :
+      step (toCore s) now (.retireKind k) =
+        .ok ((nextEvent (toCore s) now).eventId, toCore s') := by
+    have hseed : isSeedKind k = false := by
+      simp [checkOp] at hcheck
+      cases hs : isSeedKind k
+      · rfl
+      · simp [hs] at hcheck
+    simp [step, hseed, hexists, hret]
+    simpa [s', ev, hrowEq] using hto.symm
+  refine ⟨?_, ⟨(nextEvent (toCore s) now).eventId, toCore s', hcore, rfl⟩⟩
+  have hne : row.eventId ≠ 1 := by
+    have hpos := reachable_lastEventId_pos (toCore s) hreach
+    have hid : row.eventId = (toCore s).lastEventId + 1 := by
+      simp [row, retireKindRow, ev, nextEventRec, lastEventId_toCore]
+    have hge : row.eventId ≥ 2 := by
+      rw [hid]
+      exact Nat.succ_le_succ hpos
+    intro h1
+    rw [h1] at hge
+    exact Nat.not_succ_le_self 1 hge
+  have hidEv : ev.eventId = (toCore s).lastEventId + 1 := by
+    simp [ev, nextEventRec, lastEventId_toCore]
+  have holdV : ∀ r ∈ s.vocab, r.eventId ≠ ev.eventId := by
+    intro r hr
+    rw [hidEv]
+    exact old_rows_event_ne (fun r : VocabRow => r.eventId) s.vocab (toCore s).lastEventId
+      (reachable_vocab_event_le s hreach) r hr
+  have holdN : ∀ r ∈ s.nodes, r.eventId ≠ ev.eventId := by
+    intro r hr
+    rw [hidEv]
+    exact old_rows_event_ne (fun r : NodeRow => r.eventId) s.nodes (toCore s).lastEventId
+      (reachable_node_event_le s hreach) r hr
+  have holdE : ∀ r ∈ s.edges, r.eventId ≠ ev.eventId := by
+    intro r hr
+    rw [hidEv]
+    exact old_rows_event_ne (fun r : EdgeRow => r.eventId) s.edges (toCore s).lastEventId
+      (reachable_edge_event_le s hreach) r hr
+  have holdC : ∀ r ∈ s.claims, r.eventId ≠ ev.eventId := by
+    intro r hr
+    rw [hidEv]
+    exact old_rows_event_ne (fun r : ClaimRow => r.eventId) s.claims (toCore s).lastEventId
+      (reachable_claim_event_le s hreach) r hr
+  let sVoc : RecState :=
+    { s with
+      events := s.events ++ [ev]
+      vocab := s.vocab ++ [row]
+      index := noteVocab (noteEvent s.index ev) row }
+  have hlast : sVoc.events.getLast? = some ev := by
+    simp [sVoc, List.getLast?_concat]
+  have hnewV : ∀ r ∈ [row], r.eventId = ev.eventId := by
+    intro r hr
+    simp at hr
+    simp [hr, row, retireKindRow]
+  have hgenV : ∀ r ∈ [row], r.eventId ≠ 1 := by
+    intro r hr
+    simp at hr
+    simpa [hr] using hne
+  have hseal :=
+    sealChanges_eq_core sVoc ev hlast s.vocab [row] s.nodes [] s.edges [] s.claims []
+      (by simp [sVoc]) (by simp [sVoc]) (by simp [sVoc]) (by simp [sVoc])
+      holdV hnewV hgenV holdN (by intro r hr; cases hr) holdE (by intro r hr; cases hr)
+      holdC (by intro r hr; cases hr)
+  have hs' : s' = { sVoc with index := sealChanges sVoc } := by
+    simp [s', sVoc, row, applyChecked_retireKind_eq]
+  have hto' : toCore s' =
+      { toCore s with events := ev :: (toCore s).events, vocab := row :: (toCore s).vocab } := by
+    simpa [s', ev, nextEventRec_eq, hrowEq] using hto
+  have hkinds : KindsRepresent s'.index (toCore s') := by
+    have hnote := retireKind_kinds_represent s k row hrep.1 rfl rfl hexists
+    have hidx : s'.index.kinds = (noteVocab s.index row).kinds := by
+      have hk := retireKind_kinds s ev k
+      simp [s', hk, noteVocab, row, retireKindRow]
+    intro k'
+    have hk := hnote k'
+    constructor
+    · have hk1 := hk.1
+      have hv : (toCore s').vocab = row :: (toCore s).vocab := by
+        simp [hto']
+      simp [GraphState.kindExists, hidx, hv] at hk1 ⊢
+      exact hk1
+    · have hk2 := hk.2
+      have hv : (toCore s').vocab = row :: (toCore s).vocab := by
+        simp [hto']
+      simp [GraphState.kindRetired, hidx, hv] at hk2 ⊢
+      exact hk2
+  have hslots : SlotsRepresentIndex s'.index s' := by
+    rcases hrep.2.1 with ⟨hn, he, hl⟩
+    refine ⟨?_, ?_, ?_⟩
+    · simpa [SlotsRepresentIndex, retireKind_activeNodes, retireKind_nodes, s', ev] using hn
+    · simpa [retireKind_activeEdges, retireKind_edges, s', ev] using he
+    · simpa [retireKind_liveLeases, retireKind_claims, s', ev] using hl
+  have hsets : SetsRepresent s'.index (toCore s') := by
+    rcases hrep.2.2.2.1 with ⟨h1, h2, h3, h4, h5, h6⟩
+    have hnodes : (toCore s').nodes = (toCore s).nodes := by simp [hto']
+    have hedges : (toCore s').edges = (toCore s).edges := by simp [hto']
+    have hclaims : (toCore s').claims = (toCore s).claims := by simp [hto']
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro nid
+      simpa [retireKind_nodeExists, s', ev, hnodes, GraphState.nodeExists] using h1 nid
+    · intro nid
+      simpa [retireKind_retiredNodes, s', ev, hnodes, GraphState.nodeRetired] using h2 nid
+    · intro eid
+      simpa [retireKind_edgeExists, s', ev, hedges, GraphState.edgeExists] using h3 eid
+    · intro eid
+      simpa [retireKind_retiredEdges, s', ev, hedges, GraphState.edgeRetired] using h4 eid
+    · intro cid
+      simpa [retireKind_claimExists, s', ev, hclaims, GraphState.claimExists] using h5 cid
+    · intro cid
+      simpa [retireKind_retiredClaims, s', ev, hclaims, GraphState.claimRetired] using h6 cid
+  have hfrom : EdgeFromSound s'.index s'.edges := by
+    simpa [EdgeFromSound, retireKind_edgesFrom, retireKind_activeEdges, retireKind_edges, s', ev] using
+      hrep.2.2.2.2.1
+  have htoE : EdgeToSound s'.index s'.edges := by
+    simpa [EdgeToSound, retireKind_edgesTo, retireKind_activeEdges, retireKind_edges, s', ev] using
+      hrep.2.2.2.2.2
+  have hchanges : ChangesRepresent s'.index (toCore s') := by
+    intro eid
+    by_cases hid : eid = ev.eventId
+    · subst hid
+      have hlook :
+          mapLookup s'.index.changesAt ev.eventId = some ((toCore sVoc).changesAt ev.eventId) := by
+        simpa [hs'] using hseal
+      have hsame : toCore sVoc = toCore s' := by
+        simp [hs', toCore]
+      simp [ChangesRepresent, hlook, hsame]
+    · have hnoteCh : (noteVocab (noteEvent s.index ev) row).changesAt =
+          (noteEvent s.index ev).changesAt := by
+        simp [noteVocab, row, retireKindRow]
+      have holdLook : mapLookup s'.index.changesAt eid = mapLookup s.index.changesAt eid := by
+        have h3 : mapLookup (sealChanges sVoc).changesAt eid = mapLookup sVoc.index.changesAt eid :=
+          sealChanges_changes_other sVoc ev eid hlast hid
+        have h1 := noteEvent_changes_other s.index ev eid hid
+        simp [hs', h3, sVoc, hnoteCh, h1]
+      have holdRep := hrep.2.2.1 eid
+      have hbound := old_core_event_ne s hreach
+      have hrowId : row.eventId = (toCore s).lastEventId + 1 := by
+        simp [row, retireKindRow, hidEv]
+      have hframe :=
+        changesAt_addKind (toCore s) row eid hrowId hbound.1 hbound.2.1 hbound.2.2.1 hbound.2.2.2
+      have hneId : eid ≠ (toCore s).lastEventId + 1 := by
+        intro heq
+        exact hid (by simp [hidEv, heq])
+      have hcoreCh : (toCore s').changesAt eid = (toCore s).changesAt eid := by
+        have hf := hframe
+        simp [hneId] at hf
+        simpa [hto', GraphState.changesAt] using hf
+      simp [holdLook, holdRep, hcoreCh]
+  exact ⟨hkinds, hslots, hchanges, hsets, hfrom, htoE⟩
+
 end GraphIndexSpec
