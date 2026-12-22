@@ -21455,4 +21455,165 @@ theorem genesis_nodeIdsOldest_represent (t0 : Timestamp) :
     NodeIdsOldestRepresent (genesisIndexed t0).index (genesisIndexed t0).nodes := by
   simpa [genesisIndexed] using rebuild_nodeIdsOldest_represent (genesisRec t0)
 
+theorem applyChecked_preserves_nodeHistory (s : RecState) (now : Timestamp) (op : WriteOp)
+    (hrep : NodeHistoryRepresent s.index s.nodes) :
+    NodeHistoryRepresent (applyChecked s (nextEventRec s now) op).index
+      (applyChecked s (nextEventRec s now) op).nodes := by
+  let ev := nextEventRec s now
+  have hnote : NodeHistoryRepresent (noteEvent s.index ev) s.nodes :=
+    nodeHistory_congr s.index (noteEvent s.index ev) s.nodes s.nodes
+      (noteEvent_nodeHistory s.index ev) rfl hrep
+  cases op with
+  | addKind k =>
+    have happ :
+        (applyChecked s ev (.addKind k)).index.nodeHistory = s.index.nodeHistory ∧
+          (applyChecked s ev (.addKind k)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_nodeHistory, noteVocab_nodeHistory, sealChanges_nodeHistory]
+    exact nodeHistory_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | retireKind k =>
+    have happ :
+        (applyChecked s ev (.retireKind k)).index.nodeHistory = s.index.nodeHistory ∧
+          (applyChecked s ev (.retireKind k)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_nodeHistory, noteVocab_nodeHistory, sealChanges_nodeHistory]
+    exact nodeHistory_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | recordNode nid k val =>
+    let row : NodeRow := { eventId := ev.eventId, nodeId := nid, kind := k, value := val }
+    have hnodes : (s.nodes ++ [row]).length - 1 = s.nodes.length := by
+      simp
+    have hpres :=
+      noteNode_preserves_nodeHistory (noteEvent s.index ev) s.nodes s.edges s.claims row hnote
+    have happ :
+        (applyChecked s ev (.recordNode nid k val)).index.nodeHistory =
+            (noteNode (noteEvent s.index ev) (s.nodes ++ [row]) s.edges s.claims s.nodes.length).nodeHistory ∧
+          (applyChecked s ev (.recordNode nid k val)).nodes = s.nodes ++ [row] := by
+      unfold applyChecked
+      simp [row, hnodes, sealChanges_nodeHistory]
+    exact nodeHistory_congr _ _ _ _ happ.1 happ.2 hpres
+  | recordEdge eid src dst k =>
+    have happ :
+        (applyChecked s ev (.recordEdge eid src dst k)).index.nodeHistory = s.index.nodeHistory ∧
+          (applyChecked s ev (.recordEdge eid src dst k)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_nodeHistory, noteEdge_nodeHistory, sealChanges_nodeHistory]
+    exact nodeHistory_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | acquireClaim nid holder exp cid =>
+    have happ :
+        (applyChecked s ev (.acquireClaim nid holder exp cid)).index.nodeHistory =
+            s.index.nodeHistory ∧
+          (applyChecked s ev (.acquireClaim nid holder exp cid)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_nodeHistory, noteClaim_nodeHistory, sealChanges_nodeHistory]
+    exact nodeHistory_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | retireClaim cid =>
+    cases hQ : claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } cid with
+    | none =>
+      have happ :
+          (applyChecked s ev (.retireClaim cid)).index.nodeHistory = s.index.nodeHistory ∧
+            (applyChecked s ev (.retireClaim cid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_nodeHistory]
+      exact nodeHistory_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+    | some old =>
+      have happ :
+          (applyChecked s ev (.retireClaim cid)).index.nodeHistory = s.index.nodeHistory ∧
+            (applyChecked s ev (.retireClaim cid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_nodeHistory, noteClaim_nodeHistory, sealChanges_nodeHistory]
+      exact nodeHistory_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | transferClaim oldCid newHolder newExp newCid =>
+    cases hQ : claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } oldCid with
+    | none =>
+      have happ :
+          (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.nodeHistory =
+              s.index.nodeHistory ∧
+            (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_nodeHistory]
+      exact nodeHistory_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+    | some old =>
+      have happ :
+          (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.nodeHistory =
+              s.index.nodeHistory ∧
+            (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_nodeHistory, noteClaim_nodeHistory, sealChanges_nodeHistory]
+      exact nodeHistory_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+
+theorem indexedTrace_nodeHistory (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    NodeHistoryRepresent s.index s.nodes := by
+  induction h with
+  | genesis =>
+    exact genesis_nodeHistory_represent t0
+  | step ops s now op eid g' hs hstep ih =>
+    exact applyChecked_preserves_nodeHistory s now op ih
+
+theorem checkTrace_carriedKinds (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : CheckTrace t0 ops s) :
+    CarriedKindsRepresent s.index s.nodes :=
+  indexedTrace_carriedKinds t0 ops s (checkTrace_to_indexed t0 ops s h)
+
+theorem checkTrace_nodeHistory (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : CheckTrace t0 ops s) :
+    NodeHistoryRepresent s.index s.nodes :=
+  indexedTrace_nodeHistory t0 ops s (checkTrace_to_indexed t0 ops s h)
+
+theorem indexedTrace_remaining_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    (∀ now, activeClaimsQ s now = (toCore s).activeClaims now) ∧
+      (∀ eid, activeEdgeQ s eid = (toCore s).edgeById eid) ∧
+        (∀ nid now, activeLeaseQ s nid now = (toCore s).leaseOn nid now) ∧
+          (∀ nid k, carriesQ s nid k = (toCore s).carries nid k) ∧
+            (∀ allOf noneOf nid, matchesKindsQ s allOf noneOf nid =
+              (toCore s).matchesKinds allOf noneOf nid) ∧
+              (∀ allOf noneOf limit, nodesByKindsQ s allOf noneOf limit =
+                (toCore s).nodesByKinds allOf noneOf limit) ∧
+                activeVocabularyQ s = (toCore s).activeVocabulary ∧
+                  (∀ nid, nodeHistoryQ s nid = (toCore s).nodeHistory nid) ∧
+                    (∀ nid, claimHistoryQ s nid = (toCore s).claimHistory nid) ∧
+                      (∀ after limit, eventsAfterQ s after limit =
+                        (toCore s).eventsAfter after limit) := by
+  have hr := indexedTrace_represents t0 ops s h
+  have hcar := indexedTrace_carriedKinds t0 ops s h
+  have hhist := indexedTrace_nodeHistory t0 ops s h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro now
+    exact activeClaimsQ_eq_core s hr.1 now
+  · intro eid
+    exact activeEdgeQ_eq_core s hr.2 hr.1 eid
+  · intro nid now
+    exact activeLeaseQ_eq_core s hr.1 nid now
+  · intro nid k
+    exact carriesQ_eq_core s hr.1 hcar nid k
+  · intro allOf noneOf nid
+    exact matchesKindsQ_eq_core s hr.1 hcar allOf noneOf nid
+  · intro allOf noneOf limit
+    exact nodesByKindsQ_eq_core s hr.2 hr.1 hcar allOf noneOf limit
+  · exact activeVocabularyQ_eq_core s hr.1
+  · intro nid
+    exact nodeHistoryQ_eq_core s hr.2 hhist nid
+  · intro nid
+    exact claimHistoryQ_eq_core s hr.2 hr.1 nid
+  · intro after limit
+    exact eventsAfterQ_eq_core s hr.1 after limit
+
+theorem checkTrace_remaining_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : CheckTrace t0 ops s) :
+    (∀ now, activeClaimsQ s now = (toCore s).activeClaims now) ∧
+      (∀ eid, activeEdgeQ s eid = (toCore s).edgeById eid) ∧
+        (∀ nid now, activeLeaseQ s nid now = (toCore s).leaseOn nid now) ∧
+          (∀ nid k, carriesQ s nid k = (toCore s).carries nid k) ∧
+            (∀ allOf noneOf nid, matchesKindsQ s allOf noneOf nid =
+              (toCore s).matchesKinds allOf noneOf nid) ∧
+              (∀ allOf noneOf limit, nodesByKindsQ s allOf noneOf limit =
+                (toCore s).nodesByKinds allOf noneOf limit) ∧
+                activeVocabularyQ s = (toCore s).activeVocabulary ∧
+                  (∀ nid, nodeHistoryQ s nid = (toCore s).nodeHistory nid) ∧
+                    (∀ nid, claimHistoryQ s nid = (toCore s).claimHistory nid) ∧
+                      (∀ after limit, eventsAfterQ s after limit =
+                        (toCore s).eventsAfter after limit) :=
+  indexedTrace_remaining_queries t0 ops s (checkTrace_to_indexed t0 ops s h)
+
 end GraphIndexSpec
