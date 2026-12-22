@@ -4232,6 +4232,144 @@ def IndexRepresents (s : RecState) : Prop :=
     SlotsRepresentIndex s.index s ∧
       ChangesRepresent s.index (toCore s)
 
+def rebuildKindsFrom (kinds : List (Kind × Bool)) (vocab : List VocabRow) : List (Kind × Bool) :=
+  vocab.foldl
+    (fun kinds row =>
+      let kinds := if mapLookup kinds row.kind = none then mapInsert kinds row.kind false else kinds
+      match row.action with
+      | .retire => mapInsert kinds row.kind true
+      | .add => kinds)
+    kinds
+
+theorem rebuildKinds_eq_from (vocab : List VocabRow) :
+    rebuildKinds vocab = rebuildKindsFrom [] vocab :=
+  rfl
+
+theorem rebuildKindsFrom_cons (kinds : List (Kind × Bool)) (row : VocabRow) (rest : List VocabRow) :
+    rebuildKindsFrom kinds (row :: rest) =
+      rebuildKindsFrom
+        (match row.action with
+          | .retire =>
+            mapInsert
+              (if mapLookup kinds row.kind = none then mapInsert kinds row.kind false else kinds)
+              row.kind true
+          | .add =>
+            if mapLookup kinds row.kind = none then mapInsert kinds row.kind false else kinds)
+        rest :=
+  rfl
+
+theorem mapLookup_isSome_insert_self (m : List (Kind × Bool)) (k : Kind) (v : Bool) :
+    (mapLookup (mapInsert m k v) k).isSome = true := by
+  simp [mapLookup_insert_eq]
+
+theorem rebuildKindsFrom_exists (kinds : List (Kind × Bool)) (vocab : List VocabRow) (k : Kind) :
+    (mapLookup (rebuildKindsFrom kinds vocab) k).isSome =
+      ((mapLookup kinds k).isSome || vocab.any fun row => row.kind == k) := by
+  induction vocab generalizing kinds with
+  | nil =>
+    simp [rebuildKindsFrom]
+  | cons row rest ih =>
+    rw [rebuildKindsFrom_cons, ih]
+    by_cases hk : row.kind = k
+    · subst hk
+      cases row.action with
+      | add =>
+        cases hlook : mapLookup kinds row.kind with
+        | none =>
+          simp [hlook, mapLookup_insert_eq, List.any_cons]
+        | some v =>
+          simp [hlook, List.any_cons]
+      | retire =>
+        cases hlook : mapLookup kinds row.kind with
+        | none =>
+          simp [hlook, mapLookup_insert_eq, List.any_cons]
+        | some v =>
+          simp [hlook, mapLookup_insert_eq, List.any_cons]
+    · have hne : row.kind ≠ k := hk
+      have hbeq : (row.kind == k) = false := beq_false_of_ne hne
+      cases row.action with
+      | add =>
+        cases hlook : mapLookup kinds row.kind with
+        | none =>
+          simp [hlook, mapLookup_insert_ne _ _ _ _ (Ne.symm hne), hbeq, List.any_cons]
+        | some v =>
+          simp [hlook, hbeq, List.any_cons]
+      | retire =>
+        cases hlook : mapLookup kinds row.kind with
+        | none =>
+          simp [hlook, mapLookup_insert_ne _ _ _ _ (Ne.symm hne),
+            mapLookup_insert_ne _ _ _ _ (Ne.symm hne), hbeq, List.any_cons]
+        | some v =>
+          simp [hlook, mapLookup_insert_ne _ _ _ _ (Ne.symm hne), hbeq, List.any_cons]
+
+theorem rebuildKindsFrom_retired (kinds : List (Kind × Bool)) (vocab : List VocabRow) (k : Kind) :
+    (mapLookup (rebuildKindsFrom kinds vocab) k).getD false =
+      ((mapLookup kinds k).getD false ||
+        vocab.any fun row => row.kind == k && row.action == .retire) := by
+  induction vocab generalizing kinds with
+  | nil =>
+    simp [rebuildKindsFrom]
+  | cons row rest ih =>
+    rw [rebuildKindsFrom_cons, ih]
+    by_cases hk : row.kind = k
+    · subst hk
+      cases hact : row.action with
+      | add =>
+        cases hlook : mapLookup kinds row.kind with
+        | none =>
+          simp [hact, hlook, mapLookup_insert_eq, List.any_cons]
+        | some v =>
+          simp [hact, hlook, List.any_cons]
+          rfl
+      | retire =>
+        cases hlook : mapLookup kinds row.kind with
+        | none =>
+          simp [hact, hlook, mapLookup_insert_eq, List.any_cons]
+        | some v =>
+          simp [hact, hlook, mapLookup_insert_eq, List.any_cons]
+    · have hne : row.kind ≠ k := hk
+      have hbeq : (row.kind == k) = false := beq_false_of_ne hne
+      cases hact : row.action with
+      | add =>
+        cases hlook : mapLookup kinds row.kind with
+        | none =>
+          simp [hact, hlook, mapLookup_insert_ne _ _ _ _ (Ne.symm hne), hbeq, List.any_cons]
+        | some v =>
+          simp [hact, hlook, hbeq, List.any_cons]
+      | retire =>
+        cases hlook : mapLookup kinds row.kind with
+        | none =>
+          simp [hact, hlook, mapLookup_insert_ne _ _ _ _ (Ne.symm hne),
+            mapLookup_insert_ne _ _ _ _ (Ne.symm hne), hbeq, List.any_cons]
+        | some v =>
+          simp [hact, hlook, mapLookup_insert_ne _ _ _ _ (Ne.symm hne), hbeq, List.any_cons]
+
+theorem vocabWire_any (vocab : List VocabRow) (f : VocabRow → Bool) :
+    (vocabWire vocab).any f = vocab.any f := by
+  unfold vocabWire
+  cases hfind : vocab.findIdx? (fun row => row.eventId != 1) with
+  | none =>
+    have hlen : (vocab.findIdx? fun row => row.eventId != 1).getD vocab.length = vocab.length := by
+      simp [hfind]
+    simp [hlen, List.any_reverse]
+  | some i =>
+    have hsplit : (vocab.findIdx? fun row => row.eventId != 1).getD vocab.length = i := by
+      simp [hfind]
+    simp [hfind, List.any_append, List.any_reverse]
+    rw [Bool.or_comm, ← List.any_append, List.take_append_drop]
+
+theorem rebuild_kinds_represent (s : RecState) :
+    KindsRepresent (rebuildIndex s) (toCore s) := by
+  intro k
+  have hkinds : (rebuildIndex s).kinds = rebuildKinds s.vocab := by
+    unfold rebuildIndex
+    rfl
+  constructor
+  · rw [hkinds, rebuildKinds_eq_from, rebuildKindsFrom_exists]
+    simp [toCore, GraphState.kindExists, vocabWire_any, mapLookup]
+  · rw [hkinds, rebuildKinds_eq_from, rebuildKindsFrom_retired]
+    simp [toCore, GraphState.kindRetired, vocabWire_any, mapLookup]
+
 theorem rebuild_activeEdges_rows (s : RecState) :
     (rebuildIndex s).activeEdges.liveRows = (rebuildIndex s).activeEdges.rows := by
   have hlive : (rebuildIndex s).activeEdges.live =
