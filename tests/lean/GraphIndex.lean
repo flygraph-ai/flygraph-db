@@ -1072,6 +1072,43 @@ def rebuildKinds (vocab : List VocabRow) : List (Kind × Bool) :=
       | .add => kinds)
     []
 
+def edgePickStep (edges : List EdgeRow) (retired : List EdgeId) (nodeActive : NodeId → Bool)
+    (acc : List EdgeId × List Nat × List (NodeId × List Nat) × List (NodeId × List Nat))
+    (p : EdgeRow × Nat) :
+    List EdgeId × List Nat × List (NodeId × List Nat) × List (NodeId × List Nat) :=
+  match listContains retired p.1.edgeId || acc.1.contains p.1.edgeId with
+  | true => acc
+  | false =>
+    match nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId with
+    | true =>
+      (p.1.edgeId :: acc.1, p.2 :: acc.2.1, pushListMap acc.2.2.1 p.1.srcNodeId p.2,
+        pushListMap acc.2.2.2 p.1.dstNodeId p.2)
+    | false =>
+      (p.1.edgeId :: acc.1, acc.2.1, acc.2.2.1, acc.2.2.2)
+
+def edgePickFold (edges : List EdgeRow) (retired : List EdgeId) (nodeActive : NodeId → Bool)
+    (xs : List (EdgeRow × Nat))
+    (acc : List EdgeId × List Nat × List (NodeId × List Nat) × List (NodeId × List Nat)) :
+    List EdgeId × List Nat × List (NodeId × List Nat) × List (NodeId × List Nat) :=
+  xs.foldl (edgePickStep edges retired nodeActive) acc
+
+def leasePickStep (claims : List ClaimRow) (retiredClaims : List ClaimId)
+    (retiredNodes : List NodeId)
+    (acc : List Nat × List (NodeId × List Nat)) (p : ClaimRow × Nat) :
+    List Nat × List (NodeId × List Nat) :=
+  let leaseLive :=
+    p.1.kind == kLease && !listContains retiredClaims p.1.claimId &&
+      !listContains retiredNodes p.1.nodeId
+  match leaseLive with
+  | true => (p.2 :: acc.1, pushListMap acc.2 p.1.nodeId p.2)
+  | false => acc
+
+def leasePickFold (claims : List ClaimRow) (retiredClaims : List ClaimId)
+    (retiredNodes : List NodeId) (xs : List (ClaimRow × Nat))
+    (acc : List Nat × List (NodeId × List Nat)) :
+    List Nat × List (NodeId × List Nat) :=
+  xs.foldl (leasePickStep claims retiredClaims retiredNodes) acc
+
 def rebuildIndex (s : RecState) : GraphIndex :=
   let kinds := rebuildKinds s.vocab
   let nodeExists := s.nodes.foldl (fun acc row => setInsert acc row.nodeId) []
@@ -1113,16 +1150,7 @@ def rebuildIndex (s : RecState) : GraphIndex :=
       (fun acc p => if mapLookup acc p.1.edgeId = none then mapInsert acc p.1.edgeId p.2 else acc) []
   let nodeActive := fun nid => listContains nodeExists nid && !listContains retiredNodes nid
   let pickedEdges :=
-    s.edges.zipIdx.reverse.foldl
-      (fun (seen, rows, froms, tos) p =>
-        if listContains retiredEdges p.1.edgeId || seen.contains p.1.edgeId then
-          (seen, rows, froms, tos)
-        else if nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId then
-          (p.1.edgeId :: seen, p.2 :: rows, pushListMap froms p.1.srcNodeId p.2,
-            pushListMap tos p.1.dstNodeId p.2)
-        else
-          (p.1.edgeId :: seen, rows, froms, tos))
-      ([], [], [], [])
+    edgePickFold s.edges retiredEdges nodeActive s.edges.zipIdx.reverse ([], [], [], [])
   let activeEdges :=
     LiveSlots.reindex { rows := pickedEdges.2.1.reverse, live := [], pos := [] } (edgeSlotKey s.edges)
   let edgesFrom := pickedEdges.2.2.1.map fun p => (p.1, p.2.reverse)
@@ -1135,17 +1163,8 @@ def rebuildIndex (s : RecState) : GraphIndex :=
       (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) []
   let claimHistory :=
     s.claims.zipIdx.foldl (fun acc p => pushListMap acc p.1.nodeId p.2) []
-  let leaseLive := fun row =>
-    row.kind == kLease && !listContains retiredClaims row.claimId &&
-      !listContains retiredNodes row.nodeId
   let pickedLeases :=
-    s.claims.zipIdx.reverse.foldl
-      (fun (rows, byNode) p =>
-        if leaseLive p.1 then
-          (p.2 :: rows, pushListMap byNode p.1.nodeId p.2)
-        else
-          (rows, byNode))
-      ([], [])
+    leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])
   let liveLeases :=
     LiveSlots.reindex { rows := pickedLeases.1.reverse, live := [], pos := [] } (leaseSlotKey s.claims)
   let leasesByNode := pickedLeases.2.map fun p => (p.1, p.2.reverse)
@@ -3571,6 +3590,623 @@ theorem reindex_represents [BEq K] [LawfulBEq K] (expected : List Nat) (keyOf : 
   refine ⟨hwf, hlive, ?_⟩
   intro k
   exact reindex_offset_find slots keyOf k hsome hnd
+
+theorem nodup_reverse {α : Type} (xs : List α) (h : xs.Nodup) : xs.reverse.Nodup :=
+  (List.reverse_perm xs).symm.nodup h
+
+theorem keysOfRows_reverse [BEq K] (keyOf : Nat → Option K) (rows : List Nat)
+    (hsome : ∀ r ∈ rows, (keyOf r).isSome = true) :
+    keysOfRows keyOf rows.reverse = (keysOfRows keyOf rows).reverse := by
+  induction rows with
+  | nil =>
+    simp [keysOfRows]
+  | cons r rs ih =>
+    have hr : (keyOf r).isSome = true := hsome r (by simp)
+    have hrs : ∀ r' ∈ rs, (keyOf r').isSome = true := fun r' hr' => hsome r' (by simp [hr'])
+    rcases exists_key_of_allSome keyOf r hr with ⟨k, hk⟩
+    simp [keysOfRows, List.reverse_cons, List.filterMap_append, ih hrs, hk]
+
+def nodePickStep (nodes : List NodeRow) (retired : List NodeId)
+    (acc : List (NodeId × Kind) × List Nat × List (NodeId × List Nat))
+    (p : NodeRow × Nat) :
+    List (NodeId × Kind) × List Nat × List (NodeId × List Nat) :=
+  if listContains retired p.1.nodeId then
+    acc
+  else
+    let key := (p.1.nodeId, p.1.kind)
+    if acc.1.contains key then
+      acc
+    else
+      (key :: acc.1, p.2 :: acc.2.1, pushListMap acc.2.2 p.1.nodeId p.2)
+
+def nodePickFold (nodes : List NodeRow) (retired : List NodeId)
+    (xs : List (NodeRow × Nat))
+    (acc : List (NodeId × Kind) × List Nat × List (NodeId × List Nat)) :
+    List (NodeId × Kind) × List Nat × List (NodeId × List Nat) :=
+  xs.foldl (nodePickStep nodes retired) acc
+
+theorem nodeSlotKey_zip (nodes : List NodeRow) (p : NodeRow × Nat)
+    (hp : p ∈ nodes.zipIdx) :
+    nodeSlotKey nodes p.2 = some (p.1.nodeId, p.1.kind) := by
+  have h := List.mem_zipIdx hp
+  have hi : p.2 < nodes.length := by
+    simpa using h.2.1
+  have hrow : nodes[p.2] = p.1 := by
+    simpa using h.2.2.symm
+  have hget : listGet? nodes p.2 = some nodes[p.2] := List.getElem?_eq_getElem hi
+  simp [nodeSlotKey, hget, hrow]
+
+theorem nodePick_keys_nodup (nodes : List NodeRow) (retired : List NodeId)
+    (xs : List (NodeRow × Nat))
+    (seen : List (NodeId × Kind)) (rows : List Nat) (byId : List (NodeId × List Nat))
+    (hseen : seen.Nodup)
+    (hkeys : (keysOfRows (nodeSlotKey nodes) rows).Nodup)
+    (hsub : ∀ r ∈ rows, ∃ k, nodeSlotKey nodes r = some k ∧ k ∈ seen)
+    (hzip : ∀ p ∈ xs, nodeSlotKey nodes p.2 = some (p.1.nodeId, p.1.kind)) :
+    (keysOfRows (nodeSlotKey nodes) (nodePickFold nodes retired xs (seen, rows, byId)).2.1).Nodup ∧
+      (nodePickFold nodes retired xs (seen, rows, byId)).1.Nodup ∧
+        ∀ r ∈ (nodePickFold nodes retired xs (seen, rows, byId)).2.1,
+          ∃ k, nodeSlotKey nodes r = some k ∧
+            k ∈ (nodePickFold nodes retired xs (seen, rows, byId)).1 := by
+  induction xs generalizing seen rows byId with
+  | nil =>
+    refine ⟨hkeys, hseen, hsub⟩
+  | cons p rest ih =>
+    have hzipRest : ∀ q ∈ rest, nodeSlotKey nodes q.2 = some (q.1.nodeId, q.1.kind) :=
+      fun q hq => hzip q (List.mem_cons_of_mem p hq)
+    have hpkey := hzip p (by simp)
+    have hfold :
+        nodePickFold nodes retired (p :: rest) (seen, rows, byId) =
+          nodePickFold nodes retired rest (nodePickStep nodes retired (seen, rows, byId) p) :=
+      rfl
+    rw [hfold]
+    by_cases hret : listContains retired p.1.nodeId = true
+    · have hstep : nodePickStep nodes retired (seen, rows, byId) p = (seen, rows, byId) := by
+        simp [nodePickStep, hret]
+      rw [hstep]
+      exact ih seen rows byId hseen hkeys hsub hzipRest
+    · have hret' : listContains retired p.1.nodeId = false := by
+        cases h : listContains retired p.1.nodeId <;> simp_all
+      by_cases hseenMem : (p.1.nodeId, p.1.kind) ∈ seen
+      · have hcont : seen.contains (p.1.nodeId, p.1.kind) = true := by
+          simpa [List.contains_eq_mem] using hseenMem
+        have hstep : nodePickStep nodes retired (seen, rows, byId) p = (seen, rows, byId) := by
+          simp [nodePickStep, hret', hcont, hseenMem]
+        rw [hstep]
+        exact ih seen rows byId hseen hkeys hsub hzipRest
+      · have hcont : seen.contains (p.1.nodeId, p.1.kind) = false := by
+          simpa [List.contains_eq_mem] using hseenMem
+        have hstep :
+            nodePickStep nodes retired (seen, rows, byId) p =
+              ((p.1.nodeId, p.1.kind) :: seen, p.2 :: rows, pushListMap byId p.1.nodeId p.2) := by
+          simp [nodePickStep, hret', hcont, hseenMem]
+        rw [hstep]
+        have hseen' : ((p.1.nodeId, p.1.kind) :: seen).Nodup :=
+          List.nodup_cons.mpr ⟨hseenMem, hseen⟩
+        have hkeyFresh : (p.1.nodeId, p.1.kind) ∉ keysOfRows (nodeSlotKey nodes) rows := by
+          intro hm
+          rcases mem_keysOfRows (nodeSlotKey nodes) rows _ hm with ⟨r, hr, hk⟩
+          rcases hsub r hr with ⟨k, hk', hmem⟩
+          have : k = (p.1.nodeId, p.1.kind) := Option.some.inj (hk'.symm.trans hk)
+          subst this
+          exact hseenMem hmem
+        have hkeys' :
+            (keysOfRows (nodeSlotKey nodes) (p.2 :: rows)).Nodup := by
+          have hkeysEq :
+              keysOfRows (nodeSlotKey nodes) (p.2 :: rows) =
+                (p.1.nodeId, p.1.kind) :: keysOfRows (nodeSlotKey nodes) rows := by
+            simp [keysOfRows, hpkey]
+          rw [hkeysEq]
+          exact List.nodup_cons.mpr ⟨hkeyFresh, hkeys⟩
+        have hsub' : ∀ r ∈ p.2 :: rows, ∃ k, nodeSlotKey nodes r = some k ∧
+            k ∈ (p.1.nodeId, p.1.kind) :: seen := by
+          intro r hr
+          cases hr with
+          | head _ =>
+            exact ⟨(p.1.nodeId, p.1.kind), hpkey, by simp⟩
+          | tail _ hin =>
+            rcases hsub r hin with ⟨k, hk, hmem⟩
+            exact ⟨k, hk, List.mem_cons_of_mem _ hmem⟩
+        exact ih _ _ _ hseen' hkeys' hsub' hzipRest
+
+theorem rebuild_activeNode_keys_nodup (s : RecState) :
+    (keysOfRows (nodeSlotKey s.nodes) (rebuildIndex s).activeNodes.rows).Nodup := by
+  let retired :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  let picked := nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])
+  have hzip : ∀ p ∈ s.nodes.zipIdx.reverse,
+      nodeSlotKey s.nodes p.2 = some (p.1.nodeId, p.1.kind) := by
+    intro p hp
+    have : p ∈ s.nodes.zipIdx := (List.reverse_perm s.nodes.zipIdx).mem_iff.mp hp
+    exact nodeSlotKey_zip s.nodes p this
+  have hinv := nodePick_keys_nodup s.nodes retired s.nodes.zipIdx.reverse [] [] []
+    (by simp) (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip
+  have hrows : (rebuildIndex s).activeNodes.rows = picked.2.1.reverse := by
+    simp [rebuildIndex, LiveSlots.reindex, picked, nodePickFold, nodePickStep, retired]
+  have hsome : ∀ r ∈ picked.2.1, (nodeSlotKey s.nodes r).isSome = true := by
+    intro r hr
+    rcases hinv.2.2 r hr with ⟨k, hk, _⟩
+    simp [hk]
+  rw [hrows, keysOfRows_reverse (nodeSlotKey s.nodes) picked.2.1 hsome]
+  exact nodup_reverse _ hinv.1
+
+theorem edgeSlotKey_zip (edges : List EdgeRow) (p : EdgeRow × Nat)
+    (hp : p ∈ edges.zipIdx) :
+    edgeSlotKey edges p.2 = some p.1.edgeId := by
+  have h := List.mem_zipIdx hp
+  have hi : p.2 < edges.length := by
+    simpa using h.2.1
+  have hrow : edges[p.2] = p.1 := by
+    simpa using h.2.2.symm
+  have hget : listGet? edges p.2 = some edges[p.2] := List.getElem?_eq_getElem hi
+  simp [edgeSlotKey, hget, hrow]
+
+theorem edgePick_keys_nodup (edges : List EdgeRow) (retired : List EdgeId)
+    (nodeActive : NodeId → Bool) (xs : List (EdgeRow × Nat))
+    (seen : List EdgeId) (rows : List Nat)
+    (froms tos : List (NodeId × List Nat))
+    (hseen : seen.Nodup)
+    (hkeys : (keysOfRows (edgeSlotKey edges) rows).Nodup)
+    (hsub : ∀ r ∈ rows, ∃ k, edgeSlotKey edges r = some k ∧ k ∈ seen)
+    (hzip : ∀ p ∈ xs, edgeSlotKey edges p.2 = some p.1.edgeId) :
+    (keysOfRows (edgeSlotKey edges)
+        (edgePickFold edges retired nodeActive xs (seen, rows, froms, tos)).2.1).Nodup ∧
+      (edgePickFold edges retired nodeActive xs (seen, rows, froms, tos)).1.Nodup ∧
+        ∀ r ∈ (edgePickFold edges retired nodeActive xs (seen, rows, froms, tos)).2.1,
+          ∃ k, edgeSlotKey edges r = some k ∧
+            k ∈ (edgePickFold edges retired nodeActive xs (seen, rows, froms, tos)).1 := by
+  induction xs generalizing seen rows froms tos with
+  | nil =>
+    exact ⟨hkeys, hseen, hsub⟩
+  | cons p rest ih =>
+    have hzipRest : ∀ q ∈ rest, edgeSlotKey edges q.2 = some q.1.edgeId :=
+      fun q hq => hzip q (List.mem_cons_of_mem p hq)
+    have hpkey := hzip p (by simp)
+    have hfold :
+        edgePickFold edges retired nodeActive (p :: rest) (seen, rows, froms, tos) =
+          edgePickFold edges retired nodeActive rest
+            (edgePickStep edges retired nodeActive (seen, rows, froms, tos) p) :=
+      rfl
+    rw [hfold]
+    by_cases hskip : (listContains retired p.1.edgeId || seen.contains p.1.edgeId) = true
+    · have hstep :
+          edgePickStep edges retired nodeActive (seen, rows, froms, tos) p =
+            (seen, rows, froms, tos) := by
+        unfold edgePickStep
+        rw [hskip]
+      rw [hstep]
+      exact ih seen rows froms tos hseen hkeys hsub hzipRest
+    · have hskip' : (listContains retired p.1.edgeId || seen.contains p.1.edgeId) = false := by
+        cases h : listContains retired p.1.edgeId || seen.contains p.1.edgeId <;> simp_all
+      have hseenMem : p.1.edgeId ∉ seen := by
+        intro hm
+        have hcont : seen.contains p.1.edgeId = true := by
+          simpa [List.contains_eq_mem] using hm
+        have hor : (listContains retired p.1.edgeId || seen.contains p.1.edgeId) = true := by
+          exact Bool.or_eq_true_iff.mpr (Or.inr hcont)
+        rw [hskip'] at hor
+        cases hor
+      have hseen' : (p.1.edgeId :: seen).Nodup := List.nodup_cons.mpr ⟨hseenMem, hseen⟩
+      by_cases hact : (nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId) = true
+      · have hstep :
+            edgePickStep edges retired nodeActive (seen, rows, froms, tos) p =
+              (p.1.edgeId :: seen, p.2 :: rows, pushListMap froms p.1.srcNodeId p.2,
+                pushListMap tos p.1.dstNodeId p.2) := by
+          unfold edgePickStep
+          rw [hskip', hact]
+        rw [hstep]
+        have hkeyFresh : p.1.edgeId ∉ keysOfRows (edgeSlotKey edges) rows := by
+          intro hm
+          rcases mem_keysOfRows (edgeSlotKey edges) rows _ hm with ⟨r, hr, hk⟩
+          rcases hsub r hr with ⟨k, hk', hmem⟩
+          have : k = p.1.edgeId := Option.some.inj (hk'.symm.trans hk)
+          subst this
+          exact hseenMem hmem
+        have hkeys' : (keysOfRows (edgeSlotKey edges) (p.2 :: rows)).Nodup := by
+          have hkeysEq :
+              keysOfRows (edgeSlotKey edges) (p.2 :: rows) =
+                p.1.edgeId :: keysOfRows (edgeSlotKey edges) rows := by
+            simp [keysOfRows, hpkey]
+          rw [hkeysEq]
+          exact List.nodup_cons.mpr ⟨hkeyFresh, hkeys⟩
+        have hsub' : ∀ r ∈ p.2 :: rows, ∃ k, edgeSlotKey edges r = some k ∧
+            k ∈ p.1.edgeId :: seen := by
+          intro r hr
+          cases hr with
+          | head _ =>
+            exact ⟨p.1.edgeId, hpkey, by simp⟩
+          | tail _ hin =>
+            rcases hsub r hin with ⟨k, hk, hmem⟩
+            exact ⟨k, hk, List.mem_cons_of_mem _ hmem⟩
+        exact ih _ _ _ _ hseen' hkeys' hsub' hzipRest
+      · have hact' : (nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId) = false := by
+          cases h : nodeActive p.1.srcNodeId && nodeActive p.1.dstNodeId <;> simp_all
+        have hstep :
+            edgePickStep edges retired nodeActive (seen, rows, froms, tos) p =
+              (p.1.edgeId :: seen, rows, froms, tos) := by
+          unfold edgePickStep
+          rw [hskip', hact']
+        rw [hstep]
+        have hsub' : ∀ r ∈ rows, ∃ k, edgeSlotKey edges r = some k ∧ k ∈ p.1.edgeId :: seen := by
+          intro r hr
+          rcases hsub r hr with ⟨k, hk, hmem⟩
+          exact ⟨k, hk, List.mem_cons_of_mem _ hmem⟩
+        exact ih _ _ _ _ hseen' hkeys hsub' hzipRest
+
+theorem rebuild_activeEdge_keys_nodup (s : RecState) :
+    (keysOfRows (edgeSlotKey s.edges) (rebuildIndex s).activeEdges.rows).Nodup := by
+  let retired :=
+    s.edges.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.edgeId else acc) []
+  let nodeExists := s.nodes.foldl (fun acc row => setInsert acc row.nodeId) []
+  let retiredNodes :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  let nodeActive := fun nid => listContains nodeExists nid && !listContains retiredNodes nid
+  let picked := edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])
+  have hzip : ∀ p ∈ s.edges.zipIdx.reverse, edgeSlotKey s.edges p.2 = some p.1.edgeId := by
+    intro p hp
+    have : p ∈ s.edges.zipIdx := (List.reverse_perm s.edges.zipIdx).mem_iff.mp hp
+    exact edgeSlotKey_zip s.edges p this
+  have hinv := edgePick_keys_nodup s.edges retired nodeActive s.edges.zipIdx.reverse [] [] [] []
+    (by simp) (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip
+  have hrows : (rebuildIndex s).activeEdges.rows = picked.2.1.reverse := by
+    simp [rebuildIndex, LiveSlots.reindex, picked, edgePickFold, edgePickStep, retired, nodeExists,
+      retiredNodes, nodeActive]
+  have hsome : ∀ r ∈ picked.2.1, (edgeSlotKey s.edges r).isSome = true := by
+    intro r hr
+    rcases hinv.2.2 r hr with ⟨k, hk, _⟩
+    simp [hk]
+  rw [hrows, keysOfRows_reverse (edgeSlotKey s.edges) picked.2.1 hsome]
+  exact nodup_reverse _ hinv.1
+
+theorem rec_claims_nodup (s : RecState) (h : Reachable (toCore s)) : s.claims.Nodup := by
+  have hn := (reachable_noDuplicateRows (toCore s) h).claims
+  have hrev : s.claims.reverse.Nodup := by
+    simpa [toCore] using hn
+  simpa using nodup_reverse s.claims.reverse hrev
+
+theorem lease_offsets_unique (s : RecState) (h : Reachable (toCore s))
+    (i j : Nat) (hi : i < s.claims.length) (hj : j < s.claims.length)
+    (hli : s.claims[i].kind = kLease) (hlj : s.claims[j].kind = kLease)
+    (hid : s.claims[i].claimId = s.claims[j].claimId) : i = j := by
+  have hnd := rec_claims_nodup s h
+  have hlu := reachable_leaseIdsUnique (toCore s) h
+  have hmemi : s.claims[i] ∈ (toCore s).claims := by
+    have : s.claims[i] ∈ s.claims := List.getElem_mem hi
+    simp [toCore, List.mem_reverse]
+  have hmemj : s.claims[j] ∈ (toCore s).claims := by
+    have : s.claims[j] ∈ s.claims := List.getElem_mem hj
+    simp [toCore, List.mem_reverse]
+  have hiEq := hlu s.claims[i] hmemi hli
+  have hjEq := hlu s.claims[j] hmemj hlj
+  have hrow : s.claims[i] = s.claims[j] := by
+    have : (toCore s).claimLease s.claims[i].claimId = some s.claims[i] := hiEq
+    have : (toCore s).claimLease s.claims[j].claimId = some s.claims[j] := hjEq
+    rw [hid] at hiEq
+    exact Option.some.inj (hiEq.symm.trans hjEq)
+  exact (List.Nodup.getElem_inj hnd).mp hrow
+
+theorem leasePick_keys_nodup (s : RecState) (h : Reachable (toCore s))
+    (retiredClaims : List ClaimId) (retiredNodes : List NodeId)
+    (xs : List (ClaimRow × Nat)) (rows : List Nat) (byNode : List (NodeId × List Nat))
+    (hkeys : (keysOfRows (leaseSlotKey s.claims) rows).Nodup)
+    (hlease : ∀ r ∈ rows, ∃ c, listGet? s.claims r = some c ∧ c.kind = kLease)
+    (hzip : ∀ p ∈ xs, listGet? s.claims p.2 = some p.1)
+    (hdisj : ∀ p ∈ xs, p.2 ∉ rows)
+    (huniq : ∀ p ∈ xs, ∀ q ∈ xs, p.2 = q.2 → p = q)
+    (hxs : xs.Nodup) :
+    (keysOfRows (leaseSlotKey s.claims)
+        (leasePickFold s.claims retiredClaims retiredNodes xs (rows, byNode)).1).Nodup := by
+  induction xs generalizing rows byNode with
+  | nil =>
+    simpa [leasePickFold] using hkeys
+  | cons p rest ih =>
+    have hzipRest : ∀ q ∈ rest, listGet? s.claims q.2 = some q.1 :=
+      fun q hq => hzip q (List.mem_cons_of_mem p hq)
+    have hp := hzip p (by simp)
+    have hpNot : p.2 ∉ rows := hdisj p (by simp)
+    have hfold :
+        leasePickFold s.claims retiredClaims retiredNodes (p :: rest) (rows, byNode) =
+          leasePickFold s.claims retiredClaims retiredNodes rest
+            (leasePickStep s.claims retiredClaims retiredNodes (rows, byNode) p) :=
+      rfl
+    rw [hfold]
+    cases hlive :
+        (p.1.kind == kLease && !listContains retiredClaims p.1.claimId &&
+          !listContains retiredNodes p.1.nodeId) with
+    | false =>
+      have hstep :
+          leasePickStep s.claims retiredClaims retiredNodes (rows, byNode) p = (rows, byNode) := by
+        simp [leasePickStep, hlive]
+      rw [hstep]
+      have hdisj' : ∀ q ∈ rest, q.2 ∉ rows :=
+        fun q hq => hdisj q (List.mem_cons_of_mem p hq)
+      have huniq' : ∀ q ∈ rest, ∀ r ∈ rest, q.2 = r.2 → q = r :=
+        fun q hq r hr heq => huniq q (List.mem_cons_of_mem p hq) r (List.mem_cons_of_mem p hr) heq
+      have hxs' : rest.Nodup := (List.nodup_cons.mp hxs).2
+      exact ih rows byNode hkeys hlease hzipRest hdisj' huniq' hxs'
+    | true =>
+      have hstep :
+          leasePickStep s.claims retiredClaims retiredNodes (rows, byNode) p =
+            (p.2 :: rows, pushListMap byNode p.1.nodeId p.2) := by
+        simp [leasePickStep, hlive]
+      rw [hstep]
+      have hkind : p.1.kind = kLease := by
+        have := hlive
+        simp [Bool.and_eq_true, beq_iff_eq] at this
+        exact this.1.1
+      have hkey : leaseSlotKey s.claims p.2 = some p.1.claimId := by
+        simp [leaseSlotKey, hp]
+      have hfresh : p.1.claimId ∉ keysOfRows (leaseSlotKey s.claims) rows := by
+        intro hm
+        rcases mem_keysOfRows (leaseSlotKey s.claims) rows _ hm with ⟨r, hr, hk⟩
+        rcases hlease r hr with ⟨c, hget, hck⟩
+        have hi : r < s.claims.length :=
+          (List.getElem?_eq_some_iff.mp (by simpa [listGet?] using hget)).1
+        have hj : p.2 < s.claims.length :=
+          (List.getElem?_eq_some_iff.mp (by simpa [listGet?] using hp)).1
+        have hri : s.claims[r] = c :=
+          (List.getElem?_eq_some_iff.mp (by simpa [listGet?] using hget)).2
+        have hpj : s.claims[p.2] = p.1 :=
+          (List.getElem?_eq_some_iff.mp (by simpa [listGet?] using hp)).2
+        have hid : s.claims[r].claimId = s.claims[p.2].claimId := by
+          have hc : c.claimId = p.1.claimId := by
+            have hkc : leaseSlotKey s.claims r = some c.claimId := by
+              simp [leaseSlotKey, hget]
+            exact Option.some.inj (hkc.symm.trans hk)
+          simpa [hri, hpj] using hc
+        have heq : r = p.2 :=
+          lease_offsets_unique s h r p.2 hi hj (by simpa [hri] using hck)
+            (by simpa [hpj] using hkind) hid
+        exact hpNot (by simpa [heq] using hr)
+      have hkeys' : (keysOfRows (leaseSlotKey s.claims) (p.2 :: rows)).Nodup := by
+        have hkeysEq :
+            keysOfRows (leaseSlotKey s.claims) (p.2 :: rows) =
+              p.1.claimId :: keysOfRows (leaseSlotKey s.claims) rows := by
+          simp [keysOfRows, hkey]
+        rw [hkeysEq]
+        exact List.nodup_cons.mpr ⟨hfresh, hkeys⟩
+      have hlease' : ∀ r ∈ p.2 :: rows, ∃ c, listGet? s.claims r = some c ∧ c.kind = kLease := by
+        intro r hr
+        cases hr with
+        | head _ =>
+          exact ⟨p.1, hp, hkind⟩
+        | tail _ hin =>
+          exact hlease r hin
+      have hdisj' : ∀ q ∈ rest, q.2 ∉ p.2 :: rows := by
+        intro q hq hmem
+        have hmem' : q.2 = p.2 ∨ q.2 ∈ rows := by
+          simpa using hmem
+        cases hmem' with
+        | inl heq =>
+          have hqeq : q = p :=
+            huniq q (List.mem_cons_of_mem p hq) p (by simp) heq
+          have hpNotRest : p ∉ rest := (List.nodup_cons.mp hxs).1
+          exact hpNotRest (by simpa [hqeq] using hq)
+        | inr hin =>
+          exact hdisj q (List.mem_cons_of_mem p hq) hin
+      have huniq' : ∀ q ∈ rest, ∀ r ∈ rest, q.2 = r.2 → q = r :=
+        fun q hq r hr heq => huniq q (List.mem_cons_of_mem p hq) r (List.mem_cons_of_mem p hr) heq
+      have hxs' : rest.Nodup := (List.nodup_cons.mp hxs).2
+      exact ih _ _ hkeys' hlease' hzipRest hdisj' huniq' hxs'
+
+theorem zipIdx_offset_unique {α : Type} (xs : List α) (p q : α × Nat)
+    (hp : p ∈ xs.zipIdx) (hq : q ∈ xs.zipIdx) (heq : p.2 = q.2) : p = q := by
+  have hp' := List.mem_zipIdx hp
+  have hq' := List.mem_zipIdx hq
+  have hpLen : p.2 < xs.length := by simpa using hp'.2.1
+  have hqLen : q.2 < xs.length := by simpa using hq'.2.1
+  have hpRow : xs[p.2] = p.1 := by simpa using hp'.2.2.symm
+  have hqRow : xs[q.2] = q.1 := by simpa using hq'.2.2.symm
+  apply Prod.ext
+  · simp [← hpRow, ← hqRow, heq]
+  · exact heq
+
+theorem zipIdx_from_nodup {α : Type} (xs : List α) (i : Nat) : (xs.zipIdx i).Nodup := by
+  induction xs generalizing i with
+  | nil =>
+    simp
+  | cons x rest ih =>
+    simp [List.zipIdx_cons]
+    constructor
+    · intro hmem
+      have h := List.mem_zipIdx hmem
+      have : i + 1 ≤ i := by
+        simpa using h.1
+      exact Nat.not_succ_le_self i this
+    · exact ih (i + 1)
+
+theorem zipIdx_nodup {α : Type} (xs : List α) : xs.zipIdx.Nodup :=
+  zipIdx_from_nodup xs 0
+
+theorem leasePick_row_source (claims : List ClaimRow) (retiredClaims : List ClaimId)
+    (retiredNodes : List NodeId) (xs : List (ClaimRow × Nat))
+    (rows : List Nat) (byNode : List (NodeId × List Nat)) (r : Nat)
+    (hr : r ∈ (leasePickFold claims retiredClaims retiredNodes xs (rows, byNode)).1) :
+    r ∈ rows ∨ ∃ p ∈ xs, p.2 = r := by
+  induction xs generalizing rows byNode with
+  | nil =>
+    exact Or.inl (by simpa [leasePickFold] using hr)
+  | cons p rest ih =>
+    have hfold :
+        leasePickFold claims retiredClaims retiredNodes (p :: rest) (rows, byNode) =
+          leasePickFold claims retiredClaims retiredNodes rest
+            (leasePickStep claims retiredClaims retiredNodes (rows, byNode) p) :=
+      rfl
+    rw [hfold] at hr
+    cases hlive :
+        (p.1.kind == kLease && !listContains retiredClaims p.1.claimId &&
+          !listContains retiredNodes p.1.nodeId) with
+    | false =>
+      have hstep :
+          leasePickStep claims retiredClaims retiredNodes (rows, byNode) p = (rows, byNode) := by
+        simp [leasePickStep, hlive]
+      rw [hstep] at hr
+      rcases ih rows byNode hr with h | ⟨q, hq, heq⟩
+      · exact Or.inl h
+      · exact Or.inr ⟨q, List.mem_cons_of_mem p hq, heq⟩
+    | true =>
+      have hstep :
+          leasePickStep claims retiredClaims retiredNodes (rows, byNode) p =
+            (p.2 :: rows, pushListMap byNode p.1.nodeId p.2) := by
+        simp [leasePickStep, hlive]
+      rw [hstep] at hr
+      rcases ih _ _ hr with h | ⟨q, hq, heq⟩
+      · have hmem : r = p.2 ∨ r ∈ rows := by
+          simpa using h
+        cases hmem with
+        | inl heq =>
+          exact Or.inr ⟨p, by simp, heq.symm⟩
+        | inr hin =>
+          exact Or.inl hin
+      · exact Or.inr ⟨q, List.mem_cons_of_mem p hq, heq⟩
+
+theorem rebuild_liveLease_keys_nodup (s : RecState) (h : Reachable (toCore s)) :
+    (keysOfRows (leaseSlotKey s.claims) (rebuildIndex s).liveLeases.rows).Nodup := by
+  let retiredClaims :=
+    s.claims.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.claimId else acc) []
+  let retiredNodes :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  let picked := leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])
+  have hzip : ∀ p ∈ s.claims.zipIdx.reverse, listGet? s.claims p.2 = some p.1 := by
+    intro p hp
+    have hp' : p ∈ s.claims.zipIdx := (List.reverse_perm s.claims.zipIdx).mem_iff.mp hp
+    have h := List.mem_zipIdx hp'
+    have hi : p.2 < s.claims.length := by simpa using h.2.1
+    have hrow : s.claims[p.2] = p.1 := by simpa using h.2.2.symm
+    have hget : listGet? s.claims p.2 = some s.claims[p.2] := List.getElem?_eq_getElem hi
+    simp [hget, hrow]
+  have huniq : ∀ p ∈ s.claims.zipIdx.reverse, ∀ q ∈ s.claims.zipIdx.reverse, p.2 = q.2 → p = q := by
+    intro p hp q hq heq
+    have hp' : p ∈ s.claims.zipIdx := (List.reverse_perm s.claims.zipIdx).mem_iff.mp hp
+    have hq' : q ∈ s.claims.zipIdx := (List.reverse_perm s.claims.zipIdx).mem_iff.mp hq
+    exact zipIdx_offset_unique s.claims p q hp' hq' heq
+  have hnd : s.claims.zipIdx.reverse.Nodup :=
+    nodup_reverse _ (zipIdx_nodup s.claims)
+  have hkeys := leasePick_keys_nodup s h retiredClaims retiredNodes s.claims.zipIdx.reverse [] []
+    (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip (by intro p hp; simp) huniq hnd
+  have hrows : (rebuildIndex s).liveLeases.rows = picked.1.reverse := by
+    simp [rebuildIndex, LiveSlots.reindex, picked, retiredClaims, retiredNodes]
+  have hsome : ∀ r ∈ picked.1, (leaseSlotKey s.claims r).isSome = true := by
+    intro r hr
+    rcases leasePick_row_source s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse [] [] r hr with
+      h | ⟨p, hp, heq⟩
+    · simp at h
+    · have hget := hzip p hp
+      simp [leaseSlotKey, ← heq, hget]
+  rw [hrows, keysOfRows_reverse (leaseSlotKey s.claims) picked.1 hsome]
+  exact nodup_reverse _ hkeys
+
+theorem rebuild_activeNode_keys_allSome (s : RecState) :
+    ∀ r ∈ (rebuildIndex s).activeNodes.rows, (nodeSlotKey s.nodes r).isSome = true := by
+  intro r hr
+  let retired :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  let picked := nodePickFold s.nodes retired s.nodes.zipIdx.reverse ([], [], [])
+  have hzip : ∀ p ∈ s.nodes.zipIdx.reverse,
+      nodeSlotKey s.nodes p.2 = some (p.1.nodeId, p.1.kind) := by
+    intro p hp
+    have : p ∈ s.nodes.zipIdx := (List.reverse_perm s.nodes.zipIdx).mem_iff.mp hp
+    exact nodeSlotKey_zip s.nodes p this
+  have hinv := nodePick_keys_nodup s.nodes retired s.nodes.zipIdx.reverse [] [] []
+    (by simp) (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip
+  have hrows : (rebuildIndex s).activeNodes.rows = picked.2.1.reverse := by
+    simp [rebuildIndex, LiveSlots.reindex, picked, nodePickFold, nodePickStep, retired]
+  have hr' : r ∈ picked.2.1 := by
+    have : r ∈ picked.2.1.reverse := by simpa [hrows] using hr
+    exact (List.mem_reverse.mp this)
+  rcases hinv.2.2 r hr' with ⟨k, hk, _⟩
+  simp [hk]
+
+theorem rebuild_activeEdge_keys_allSome (s : RecState) :
+    ∀ r ∈ (rebuildIndex s).activeEdges.rows, (edgeSlotKey s.edges r).isSome = true := by
+  intro r hr
+  let retired :=
+    s.edges.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.edgeId else acc) []
+  let nodeExists := s.nodes.foldl (fun acc row => setInsert acc row.nodeId) []
+  let retiredNodes :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  let nodeActive := fun nid => listContains nodeExists nid && !listContains retiredNodes nid
+  let picked := edgePickFold s.edges retired nodeActive s.edges.zipIdx.reverse ([], [], [], [])
+  have hzip : ∀ p ∈ s.edges.zipIdx.reverse, edgeSlotKey s.edges p.2 = some p.1.edgeId := by
+    intro p hp
+    have : p ∈ s.edges.zipIdx := (List.reverse_perm s.edges.zipIdx).mem_iff.mp hp
+    exact edgeSlotKey_zip s.edges p this
+  have hinv := edgePick_keys_nodup s.edges retired nodeActive s.edges.zipIdx.reverse [] [] [] []
+    (by simp) (by simp [keysOfRows]) (by intro r hr; simp at hr) hzip
+  have hrows : (rebuildIndex s).activeEdges.rows = picked.2.1.reverse := by
+    simp [rebuildIndex, LiveSlots.reindex, picked, retired, nodeExists, retiredNodes, nodeActive]
+  have hr' : r ∈ picked.2.1 := List.mem_reverse.mp (by simpa [hrows] using hr)
+  rcases hinv.2.2 r hr' with ⟨k, hk, _⟩
+  simp [hk]
+
+theorem rebuild_liveLease_keys_allSome (s : RecState) :
+    ∀ r ∈ (rebuildIndex s).liveLeases.rows, (leaseSlotKey s.claims r).isSome = true := by
+  intro r hr
+  let retiredClaims :=
+    s.claims.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.claimId else acc) []
+  let retiredNodes :=
+    s.nodes.foldl (fun acc row => if row.kind == kRetired then setInsert acc row.nodeId else acc) []
+  let picked := leasePickFold s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse ([], [])
+  have hzip : ∀ p ∈ s.claims.zipIdx.reverse, listGet? s.claims p.2 = some p.1 := by
+    intro p hp
+    have hp' : p ∈ s.claims.zipIdx := (List.reverse_perm s.claims.zipIdx).mem_iff.mp hp
+    have h := List.mem_zipIdx hp'
+    have hi : p.2 < s.claims.length := by simpa using h.2.1
+    have hrow : s.claims[p.2] = p.1 := by simpa using h.2.2.symm
+    have hget : listGet? s.claims p.2 = some s.claims[p.2] := List.getElem?_eq_getElem hi
+    simp [hget, hrow]
+  have hrows : (rebuildIndex s).liveLeases.rows = picked.1.reverse := by
+    simp [rebuildIndex, LiveSlots.reindex, picked, retiredClaims, retiredNodes]
+  have hr' : r ∈ picked.1 := List.mem_reverse.mp (by simpa [hrows] using hr)
+  rcases leasePick_row_source s.claims retiredClaims retiredNodes s.claims.zipIdx.reverse [] [] r hr' with
+    h | ⟨p, hp, heq⟩
+  · simp at h
+  · have hget := hzip p hp
+    simp [leaseSlotKey, ← heq, hget]
+
+theorem rebuild_activeNodes_represents (s : RecState) :
+    RepresentsSlots (rebuildIndex s).activeNodes (nodeSlotKey s.nodes)
+      (rebuildIndex s).activeNodes.rows := by
+  have h := reindex_represents (K := NodeId × Kind) (rebuildIndex s).activeNodes.rows
+    (nodeSlotKey s.nodes) (rebuild_activeNode_keys_allSome s) (rebuild_activeNode_keys_nodup s)
+  have hslots :
+      (rebuildIndex s).activeNodes =
+        (({ rows := (rebuildIndex s).activeNodes.rows
+            live := List.replicate (rebuildIndex s).activeNodes.rows.length true
+            pos := [] } : LiveSlots (NodeId × Kind)).reindex (nodeSlotKey s.nodes)) := by
+    unfold rebuildIndex
+    rfl
+  rw [hslots]
+  exact h
+
+theorem rebuild_activeEdges_represents (s : RecState) :
+    RepresentsSlots (rebuildIndex s).activeEdges (edgeSlotKey s.edges)
+      (rebuildIndex s).activeEdges.rows := by
+  have h := reindex_represents (K := EdgeId) (rebuildIndex s).activeEdges.rows
+    (edgeSlotKey s.edges) (rebuild_activeEdge_keys_allSome s) (rebuild_activeEdge_keys_nodup s)
+  have hslots :
+      (rebuildIndex s).activeEdges =
+        (({ rows := (rebuildIndex s).activeEdges.rows
+            live := List.replicate (rebuildIndex s).activeEdges.rows.length true
+            pos := [] } : LiveSlots EdgeId).reindex (edgeSlotKey s.edges)) := by
+    unfold rebuildIndex
+    rfl
+  exact hslots ▸ h
+
+theorem rebuild_liveLeases_represents (s : RecState) (hreach : Reachable (toCore s)) :
+    RepresentsSlots (rebuildIndex s).liveLeases (leaseSlotKey s.claims)
+      (rebuildIndex s).liveLeases.rows := by
+  have h := reindex_represents (K := ClaimId) (rebuildIndex s).liveLeases.rows
+    (leaseSlotKey s.claims) (rebuild_liveLease_keys_allSome s)
+    (rebuild_liveLease_keys_nodup s hreach)
+  have hslots :
+      (rebuildIndex s).liveLeases =
+        (({ rows := (rebuildIndex s).liveLeases.rows
+            live := List.replicate (rebuildIndex s).liveLeases.rows.length true
+            pos := [] } : LiveSlots ClaimId).reindex (leaseSlotKey s.claims)) := by
+    unfold rebuildIndex
+    rfl
+  exact hslots ▸ h
 
 theorem rebuild_activeEdges_rows (s : RecState) :
     (rebuildIndex s).activeEdges.liveRows = (rebuildIndex s).activeEdges.rows := by
