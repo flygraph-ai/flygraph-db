@@ -186,10 +186,10 @@ impl GraphStore {
     fn apply_write_locked(&mut self, now: i64, op: WriteOp) -> Result<EventId, StoreError> {
         self.catch_up()?;
         let prev = self.applied_seq;
-        let ev = check_op(&self.state, now, &op)?;
+        let ts = monotonic_ts(self.log.last_timestamp(), now);
+        let ev = check_op(&self.state, ts, &op)?;
         let id = ev.event_id;
         let payload = encode_graph_op(&op);
-        let ts = monotonic_ts(self.log.last_timestamp(), now);
         let rec = self.log.append(ts, &payload).map_err(map_log)?;
         self.commit_write(prev, rec.id.0, ev, &op)?;
         Ok(EventId(id as i64))
