@@ -10309,6 +10309,274 @@ theorem activeNodeList_eq_core (s : RecState) (hreach : Reachable (toCore s)) :
     (activeNodes_nodup (toCore s) hnd) (activeNodeList_mem_core s)
   simpa [toCore] using activeNodeList_sublist s.nodes
 
+theorem nodeExistsIn_toCore (s : RecState) (nid : NodeId) :
+    nodeExistsIn s.nodes nid = (toCore s).nodeExists nid := by
+  simp [nodeExistsIn, toCore, GraphState.nodeExists, List.any_reverse]
+
+theorem nodeActiveIn_toCore (s : RecState) (nid : NodeId) :
+    nodeActiveIn s.nodes nid = (toCore s).nodeActive nid := by
+  simp [nodeActiveIn, GraphState.nodeActive, nodeExistsIn_toCore, nodeRetiredIn_toCore]
+
+theorem edgeRetiredIn_toCore (s : RecState) (eid : EdgeId) :
+    edgeRetiredIn s.edges eid = (toCore s).edgeRetired eid := by
+  simp [edgeRetiredIn, toCore, GraphState.edgeRetired, List.any_reverse]
+
+theorem laterSameEdge_false_iff (edges : List EdgeRow) (r : Nat) (row : EdgeRow)
+    (hget : listGet? edges r = some row) :
+    laterSameEdge edges r = false ↔
+      ∀ i, r < i → ∀ later, listGet? edges i = some later → (later.edgeId == row.edgeId) = false := by
+  constructor
+  · intro h i hlt later hlater
+    have hi : i < edges.length := (List.getElem?_eq_some_iff.mp hlater).1
+    have hany : (List.range edges.length).any (fun j =>
+        decide (r < j) &&
+          match listGet? edges j with
+          | some x => x.edgeId == row.edgeId
+          | none => false) = false := by
+      simpa [laterSameEdge, hget] using h
+    have := List.any_eq_false.mp hany i (List.mem_range.mpr hi)
+    simp [hlt, hlater] at this
+    cases hb : later.edgeId == row.edgeId
+    · rfl
+    · have hid : later.edgeId = row.edgeId := beq_iff_eq.mp hb
+      exact (this hid).elim
+  · intro h
+    have hany : (List.range edges.length).any (fun j =>
+        decide (r < j) &&
+          match listGet? edges j with
+          | some x => x.edgeId == row.edgeId
+          | none => false) = false := by
+      apply Bool.eq_false_iff.mpr
+      intro hany
+      have ⟨i, hi, hp⟩ := List.any_eq_true.mp hany
+      have hlt : r < i := by
+        simp at hp
+        exact hp.1
+      cases hl : listGet? edges i with
+      | none =>
+        simp [hl] at hp
+      | some later =>
+        have := h i hlt later hl
+        simp [hl, this] at hp
+    simpa [laterSameEdge, hget] using hany
+
+theorem find?_reverse_last_edge (edges : List EdgeRow) (r : Nat) (row : EdgeRow)
+    (hget : listGet? edges r = some row)
+    (hlast : laterSameEdge edges r = false) :
+    edges.reverse.find? (fun e => e.edgeId == row.edgeId) = some row := by
+  induction edges generalizing r with
+  | nil =>
+    simp [listGet?] at hget
+  | cons x xs ih =>
+    cases r with
+    | zero =>
+      have hx : x = row := by
+        simpa [listGet?] using hget
+      subst hx
+      have hnone : xs.reverse.find? (fun e => e.edgeId == x.edgeId) = none := by
+        apply List.find?_eq_none.mpr
+        intro y hy
+        have hy' : y ∈ xs := List.mem_reverse.mp hy
+        have ⟨i, hi, hgeti⟩ := List.mem_iff_getElem.mp hy'
+        have hlater : listGet? (x :: xs) (i + 1) = some y := by
+          simp [listGet?, hi, hgeti]
+        have := (laterSameEdge_false_iff (x :: xs) 0 x (by simp [listGet?])).mp hlast
+          (i + 1) (Nat.succ_pos i) y hlater
+        simpa using this
+      have hp : (x.edgeId == x.edgeId) = true := by simp
+      simp [List.reverse_cons, List.find?_append, hnone, hp]
+    | succ r' =>
+      have hget' : listGet? xs r' = some row := by
+        simpa [listGet?] using hget
+      have hlast' : laterSameEdge xs r' = false := by
+        have hiff := (laterSameEdge_false_iff (x :: xs) (r' + 1) row hget).mp hlast
+        apply (laterSameEdge_false_iff xs r' row hget').mpr
+        intro i hlt later hlater
+        exact hiff (i + 1) (Nat.succ_lt_succ hlt) later (by simpa [listGet?] using hlater)
+      have hfind := ih r' hget' hlast'
+      have happ := find?_append_some xs.reverse [x] (fun e => e.edgeId == row.edgeId) row hfind
+      simpa [List.reverse_cons] using happ
+
+theorem find?_reverse_last_edge_index (edges : List EdgeRow) (row : EdgeRow)
+    (hfind : edges.reverse.find? (fun e => e.edgeId == row.edgeId) = some row) :
+    ∃ r, listGet? edges r = some row ∧ laterSameEdge edges r = false := by
+  have hchar := (List.find?_eq_some_iff_append).mp hfind
+  rcases hchar with ⟨hp, as, bs, hrev, hpref⟩
+  have hedges : edges = bs.reverse ++ row :: as.reverse := by
+    have := congrArg List.reverse hrev
+    simpa [List.reverse_append, List.reverse_cons, List.reverse_reverse] using this
+  let r := bs.reverse.length
+  have hget : listGet? edges r = some row := by
+    simp [hedges, r, listGet?]
+  refine ⟨r, hget, ?_⟩
+  apply (laterSameEdge_false_iff edges r row hget).mpr
+  intro i hlt later hlater
+  have hi : i < edges.length := (List.getElem?_eq_some_iff.mp hlater).1
+  have hlen : edges.length = bs.length + 1 + as.length := by
+    simp [hedges]
+    omega
+  have hiAs : i - (r + 1) < as.length := by
+    simp [r] at hlt hi hlen ⊢
+    omega
+  have hlaterAs : listGet? as.reverse (i - (r + 1)) = some later := by
+    have hr : r = bs.length := List.length_reverse
+    have hge : ¬ i < bs.reverse.length := Nat.not_lt_of_ge (Nat.le_of_lt hlt)
+    have hltbs : ¬ i < bs.length := by
+      simpa [hr] using hge
+    rw [← hlater, hedges]
+    simp [listGet?, List.getElem?_append, hltbs]
+    have : i - bs.length = (i - (r + 1)) + 1 := by
+      omega
+    simp [this]
+  have hmem : later ∈ as := by
+    have : later ∈ as.reverse := List.mem_of_getElem? hlaterAs
+    simpa using List.mem_reverse.mp this
+  have := hpref later hmem
+  cases hb : later.edgeId == row.edgeId
+  · rfl
+  · simp [hb] at this
+
+theorem activeEdgeRows_mem (nodes : List NodeRow) (edges : List EdgeRow) (r : Nat) :
+    r ∈ activeEdgeRows nodes edges ↔ r < edges.length ∧ edgeRowActive nodes edges r = true := by
+  simp [activeEdgeRows, List.mem_filter, List.mem_range]
+
+theorem activeEdgeRows_get (nodes : List NodeRow) (edges : List EdgeRow) (r : Nat)
+    (h : r ∈ activeEdgeRows nodes edges) :
+    ∃ row, listGet? edges r = some row := by
+  have hf := (activeEdgeRows_mem nodes edges r).mp h
+  exact ⟨edges[r], by simp [listGet?, hf.1]⟩
+
+theorem edgeRowActive_get (nodes : List NodeRow) (edges : List EdgeRow) (r : Nat) (row : EdgeRow)
+    (hget : listGet? edges r = some row) (hact : edgeRowActive nodes edges r = true) :
+    edgeRetiredIn edges row.edgeId = false ∧ laterSameEdge edges r = false ∧
+      nodeActiveIn nodes row.srcNodeId = true ∧ nodeActiveIn nodes row.dstNodeId = true := by
+  simp [edgeRowActive, hget] at hact
+  exact ⟨hact.1.1.1, hact.1.1.2, hact.1.2, hact.2⟩
+
+theorem activeEdgeList_mem (nodes : List NodeRow) (edges : List EdgeRow) (row : EdgeRow) :
+    row ∈ activeEdgeList nodes edges ↔
+      ∃ r, listGet? edges r = some row ∧ edgeRowActive nodes edges r = true := by
+  constructor
+  · intro h
+    have ⟨i, hi, hget⟩ := List.mem_filterMap.mp h
+    have hi' : i ∈ activeEdgeRows nodes edges := List.mem_reverse.mp hi
+    have := (activeEdgeRows_mem nodes edges i).mp hi'
+    exact ⟨i, hget, this.2⟩
+  · intro ⟨r, hget, hact⟩
+    have hlt : r < edges.length := (List.getElem?_eq_some_iff.mp hget).1
+    have hr : r ∈ activeEdgeRows nodes edges := (activeEdgeRows_mem nodes edges r).mpr ⟨hlt, hact⟩
+    exact List.mem_filterMap.mpr ⟨r, List.mem_reverse.mpr hr, hget⟩
+
+theorem activeEdgeList_mem_core (s : RecState) (row : EdgeRow) :
+    row ∈ activeEdgeList s.nodes s.edges ↔ row ∈ (toCore s).activeEdges := by
+  constructor
+  · intro h
+    have ⟨r, hget, hact⟩ := (activeEdgeList_mem s.nodes s.edges row).mp h
+    have ⟨hret, hlast, hsrc, hdst⟩ := edgeRowActive_get s.nodes s.edges r row hget hact
+    have hfind := find?_reverse_last_edge s.edges r row hget hlast
+    have hretC : (toCore s).edgeRetired row.edgeId = false := by
+      simpa [edgeRetiredIn_toCore] using hret
+    have hsrcC : (toCore s).nodeActive row.srcNodeId = true := by
+      simpa [nodeActiveIn_toCore] using hsrc
+    have hdstC : (toCore s).nodeActive row.dstNodeId = true := by
+      simpa [nodeActiveIn_toCore] using hdst
+    exact (activeEdges_exact (toCore s) row).mpr
+      ⟨by simpa [toCore] using hfind, hretC, hsrcC, hdstC⟩
+  · intro h
+    have ⟨hfind, hret, hsrc, hdst⟩ := (activeEdges_exact (toCore s) row).mp h
+    have hfind' : s.edges.reverse.find? (fun e => e.edgeId == row.edgeId) = some row := by
+      simpa [toCore] using hfind
+    have ⟨r, hget, hlast⟩ := find?_reverse_last_edge_index s.edges row hfind'
+    have hretIn : edgeRetiredIn s.edges row.edgeId = false := by
+      simpa [edgeRetiredIn_toCore] using hret
+    have hsrcIn : nodeActiveIn s.nodes row.srcNodeId = true := by
+      simpa [nodeActiveIn_toCore] using hsrc
+    have hdstIn : nodeActiveIn s.nodes row.dstNodeId = true := by
+      simpa [nodeActiveIn_toCore] using hdst
+    have hact : edgeRowActive s.nodes s.edges r = true := by
+      simp [edgeRowActive, hget, hretIn, hlast, hsrcIn, hdstIn]
+    exact (activeEdgeList_mem s.nodes s.edges row).mpr ⟨r, hget, hact⟩
+
+theorem activeEdgeRows_nodup (nodes : List NodeRow) (edges : List EdgeRow) :
+    (activeEdgeRows nodes edges).Nodup :=
+  (List.nodup_range).sublist (List.filter_sublist)
+
+theorem activeEdgeList_nodup (nodes : List NodeRow) (edges : List EdgeRow) (hnd : edges.Nodup) :
+    (activeEdgeList nodes edges).Nodup := by
+  have hrev : (activeEdgeRows nodes edges).reverse.Nodup :=
+    nodup_reverse (activeEdgeRows nodes edges) (activeEdgeRows_nodup nodes edges)
+  have hf : (activeEdgeList nodes edges).Pairwise (· ≠ ·) := by
+    refine (List.pairwise_filterMap).mpr ?_
+    refine ((List.nodup_iff_pairwise_ne).mp hrev).imp ?_
+    intro i j hij row hrow row' hrow'
+    have hi : i < edges.length := (List.getElem?_eq_some_iff.mp hrow).1
+    intro heq
+    have hsome : edges[i]? = edges[j]? := by
+      simp [listGet?] at hrow hrow'
+      simp [hrow, hrow', heq]
+    have : i = j := (List.Nodup.getElem?_inj hi hnd).mp hsome
+    exact hij this
+  exact (List.nodup_iff_pairwise_ne).mpr hf
+
+theorem range_filterMap_get_edges (edges : List EdgeRow) :
+    (List.range edges.length).filterMap (fun i => listGet? edges i) = edges := by
+  induction edges with
+  | nil =>
+    simp
+  | cons x xs ih =>
+    have hlen : (x :: xs).length = xs.length + 1 := rfl
+    rw [hlen, List.range_succ_eq_map]
+    simp [listGet?, List.filterMap_cons]
+    have hmap : List.filterMap ((fun i => (x :: xs)[i]?) ∘ Nat.succ) (List.range xs.length) =
+        List.filterMap (fun i => xs[i]?) (List.range xs.length) := by
+      have : ((fun i => (x :: xs)[i]?) ∘ Nat.succ) = fun i => xs[i]? := by
+        funext i
+        simp [Function.comp, List.getElem?_cons_succ]
+      simp [this]
+    have ih' : List.filterMap (fun i => xs[i]?) (List.range xs.length) = xs := by
+      simpa [listGet?] using ih
+    simpa [hmap] using ih'
+
+theorem activeEdgeList_sublist (nodes : List NodeRow) (edges : List EdgeRow) :
+    (activeEdgeList nodes edges).Sublist edges.reverse := by
+  have hsub : (activeEdgeRows nodes edges).Sublist (List.range edges.length) := List.filter_sublist
+  have hrev : (activeEdgeRows nodes edges).reverse.Sublist (List.range edges.length).reverse :=
+    List.Sublist.reverse hsub
+  have hmap := List.Sublist.filterMap (fun i => listGet? edges i) hrev
+  have hfull : ((List.range edges.length).reverse.filterMap fun i => listGet? edges i) =
+      edges.reverse := by
+    simpa [List.filterMap_reverse] using congrArg List.reverse (range_filterMap_get_edges edges)
+  simpa [activeEdgeList, hfull] using hmap
+
+theorem activeEdges_go_sublist (s : GraphState) (seen : List EdgeId) (rows : List EdgeRow) :
+    (GraphState.activeEdges.go s seen rows).Sublist rows := by
+  induction rows generalizing seen with
+  | nil =>
+    simp [GraphState.activeEdges.go]
+  | cons r rs ih =>
+    unfold GraphState.activeEdges.go
+    split
+    · exact List.Sublist.cons _ (ih seen)
+    · split
+      · exact List.Sublist.cons_cons _ (ih _)
+      · exact List.Sublist.cons _ (ih _)
+
+theorem activeEdges_sublist (s : GraphState) : s.activeEdges.Sublist s.edges :=
+  activeEdges_go_sublist s [] s.edges
+
+theorem activeEdges_nodup (s : GraphState) (h : s.edges.Nodup) : s.activeEdges.Nodup :=
+  h.sublist (activeEdges_sublist s)
+
+theorem activeEdgeList_eq_core (s : RecState) (hreach : Reachable (toCore s)) :
+    activeEdgeList s.nodes s.edges = (toCore s).activeEdges := by
+  have hnd : (toCore s).edges.Nodup := (reachable_noDuplicateRows (toCore s) hreach).edges
+  have hndRec : s.edges.Nodup := by
+    simpa [toCore] using nodup_reverse (toCore s).edges hnd
+  refine nodup_sublist_eq (activeEdgeList s.nodes s.edges) (toCore s).activeEdges (toCore s).edges hnd
+    ?_ (activeEdges_sublist (toCore s)) (activeEdgeList_nodup s.nodes s.edges hndRec)
+    (activeEdges_nodup (toCore s) hnd) (activeEdgeList_mem_core s)
+  simpa [toCore] using activeEdgeList_sublist s.nodes s.edges
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
