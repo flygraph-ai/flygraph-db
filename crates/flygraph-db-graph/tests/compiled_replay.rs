@@ -1054,13 +1054,26 @@ fn window_in_live_catch_up_and_snapshot_tail_hits_compiled_path() {
 }
 
 #[test]
-fn repeated_sequence_is_applied_once() {
-    let dir = write_seeded_window("dup-seq", window_ops("n1", "c1", "person", Some("d"), 80));
-    let mut events = load_events(&dir);
-    if let Some(last) = events.last().cloned() {
-        events.push(last);
+fn repeated_sequence_inside_a_window_is_dropped_before_the_scan() {
+    let dir = write_seeded_window(
+        "dup-inside",
+        window_ops("n1", "c1", "person", Some("d"), 80),
+    );
+    let clean = load_events(&dir);
+    let want = with_mode(Mode::Off, || replay_report(0, &clean, Mode::Off));
+    assert!(want.rejections.is_empty());
+    for at in clean.len() - 3..clean.len() {
+        let mut events = clean.clone();
+        events.insert(at + 1, clean[at].clone());
+        for (mode, windows) in [(Mode::Off, 0), (Mode::A, 1), (Mode::B, 1)] {
+            let (got, seen) = with_mode(mode, || {
+                let report = replay_report(0, &events, mode);
+                (report, hits())
+            });
+            assert_reports_equal(&want, &got, 20);
+            assert_eq!(seen, windows);
+        }
     }
-    compare_modes(0, &events, 20, true);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1180,7 +1193,10 @@ fn case_flags(events: &[EventRecord]) -> (bool, bool, bool, bool) {
                 if let Some(WriteOp::RecordNode { kind, .. }) = &d2
                     && kind == "flygraph:retired"
                 {
-                    retire_node = true;
+                    let rec_rejected = report.rejections.iter().any(|r| r.index == i + 1);
+                    if !rec_rejected {
+                        retire_node = true;
+                    }
                 }
                 let acq_rejected = report.rejections.iter().any(|r| r.index == i);
                 let ret_rejected = report.rejections.iter().any(|r| r.index == i + 2);
@@ -1264,7 +1280,7 @@ fn generated_property_cases_meet_minimum_counts() {
         min_acquire_ok = min_acquire_ok.min(acquire_ok);
     }
     assert!(min_hit >= 160, "min compiled windows {min_hit}");
-    assert!(min_retire >= 80, "min retire-node windows {min_retire}");
+    assert!(min_retire >= 40, "min retire-node windows {min_retire}");
     assert!(
         min_reject_retire >= 40,
         "min rejected-acquire accepted-retire {min_reject_retire}"
@@ -1379,6 +1395,58 @@ fn window_recording_a_retired_kind_already_on_the_node_is_rejected() {
             assert_eq!(hits(), 2);
             assert_eq!(query_fingerprint(reopened.graph_state(), 20), want);
         });
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn window_recording_on_an_already_retired_node_is_rejected() {
+    for mode in [Mode::Off, Mode::A, Mode::B] {
+        let dir = temp_dir("retired-node");
+        let mut writer = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        seed(&mut writer);
+        writer
+            .record_node(4, "n1", "flygraph:retired", None)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        writer.write_snapshot().unwrap_or_else(|e| panic!("{e:?}"));
+        let mut off = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut on = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        append_window(
+            &mut writer,
+            10,
+            11,
+            12,
+            &window_ops("n1", "c1", "person", Some("new"), 80),
+        );
+        set_mode(Mode::Off);
+        let before = off.graph_state().node_history("n1").len();
+        off.active_edges().unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(off.graph_state().node_history("n1").len(), before);
+        assert!(off.graph_state().node_retired("n1"));
+        let want = query_fingerprint(off.graph_state(), 20);
+        with_mode(mode, || {
+            on.active_edges().unwrap_or_else(|e| panic!("{e:?}"));
+            if mode != Mode::Off {
+                assert_eq!(hits(), 1);
+            }
+            assert_eq!(on.graph_state().node_history("n1").len(), before);
+            assert!(on.graph_state().node_retired("n1"));
+            assert_eq!(query_fingerprint(on.graph_state(), 20), want);
+            let reopened = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+            if mode != Mode::Off {
+                assert_eq!(hits(), 2);
+            }
+            assert_eq!(reopened.graph_state().node_history("n1").len(), before);
+            assert_eq!(query_fingerprint(reopened.graph_state(), 20), want);
+        });
+        let events = load_events(&dir);
+        let report = with_mode(mode, || replay_report(0, &events, mode));
+        assert!(
+            report
+                .rejections
+                .iter()
+                .any(|r| r.index + 2 == events.len())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

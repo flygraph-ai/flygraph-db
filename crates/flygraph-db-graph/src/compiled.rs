@@ -369,16 +369,19 @@ fn apply_window(
     }
 }
 
-fn eligible(events: &[EventRecord], applied_seq: u64) -> Vec<(usize, &EventRecord)> {
+fn eligible(
+    events: &[EventRecord],
+    applied_seq: u64,
+) -> impl Iterator<Item = (usize, &EventRecord)> {
     let mut last = applied_seq;
-    let mut out = Vec::new();
-    for (index, event) in events.iter().enumerate() {
+    events.iter().enumerate().filter(move |(_, event)| {
         if event.id.0 > last {
-            out.push((index, event));
             last = event.id.0;
+            true
+        } else {
+            false
         }
-    }
-    out
+    })
 }
 
 fn fill_slot<'a>(index: usize, event: &'a EventRecord) -> Slot<'a> {
@@ -416,19 +419,22 @@ fn drain_window(
     buf.clear();
 }
 
-fn scan(
+fn scan<'a>(
     state: &mut GraphState,
     applied_seq: &mut u64,
-    pending: &[(usize, &EventRecord)],
+    pending: impl Iterator<Item = (usize, &'a EventRecord)>,
     mode: Mode,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    let mut cursor = 0usize;
-    let mut buf: Vec<Slot<'_>> = Vec::with_capacity(3);
+    let mut pending = pending;
+    let mut buf: Vec<Slot<'a>> = Vec::with_capacity(3);
+    let mut last = None;
     loop {
-        while buf.len() < 3 && cursor < pending.len() {
-            let (index, event) = pending[cursor];
-            cursor += 1;
+        while buf.len() < 3 {
+            let Some((index, event)) = pending.next() else {
+                break;
+            };
+            last = Some(event.id.0);
             buf.push(fill_slot(index, event));
         }
         if buf.is_empty() {
@@ -440,6 +446,9 @@ fn scan(
             drain_one(state, applied_seq, &mut buf, rejections);
         }
     }
+    if let Some(seq) = last {
+        *applied_seq = seq;
+    }
 }
 
 pub fn replay_from(
@@ -449,11 +458,13 @@ pub fn replay_from(
     mode: Mode,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    let pending = eligible(events, *applied_seq);
-    scan(state, applied_seq, &pending, mode, rejections);
-    if let Some((_, event)) = pending.last() {
-        *applied_seq = event.id.0;
-    }
+    scan(
+        state,
+        applied_seq,
+        eligible(events, *applied_seq),
+        mode,
+        rejections,
+    );
 }
 
 pub fn replay_production(

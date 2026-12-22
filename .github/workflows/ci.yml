@@ -40,9 +40,9 @@ jobs:
       - name: cargo test compiled replay
         run: cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits
       - name: cargo test compiled replay a
-        run: FLYGRAPH_COMPILED_REPLAY=a cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment --test differential --test index_parity --test effective_time --test multiprocess
+        run: FLYGRAPH_COMPILED_REPLAY=a cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits --test differential --test index_parity --test effective_time --test multiprocess
       - name: cargo test compiled replay b
-        run: FLYGRAPH_COMPILED_REPLAY=b cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment --test differential --test index_parity --test effective_time --test multiprocess
+        run: FLYGRAPH_COMPILED_REPLAY=b cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits --test differential --test index_parity --test effective_time --test multiprocess
       - name: cargo bench no-run
         run: cargo bench --workspace --locked --no-run
       - name: lean model
@@ -145,6 +145,6 @@ jobs:
       - name: cargo test compiled replay
         run: cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits
       - name: cargo test compiled replay a
-        run: FLYGRAPH_COMPILED_REPLAY=a cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment --test differential --test index_parity --test effective_time --test multiprocess
+        run: FLYGRAPH_COMPILED_REPLAY=a cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits --test differential --test index_parity --test effective_time --test multiprocess
       - name: cargo test compiled replay b
-        run: FLYGRAPH_COMPILED_REPLAY=b cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment --test differential --test index_parity --test effective_time --test multiprocess
+        run: FLYGRAPH_COMPILED_REPLAY=b cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits --test differential --test index_parity --test effective_time --test multiprocess
