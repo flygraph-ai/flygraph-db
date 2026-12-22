@@ -20620,4 +20620,151 @@ theorem carriedKinds_congr (idx idx' : GraphIndex) (nodes nodes' : List NodeRow)
   intro nid k
   simpa [hidx, hnodes] using hrep nid k
 
+theorem applyChecked_preserves_carriedKinds (s : RecState) (now : Timestamp) (op : WriteOp)
+    (hrep : CarriedKindsRepresent s.index s.nodes) :
+    CarriedKindsRepresent (applyChecked s (nextEventRec s now) op).index
+      (applyChecked s (nextEventRec s now) op).nodes := by
+  let ev := nextEventRec s now
+  have hnote : CarriedKindsRepresent (noteEvent s.index ev) s.nodes :=
+    carriedKinds_congr s.index (noteEvent s.index ev) s.nodes s.nodes
+      (noteEvent_carriedKinds s.index ev) rfl hrep
+  cases op with
+  | addKind k =>
+    have happ :
+        (applyChecked s ev (.addKind k)).index.carriedKinds = s.index.carriedKinds ∧
+          (applyChecked s ev (.addKind k)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_carriedKinds, noteVocab_carriedKinds, sealChanges_carriedKinds]
+    exact carriedKinds_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | retireKind k =>
+    have happ :
+        (applyChecked s ev (.retireKind k)).index.carriedKinds = s.index.carriedKinds ∧
+          (applyChecked s ev (.retireKind k)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_carriedKinds, noteVocab_carriedKinds, sealChanges_carriedKinds]
+    exact carriedKinds_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | recordNode nid k val =>
+    let row : NodeRow := { eventId := ev.eventId, nodeId := nid, kind := k, value := val }
+    have hnodes : (s.nodes ++ [row]).length - 1 = s.nodes.length := by
+      simp
+    have hpres :=
+      noteNode_preserves_carriedKinds (noteEvent s.index ev) s.nodes s.edges s.claims row hnote
+    have happ :
+        (applyChecked s ev (.recordNode nid k val)).index.carriedKinds =
+            (noteNode (noteEvent s.index ev) (s.nodes ++ [row]) s.edges s.claims s.nodes.length).carriedKinds ∧
+          (applyChecked s ev (.recordNode nid k val)).nodes = s.nodes ++ [row] := by
+      unfold applyChecked
+      simp [row, hnodes, sealChanges_carriedKinds]
+    exact carriedKinds_congr _ _ _ _ happ.1 happ.2 hpres
+  | recordEdge eid src dst k =>
+    have happ :
+        (applyChecked s ev (.recordEdge eid src dst k)).index.carriedKinds = s.index.carriedKinds ∧
+          (applyChecked s ev (.recordEdge eid src dst k)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_carriedKinds, noteEdge_carriedKinds, sealChanges_carriedKinds]
+    exact carriedKinds_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | acquireClaim nid holder exp cid =>
+    have happ :
+        (applyChecked s ev (.acquireClaim nid holder exp cid)).index.carriedKinds =
+            s.index.carriedKinds ∧
+          (applyChecked s ev (.acquireClaim nid holder exp cid)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_carriedKinds, noteClaim_carriedKinds, sealChanges_carriedKinds]
+    exact carriedKinds_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | retireClaim cid =>
+    cases hQ : claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } cid with
+    | none =>
+      have happ :
+          (applyChecked s ev (.retireClaim cid)).index.carriedKinds = s.index.carriedKinds ∧
+            (applyChecked s ev (.retireClaim cid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_carriedKinds]
+      exact carriedKinds_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+    | some old =>
+      have happ :
+          (applyChecked s ev (.retireClaim cid)).index.carriedKinds = s.index.carriedKinds ∧
+            (applyChecked s ev (.retireClaim cid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_carriedKinds, noteClaim_carriedKinds, sealChanges_carriedKinds]
+      exact carriedKinds_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+  | transferClaim oldCid newHolder newExp newCid =>
+    cases hQ : claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } oldCid with
+    | none =>
+      have happ :
+          (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.carriedKinds =
+              s.index.carriedKinds ∧
+            (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_carriedKinds]
+      exact carriedKinds_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+    | some old =>
+      have happ :
+          (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.carriedKinds =
+              s.index.carriedKinds ∧
+            (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_carriedKinds, noteClaim_carriedKinds, sealChanges_carriedKinds]
+      exact carriedKinds_congr s.index _ s.nodes _ happ.1 happ.2 hrep
+
+theorem genesis_carriedKinds_represent (t0 : Timestamp) :
+    CarriedKindsRepresent (genesisIndexed t0).index (genesisIndexed t0).nodes := by
+  simpa [genesisIndexed] using rebuild_carriedKinds_represent (genesisRec t0)
+
+theorem indexedTrace_carriedKinds (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    CarriedKindsRepresent s.index s.nodes := by
+  induction h with
+  | genesis =>
+    exact genesis_carriedKinds_represent t0
+  | step ops s now op eid g' hs hstep ih =>
+    exact applyChecked_preserves_carriedKinds s now op ih
+
+theorem carriesQ_eq_core (s : RecState) (hrep : IndexRepresents s)
+    (hcar : CarriedKindsRepresent s.index s.nodes) (nid : NodeId) (k : Kind) :
+    carriesQ s nid k = (toCore s).carries nid k := by
+  apply Bool.eq_iff_iff.mpr
+  constructor
+  · intro hQ
+    have hret : nodeRetiredQ s nid = false := by
+      unfold carriesQ at hQ
+      cases hr : nodeRetiredQ s nid with
+      | true =>
+        simp [hr] at hQ
+      | false =>
+        rfl
+    have hcontains :
+        listContains ((mapLookup s.index.carriedKinds nid).getD []) k = true := by
+      unfold carriesQ at hQ
+      simpa [hret] using hQ
+    have hrow : nodeCarriesKind s.nodes nid k = true := by
+      simpa [hcar nid k] using hcontains
+    have hretC : (toCore s).nodeRetired nid = false := by
+      simpa [nodeRetiredQ_eq_core s hrep nid] using hret
+    have ⟨r, hr, hid, hk⟩ : ∃ r ∈ s.nodes, r.nodeId = nid ∧ r.kind = k := by
+      simpa [nodeCarriesKind, List.any_eq_true, beq_iff_eq] using hrow
+    have hrC : r ∈ (toCore s).nodes := by
+      simpa [toCore] using List.mem_reverse.mpr hr
+    exact (carries_iff_unretired_row (toCore s) nid k).mpr ⟨hretC, r, hrC, hid, hk⟩
+  · intro hC
+    have ⟨hretC, r, hr, hid, hk⟩ := (carries_iff_unretired_row (toCore s) nid k).mp hC
+    have hret : nodeRetiredQ s nid = false := by
+      simpa [nodeRetiredQ_eq_core s hrep nid] using hretC
+    have hr' : r ∈ s.nodes := by
+      simpa [toCore] using List.mem_reverse.mp hr
+    have hrow : nodeCarriesKind s.nodes nid k = true := by
+      simp [nodeCarriesKind, List.any_eq_true, beq_iff_eq]
+      exact ⟨r, hr', hid, hk⟩
+    have hcontains :
+        listContains ((mapLookup s.index.carriedKinds nid).getD []) k = true := by
+      simpa [hcar nid k] using hrow
+    simp [carriesQ, hret, hcontains]
+
+theorem matchesKindsQ_eq_core (s : RecState) (hrep : IndexRepresents s)
+    (hcar : CarriedKindsRepresent s.index s.nodes) (allOf noneOf : List Kind) (nid : NodeId) :
+    matchesKindsQ s allOf noneOf nid = (toCore s).matchesKinds allOf noneOf nid := by
+  have hcarries : ∀ k, carriesQ s nid k = (toCore s).carries nid k :=
+    fun k => carriesQ_eq_core s hrep hcar nid k
+  have hall : carriesQ s nid = (toCore s).carries nid := funext hcarries
+  simp [matchesKindsQ, GraphState.matchesKinds, hall]
+
 end GraphIndexSpec
