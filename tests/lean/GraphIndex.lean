@@ -15472,6 +15472,18 @@ theorem edgeFromRows_append_node_retired (nodes : List NodeRow) (edges : List Ed
   intro off _
   cases listGet? edges off <;> simp [Bool.and_comm]
 
+theorem mapLookup_remove_none [BEq K] [LawfulBEq K] (m : List (K × V)) (k : K) :
+    mapLookup (mapRemove m k) k = none := by
+  induction m with
+  | nil =>
+    simp [mapRemove, mapLookup]
+  | cons p rest ih =>
+    rcases p with ⟨k', v⟩
+    by_cases h : k' = k
+    · subst h
+      simp [mapRemove, ih]
+    · simp [mapRemove, mapLookup, beq_false_of_ne h, ih]
+
 theorem edgeToRows_append_node_retired (nodes : List NodeRow) (edges : List EdgeRow)
     (row : NodeRow) (nid : NodeId) (hkind : row.kind = kRetired) :
     edgeToRows (nodes ++ [row]) edges nid =
