@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCES: [&str; 9] = [
+const SOURCES: [&str; 10] = [
     include_str!("lean/EventLog.lean"),
     include_str!("lean/Index.lean"),
     include_str!("lean/Segments.lean"),
@@ -13,6 +13,7 @@ const SOURCES: [&str; 9] = [
     include_str!("lean/FlygraphCore.lean"),
     include_str!("lean/GraphBridge.lean"),
     include_str!("lean/GraphTrace.lean"),
+    include_str!("lean/GraphIndex.lean"),
 ];
 const CORE_SHA256: &str = "471bdc079eca9cf264dd7d2a05e02ca7f94dcaade89a0e91d52cd5b6e5691c0c";
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -44,6 +45,7 @@ fn compile_modules(dir: &Path) {
         "FlygraphCore.lean",
         "GraphBridge.lean",
         "GraphTrace.lean",
+        "GraphIndex.lean",
     ] {
         let src = repo_root().join("tests/lean").join(name);
         let text = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{e:?}"));
@@ -57,6 +59,7 @@ fn compile_modules(dir: &Path) {
         "Reader.lean",
         "FlygraphCore.lean",
         "GraphBridge.lean",
+        "GraphIndex.lean",
     ] {
         let stem = name.trim_end_matches(".lean");
         let mut cmd = Command::new("lean");
@@ -318,6 +321,48 @@ fn assert_standard_axioms(dir: &Path, import: &str, namespace: &str, names: &[St
     }
 }
 
+fn assert_graph_index_decls() {
+    let source = SOURCES[9];
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let indented = trimmed.len() != line.len();
+        if indented
+            && (trimmed.starts_with("theorem ")
+                || trimmed.starts_with("private ")
+                || trimmed.starts_with("protected "))
+        {
+            panic!(
+                "GraphIndex.lean:{}: declaration is not at column 0",
+                idx + 1
+            );
+        }
+        if line.starts_with("private ") || line.starts_with("protected ") {
+            panic!(
+                "GraphIndex.lean:{}: private or protected declaration",
+                idx + 1
+            );
+        }
+        let words: Vec<&str> = line
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.iter().any(|w| *w == "partial" || *w == "opaque") {
+            panic!("GraphIndex.lean:{}: partial or opaque", idx + 1);
+        }
+    }
+    for line in source.lines() {
+        if line.contains("theorem ") && !line.starts_with("theorem ") {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("theorem ")
+                || trimmed.starts_with("private theorem ")
+                || trimmed.starts_with("protected theorem ")
+            {
+                panic!("GraphIndex.lean theorem is not at column 0");
+            }
+        }
+    }
+}
+
 fn assert_core_sha256() {
     let path = repo_root().join("tests/lean/FlygraphCore.lean");
     let output = Command::new("sha256sum")
@@ -334,6 +379,7 @@ fn assert_core_sha256() {
 fn lean_toolchain_and_axioms() {
     assert_lean_version();
     assert_forbidden_tokens();
+    assert_graph_index_decls();
     assert_core_sha256();
     let mut event_names = Vec::new();
     for source in &SOURCES[..5] {
@@ -353,6 +399,12 @@ fn lean_toolchain_and_axioms() {
         "GraphBridge",
         "GraphBridge",
         &theorem_names(SOURCES[7]),
+    );
+    assert_standard_axioms(
+        &dir,
+        "GraphIndex",
+        "GraphIndexSpec",
+        &theorem_names(SOURCES[9]),
     );
 }
 
