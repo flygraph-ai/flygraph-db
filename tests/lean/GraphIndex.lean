@@ -11640,6 +11640,49 @@ theorem dropActiveEdge_to (idx : GraphIndex) (nodes : List NodeRow) (edges : Lis
           simpa [hlook] using hother
         simp [htoDrop, hlook, hkeep]
 
+theorem bumpActiveEdge_slots (idx : GraphIndex) (edges : List EdgeRow) (i : Nat)
+    (expected : List Nat) (row : EdgeRow)
+    (hrep : RepresentsSlots idx.activeEdges (edgeSlotKey edges) expected)
+    (hget : listGet? edges i = some row)
+    (hfresh : idx.activeEdges.offset row.edgeId = none) :
+    RepresentsSlots (bumpActiveEdge idx edges i).activeEdges (edgeSlotKey edges)
+      (expected ++ [i]) := by
+  have hkey : edgeSlotKey edges i = some row.edgeId := by
+    simp [edgeSlotKey, hget]
+  have hins := represents_insert idx.activeEdges (edgeSlotKey edges) expected row.edgeId i
+    hrep hfresh hkey
+  simpa [bumpActiveEdge, hget] using hins
+
+theorem bumpActiveEdge_from (idx : GraphIndex) (edges : List EdgeRow) (i : Nat)
+    (nid : NodeId) (row : EdgeRow) (hget : listGet? edges i = some row) :
+    (mapLookup (bumpActiveEdge idx edges i).edgesFrom nid).getD [] =
+      if row.srcNodeId == nid then
+        (mapLookup idx.edgesFrom nid).getD [] ++ [i]
+      else
+        (mapLookup idx.edgesFrom nid).getD [] := by
+  by_cases hs : row.srcNodeId = nid
+  · have hpush := pushListMap_lookup_self idx.edgesFrom nid i
+    simp [bumpActiveEdge, hget, hs, hpush]
+  · have hne : nid ≠ row.srcNodeId := Ne.symm hs
+    have hpush := pushListMap_lookup_ne idx.edgesFrom row.srcNodeId nid i hne
+    have hbeq : (row.srcNodeId == nid) = false := beq_false_of_ne hs
+    simp [bumpActiveEdge, hget, hpush, hbeq]
+
+theorem bumpActiveEdge_to (idx : GraphIndex) (edges : List EdgeRow) (i : Nat)
+    (nid : NodeId) (row : EdgeRow) (hget : listGet? edges i = some row) :
+    (mapLookup (bumpActiveEdge idx edges i).edgesTo nid).getD [] =
+      if row.dstNodeId == nid then
+        (mapLookup idx.edgesTo nid).getD [] ++ [i]
+      else
+        (mapLookup idx.edgesTo nid).getD [] := by
+  by_cases hs : row.dstNodeId = nid
+  · have hpush := pushListMap_lookup_self idx.edgesTo nid i
+    simp [bumpActiveEdge, hget, hs, hpush]
+  · have hne : nid ≠ row.dstNodeId := Ne.symm hs
+    have hpush := pushListMap_lookup_ne idx.edgesTo row.dstNodeId nid i hne
+    have hbeq : (row.dstNodeId == nid) = false := beq_false_of_ne hs
+    simp [bumpActiveEdge, hget, hpush, hbeq]
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
