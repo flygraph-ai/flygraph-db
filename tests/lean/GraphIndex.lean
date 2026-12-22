@@ -10597,6 +10597,167 @@ theorem activeEdgesQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
   rw [this]
   exact activeEdgeList_eq_core s hreach
 
+theorem edgeFromRows_mem (nodes : List NodeRow) (edges : List EdgeRow) (nid : NodeId) (off : Nat) :
+    off ∈ edgeFromRows nodes edges nid ↔
+      off ∈ activeEdgeRows nodes edges ∧
+        ∃ row, listGet? edges off = some row ∧ row.srcNodeId = nid := by
+  constructor
+  · intro h
+    have hf := List.mem_filter.mp h
+    cases hg : listGet? edges off with
+    | none =>
+      simp [hg] at hf
+    | some row =>
+      simp [hg] at hf
+      refine ⟨hf.1, row, ?_, hf.2⟩
+      simp [listGet?]
+  · intro ⟨hmem, row, hget, hsrc⟩
+    apply List.mem_filter.mpr
+    refine ⟨hmem, ?_⟩
+    simp [hget, hsrc]
+
+theorem findKeyOffset_cons_ne [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (r : Nat) (rs : List Nat) (key : K)
+    (h : (keyOf r == some key) = false) :
+    findKeyOffset keyOf (r :: rs) key = findKeyOffset keyOf rs key := by
+  simp [findKeyOffset, h]
+
+theorem findKeyOffset_active_edge_list (nodes : List NodeRow) (edges : List EdgeRow)
+    (xs : List Nat)
+    (hsub : ∀ x ∈ xs, x ∈ activeEdgeRows nodes edges)
+    (hpw : xs.Pairwise (· < ·))
+    (off : Nat) (row : EdgeRow)
+    (hmem : off ∈ xs)
+    (hget : listGet? edges off = some row) :
+    findKeyOffset (edgeSlotKey edges) xs row.edgeId = some off := by
+  induction xs generalizing off row with
+  | nil =>
+    simp at hmem
+  | cons r rs ih =>
+    cases hmem with
+    | head =>
+      have hkey : edgeSlotKey edges r = some row.edgeId := by
+        simp [edgeSlotKey, hget]
+      simp [findKeyOffset, hkey]
+    | tail _ ht =>
+      have hlt : r < off := (List.pairwise_cons.mp hpw).1 off ht
+      have hrMem : r ∈ activeEdgeRows nodes edges := hsub r List.mem_cons_self
+      have ⟨other, hg⟩ := activeEdgeRows_get nodes edges r hrMem
+      have hrAct := ((activeEdgeRows_mem nodes edges r).mp hrMem).2
+      have hrLast := (edgeRowActive_get nodes edges r other hg hrAct).2.1
+      have hneKey : other.edgeId ≠ row.edgeId := by
+        intro hid
+        have := (laterSameEdge_false_iff edges r other hg).mp hrLast off hlt row hget
+        simp [hid] at this
+      have hbeq : (edgeSlotKey edges r == some row.edgeId) = false := by
+        simp [edgeSlotKey, hg, hneKey]
+      rw [findKeyOffset_cons_ne (edgeSlotKey edges) r rs row.edgeId hbeq]
+      exact ih (fun x hx => hsub x (List.mem_cons_of_mem r hx))
+        (List.pairwise_cons.mp hpw).2 off row ht hget
+
+theorem findKeyOffset_active_edge (nodes : List NodeRow) (edges : List EdgeRow)
+    (off : Nat) (row : EdgeRow)
+    (hmem : off ∈ activeEdgeRows nodes edges)
+    (hget : listGet? edges off = some row) :
+    findKeyOffset (edgeSlotKey edges) (activeEdgeRows nodes edges) row.edgeId = some off :=
+  findKeyOffset_active_edge_list nodes edges (activeEdgeRows nodes edges)
+    (fun _ hx => hx) (List.Pairwise.filter _ List.pairwise_lt_range) off row hmem hget
+
+theorem edgesFromRepresent_sound (s : RecState)
+    (hslots : SlotsRepresentIndex s.index s)
+    (hfrom : EdgesFromRepresent s.index s) :
+    EdgeFromSound s.index s.edges := by
+  intro nid off hmem
+  have hlist : off ∈ edgeFromRows s.nodes s.edges nid := by
+    simpa [hfrom nid] using hmem
+  have ⟨hact, row, hget, hsrc⟩ := (edgeFromRows_mem s.nodes s.edges nid off).mp hlist
+  have hlook := hslots.2.lookup row.edgeId
+  have hfind := findKeyOffset_active_edge s.nodes s.edges off row hact hget
+  refine ⟨row, hget, hsrc, ?_⟩
+  simpa [hlook] using hfind
+
+theorem edgeToRows_mem (nodes : List NodeRow) (edges : List EdgeRow) (nid : NodeId) (off : Nat) :
+    off ∈ edgeToRows nodes edges nid ↔
+      off ∈ activeEdgeRows nodes edges ∧
+        ∃ row, listGet? edges off = some row ∧ row.dstNodeId = nid := by
+  constructor
+  · intro h
+    have hf := List.mem_filter.mp h
+    cases hg : listGet? edges off with
+    | none =>
+      simp [hg] at hf
+    | some row =>
+      simp [hg] at hf
+      refine ⟨hf.1, row, ?_, hf.2⟩
+      simp [listGet?]
+  · intro ⟨hmem, row, hget, hdst⟩
+    apply List.mem_filter.mpr
+    refine ⟨hmem, ?_⟩
+    simp [hget, hdst]
+
+theorem edgesToRepresent_sound (s : RecState)
+    (hslots : SlotsRepresentIndex s.index s)
+    (hto : EdgesToRepresent s.index s) :
+    EdgeToSound s.index s.edges := by
+  intro nid off hmem
+  have hlist : off ∈ edgeToRows s.nodes s.edges nid := by
+    simpa [hto nid] using hmem
+  have ⟨hact, row, hget, hdst⟩ := (edgeToRows_mem s.nodes s.edges nid off).mp hlist
+  have hlook := hslots.2.lookup row.edgeId
+  have hfind := findKeyOffset_active_edge s.nodes s.edges off row hact hget
+  refine ⟨row, hget, hdst, ?_⟩
+  simpa [hlook] using hfind
+
+theorem edgesFromQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) (nid : NodeId) :
+    edgesFromQ s nid = (toCore s).edgesFrom nid := by
+  have hlist : (mapLookup s.index.edgesFrom nid).getD [] = edgeFromRows s.nodes s.edges nid :=
+    hrep.2.2.2.2.2.1 nid
+  have hrows : edgesFromQ s nid =
+      (edgeFromRows s.nodes s.edges nid).reverse.filterMap fun i => listGet? s.edges i := by
+    simp [edgesFromQ, hlist]
+  have hcore : (toCore s).edgesFrom nid =
+      (toCore s).activeEdges.filter fun e => e.srcNodeId == nid := rfl
+  have hactive := activeEdgeList_eq_core s hreach
+  rw [hrows, hcore, ← hactive]
+  simp [activeEdgeList, edgeFromRows, List.filter_reverse]
+  induction activeEdgeRows s.nodes s.edges with
+  | nil =>
+    simp
+  | cons off rest ih =>
+    cases hg : listGet? s.edges off with
+    | none =>
+      simp [hg, ih]
+    | some row =>
+      by_cases hsrc : row.srcNodeId = nid
+      · simp [hg, hsrc, ih]
+      · simp [hg, hsrc, ih]
+
+theorem edgesToQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) (nid : NodeId) :
+    edgesToQ s nid = (toCore s).edgesTo nid := by
+  have hlist : (mapLookup s.index.edgesTo nid).getD [] = edgeToRows s.nodes s.edges nid :=
+    hrep.2.2.2.2.2.2 nid
+  have hrows : edgesToQ s nid =
+      (edgeToRows s.nodes s.edges nid).reverse.filterMap fun i => listGet? s.edges i := by
+    simp [edgesToQ, hlist]
+  have hcore : (toCore s).edgesTo nid =
+      (toCore s).activeEdges.filter fun e => e.dstNodeId == nid := rfl
+  have hactive := activeEdgeList_eq_core s hreach
+  rw [hrows, hcore, ← hactive]
+  simp [activeEdgeList, edgeToRows, List.filter_reverse]
+  induction activeEdgeRows s.nodes s.edges with
+  | nil =>
+    simp
+  | cons off rest ih =>
+    cases hg : listGet? s.edges off with
+    | none =>
+      simp [hg, ih]
+    | some row =>
+      by_cases hdst : row.dstNodeId = nid
+      · simp [hg, hdst, ih]
+      · simp [hg, hdst, ih]
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
