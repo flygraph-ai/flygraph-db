@@ -9606,7 +9606,7 @@ theorem transferClaim_preserves (s : RecState) (now : Timestamp) (oldCid : Claim
       simpa [hcid] using hne')
     have hmidEx : (toCore sMid).claimExists newCid = (toCore s).claimExists newCid := by
       simpa [GraphState.claimExists, hpush] using hpushEx
-    simpa [hcid, hmidEx, hfresh]
+    simp [hcid, hmidEx, hfresh]
   have hnodeMid : (toCore sMid).nodeRetired r2.nodeId = false := by
     have : (toCore sMid).nodes = (toCore s).nodes := by simp [sMid, toCore]
     have hnid : r2.nodeId = old.nodeId := by simp [r2, acquireClaimRow]
@@ -9895,6 +9895,82 @@ theorem transferClaim_preserves (s : RecState) (now : Timestamp) (oldCid : Claim
         simp [this, hch, hf]
       simp [holdLook, holdRep, hcoreCh]
   exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims', hedgesF, hedgesT⟩, hcore⟩
+
+theorem nodeHasActiveClaimQ_eq_core (s : RecState) (nid : NodeId) (now : Timestamp)
+    (hrep : IndexRepresents s) :
+    nodeHasActiveClaimQ s nid now = (toCore s).nodeHasActiveClaim nid now := by
+  have hleases := hrep.2.2.2.2.1.2.2.2.2.2.2 nid
+  have hclock : maxTs (lastRecordedAtRec s) now = maxTs (toCore s).lastRecordedAt now := by
+    simp [lastRecordedAt_toCore]
+  apply Bool.eq_iff_iff.mpr
+  constructor
+  · intro hany
+    have ⟨c, hc, hexp⟩ := List.any_eq_true.mp hany
+    have ⟨i, hi, hget⟩ := List.mem_filterMap.mp hc
+    have hi' : i ∈ leaseNodeRows s.claims (toCore s).nodeRetired nid := by
+      simpa [hleases] using hi
+    have hmem := (leaseNodeRows_mem s.claims (toCore s).nodeRetired nid i).mp hi'
+    have hlive := hmem.2.1
+    have hnid : c.nodeId = nid := by
+      simpa [hget] using hmem.2.2
+    have hrow : listGet? s.claims i = some c := hget
+    simp [leaseRowLive, hrow] at hlive
+    have hkind : c.kind = kLease := by
+      simpa using hlive.1.1
+    have hret : claimRetiredIn s.claims c.claimId = false := by
+      simpa using hlive.1.2
+    have hnr : (toCore s).nodeRetired c.nodeId = false := by
+      simpa using hlive.2
+    have hin : c ∈ (toCore s).claims := by
+      have : c ∈ s.claims := List.mem_of_getElem? hrow
+      simpa [toCore] using List.mem_reverse.mpr this
+    have hact : c ∈ (toCore s).activeClaims now := by
+      apply List.mem_filter.mpr
+      refine ⟨hin, ?_⟩
+      have hretC : (toCore s).claimRetired c.claimId = false := by
+        simpa [claimRetiredIn_toCore] using hret
+      have hexp' : maxTs (toCore s).lastRecordedAt now < c.expiresAt := by
+        have : decide (maxTs (lastRecordedAtRec s) now < c.expiresAt) = true := hexp
+        have := of_decide_eq_true this
+        simpa [hclock] using this
+      simp [hkind, hretC, hnr, hexp']
+    exact List.any_eq_true.mpr ⟨c, hact, by simp [hnid]⟩
+  · intro hany
+    have ⟨c, hc, hnid⟩ := List.any_eq_true.mp hany
+    have hfilt := List.mem_filter.mp hc
+    have hin : c ∈ s.claims := by
+      have : c ∈ (toCore s).claims := hfilt.1
+      simpa [toCore] using List.mem_reverse.mp this
+    have ⟨i, hi, hgetEq⟩ := List.mem_iff_getElem.mp hin
+    have hget : listGet? s.claims i = some c := by
+      simp [listGet?, hi, hgetEq]
+    have hp := hfilt.2
+    simp at hp
+    have hkind : c.kind = kLease := hp.1.1.1
+    have hretC : (toCore s).claimRetired c.claimId = false := hp.1.1.2
+    have hnr : (toCore s).nodeRetired c.nodeId = false := hp.1.2
+    have hexp : maxTs (toCore s).lastRecordedAt now < c.expiresAt := hp.2
+    have hnid' : c.nodeId = nid := by
+      simpa using hnid
+    have hlive : leaseRowLive s.claims (toCore s).nodeRetired i = true := by
+      have hret : claimRetiredIn s.claims c.claimId = false := by
+        simpa [claimRetiredIn_toCore] using hretC
+      simp [leaseRowLive, hget, hkind, hret, hnr]
+    have hiMem : i ∈ leaseNodeRows s.claims (toCore s).nodeRetired nid :=
+      (leaseNodeRows_mem s.claims (toCore s).nodeRetired nid i).mpr ⟨hi, hlive, by simp [hget, hnid']⟩
+    have hiRows : i ∈ (mapLookup s.index.leasesByNode nid).getD [] := by
+      simpa [hleases] using hiMem
+    have hcRows : c ∈ leaseRowsQ s nid :=
+      List.mem_filterMap.mpr ⟨i, hiRows, hget⟩
+    have hexp' : decide (maxTs (lastRecordedAtRec s) now < c.expiresAt) = true := by
+      simp [hclock, hexp]
+    exact List.any_eq_true.mpr ⟨c, hcRows, hexp'⟩
+
+theorem activeNodeRows_get (nodes : List NodeRow) (r : Nat) (h : r ∈ activeNodeRows nodes) :
+    ∃ row, listGet? nodes r = some row := by
+  have hf := List.mem_filter.mp h
+  have hlt : r < nodes.length := List.mem_range.mp hf.1
+  exact ⟨nodes[r], by simp [listGet?, hlt]⟩
 
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
