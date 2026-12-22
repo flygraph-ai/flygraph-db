@@ -20767,4 +20767,26 @@ theorem matchesKindsQ_eq_core (s : RecState) (hrep : IndexRepresents s)
   have hall : carriesQ s nid = (toCore s).carries nid := funext hcarries
   simp [matchesKindsQ, GraphState.matchesKinds, hall]
 
+theorem distinctIdsRec_eq (ids : List NodeId) : distinctIdsRec ids = distinctIds ids := by
+  induction ids with
+  | nil =>
+    rfl
+  | cons x xs ih =>
+    simp [distinctIdsRec, distinctIds, ih]
+
+theorem nodesByKindsQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s) (hcar : CarriedKindsRepresent s.index s.nodes)
+    (allOf noneOf : List Kind) (limit : Nat) :
+    nodesByKindsQ s allOf noneOf limit = (toCore s).nodesByKinds allOf noneOf limit := by
+  have hnodes := activeNodesQ_eq_core s hreach hrep
+  have hmatch : ∀ nid, matchesKindsQ s allOf noneOf nid =
+      (toCore s).matchesKinds allOf noneOf nid :=
+    fun nid => matchesKindsQ_eq_core s hrep hcar allOf noneOf nid
+  have hfun : (fun r : NodeRow => matchesKindsQ s allOf noneOf r.nodeId) =
+      (fun r => (toCore s).matchesKinds allOf noneOf r.nodeId) :=
+    funext fun r => hmatch r.nodeId
+  have hlive : liveNodesRevQ s = (toCore s).activeNodes := by
+    simpa [activeNodesQ] using hnodes
+  simp [nodesByKindsQ, GraphState.nodesByKinds, hlive, hfun, distinctIdsRec_eq]
+
 end GraphIndexSpec
