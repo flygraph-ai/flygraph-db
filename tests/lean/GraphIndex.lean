@@ -15556,4 +15556,158 @@ theorem edgeToRows_append_node_retired (nodes : List NodeRow) (edges : List Edge
   intro off _
   cases listGet? edges off <;> simp [Bool.and_comm]
 
+def genesisIndexed (t0 : Timestamp) : RecState :=
+  { genesisRec t0 with index := rebuildIndex (genesisRec t0) }
+
+theorem toCore_with_index (s : RecState) (idx : GraphIndex) :
+    toCore { s with index := idx } = toCore s := by
+  simp [toCore]
+
+theorem genesisIndexed_toCore (t0 : Timestamp) :
+    toCore (genesisIndexed t0) = GraphState.init t0 := by
+  rw [genesisIndexed, toCore_with_index, genesis_toCore]
+
+theorem genesis_edgesFrom_represent (t0 : Timestamp) :
+    EdgesFromRepresent (genesisIndexed t0).index (genesisIndexed t0) := by
+  intro nid
+  have := rebuild_edgesFrom_represent (genesisRec t0) nid
+  simpa [genesisIndexed, EdgesFromRepresent] using this
+
+theorem genesis_edgesTo_represent (t0 : Timestamp) :
+    EdgesToRepresent (genesisIndexed t0).index (genesisIndexed t0) := by
+  intro nid
+  have := rebuild_edgesTo_represent (genesisRec t0) nid
+  simpa [genesisIndexed, EdgesToRepresent] using this
+
+theorem empty_liveLeaseRows (nr : NodeId → Bool) : liveLeaseRows [] nr = [] := by
+  simp [liveLeaseRows]
+
+theorem empty_leaseNodeRows (nr : NodeId → Bool) (nid : NodeId) :
+    leaseNodeRows [] nr nid = [] := by
+  simp [leaseNodeRows, empty_liveLeaseRows]
+
+theorem empty_activeNodeRows : activeNodeRows [] = [] := by
+  simp [activeNodeRows]
+
+theorem empty_nodeByIdRows (nid : NodeId) : nodeByIdRows [] nid = [] := by
+  simp [nodeByIdRows, empty_activeNodeRows]
+
+theorem represents_empty [BEq K] [LawfulBEq K] (keyOf : Nat → Option K) :
+    RepresentsSlots (LiveSlots.empty : LiveSlots K) keyOf [] := by
+  refine ⟨empty_wf keyOf, ?_, ?_⟩
+  · simp [LiveSlots.liveRows, LiveSlots.empty, liveRowsOf, zipLive]
+  · intro k
+    simp [LiveSlots.offset, LiveSlots.empty, mapLookup, findKeyOffset]
+
+theorem genesis_rebuild_claimLease (t0 : Timestamp) :
+    (rebuildIndex (genesisRec t0)).claimLease = [] := by
+  simp [rebuildIndex, genesisRec]
+
+theorem genesis_rebuild_claimHistory (t0 : Timestamp) :
+    (rebuildIndex (genesisRec t0)).claimHistory = [] := by
+  simp [rebuildIndex, genesisRec]
+
+theorem genesis_rebuild_leasesByNode (t0 : Timestamp) :
+    (rebuildIndex (genesisRec t0)).leasesByNode = [] := by
+  simp [rebuildIndex, genesisRec, leasePickFold]
+
+theorem genesis_rebuild_liveLeases (t0 : Timestamp) :
+    (rebuildIndex (genesisRec t0)).liveLeases =
+      LiveSlots.reindex { rows := [], live := [], pos := [] } (leaseSlotKey []) := by
+  simp [rebuildIndex, genesisRec, leasePickFold, LiveSlots.reindex]
+
+theorem genesis_rebuild_activeNodesById (t0 : Timestamp) :
+    (rebuildIndex (genesisRec t0)).activeNodesById = [] := by
+  simp [rebuildIndex, genesisRec]
+
+theorem genesis_claims_represent (t0 : Timestamp) :
+    ClaimsRepresent (genesisIndexed t0).index (genesisIndexed t0) := by
+  have hsets := rebuild_sets_represent (genesisRec t0)
+  have hcore := genesisIndexed_toCore t0
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro cid
+    have := hsets.2.2.2.2.1 cid
+    have hto : toCore (genesisIndexed t0) = toCore (genesisRec t0) := by
+      rw [genesisIndexed, toCore_with_index]
+    change listContains (rebuildIndex (genesisRec t0)).claimExists cid =
+      (toCore (genesisIndexed t0)).claimExists cid
+    rw [hto]
+    exact this
+  · intro cid
+    have := hsets.2.2.2.2.2 cid
+    have hto : toCore (genesisIndexed t0) = toCore (genesisRec t0) := by
+      rw [genesisIndexed, toCore_with_index]
+    change listContains (rebuildIndex (genesisRec t0)).retiredClaims cid =
+      (toCore (genesisIndexed t0)).claimRetired cid
+    rw [hto]
+    exact this
+  · intro cid
+    have hmap : (genesisIndexed t0).index.claimLease = [] := by
+      simp [genesisIndexed, genesis_rebuild_claimLease]
+    simp [claimLeaseRow, hmap, mapLookup, hcore, GraphState.init, GraphState.claimLease]
+  · intro nid
+    have hmap : (genesisIndexed t0).index.claimHistory = [] := by
+      simp [genesisIndexed, genesis_rebuild_claimHistory]
+    have hclaims : (genesisIndexed t0).claims = [] := by
+      simp [genesisIndexed, genesisRec]
+    simp [hmap, mapLookup, hclaims, claimHistoryOffsets]
+  · have hrows : (genesisIndexed t0).index.liveLeases.rows = [] := by
+      simp [genesisIndexed, genesis_rebuild_liveLeases, LiveSlots.reindex]
+    have hlive : (genesisIndexed t0).index.liveLeases.live = [] := by
+      simp [genesisIndexed, genesis_rebuild_liveLeases, LiveSlots.reindex]
+    have hpos : (genesisIndexed t0).index.liveLeases.pos = [] := by
+      simp [genesisIndexed, genesis_rebuild_liveLeases, LiveSlots.reindex, buildPos]
+    have hempty : (genesisIndexed t0).index.liveLeases = LiveSlots.empty := by
+      cases h : (genesisIndexed t0).index.liveLeases
+      simp_all [LiveSlots.empty]
+    have hrep := represents_empty (leaseSlotKey (genesisIndexed t0).claims)
+    have hclaims : (genesisIndexed t0).claims = [] := by
+      simp [genesisIndexed, genesisRec]
+    refine ⟨?_, ?_⟩
+    · simpa [hempty, hclaims, empty_liveLeaseRows] using hrep
+    · intro r hr
+      simp [hempty, LiveSlots.empty] at hr
+  · intro cid i hlook
+    have hmap : (genesisIndexed t0).index.claimLease = [] := by
+      simp [genesisIndexed, genesis_rebuild_claimLease]
+    simp [hmap, mapLookup] at hlook
+  · intro nid
+    have hmap : (genesisIndexed t0).index.leasesByNode = [] := by
+      simp [genesisIndexed, genesis_rebuild_leasesByNode]
+    have hclaims : (genesisIndexed t0).claims = [] := by
+      simp [genesisIndexed, genesisRec]
+    simp [hmap, mapLookup, hclaims, empty_leaseNodeRows]
+
+theorem genesis_activeNodesById_represent (t0 : Timestamp) :
+    ActiveNodesByIdRepresent (genesisIndexed t0).index (genesisIndexed t0) := by
+  intro nid
+  have hmap : (genesisIndexed t0).index.activeNodesById = [] := by
+    simp [genesisIndexed, genesis_rebuild_activeNodesById]
+  have hnodes : (genesisIndexed t0).nodes = [] := by
+    simp [genesisIndexed, genesisRec]
+  simp [hmap, mapLookup, hnodes, empty_nodeByIdRows]
+
+theorem genesis_index_represents (t0 : Timestamp) :
+    IndexRepresents (genesisIndexed t0) := by
+  have h := genesis_represents t0
+  have hcore := genesisIndexed_toCore t0
+  refine ⟨?_, ?_, ?_, ?_, genesis_claims_represent t0, genesis_edgesFrom_represent t0,
+    genesis_edgesTo_represent t0, genesis_activeNodesById_represent t0⟩
+  · have hto : toCore (genesisIndexed t0) = GraphState.init t0 := hcore
+    change KindsRepresent (rebuildIndex (genesisRec t0)) (toCore (genesisIndexed t0))
+    rw [hto]
+    exact h.1
+  · change SlotsRepresentIndex (rebuildIndex (genesisRec t0)) (genesisIndexed t0)
+    have hn : (genesisIndexed t0).nodes = (genesisRec t0).nodes := rfl
+    have he : (genesisIndexed t0).edges = (genesisRec t0).edges := rfl
+    simpa [SlotsRepresentIndex, hn, he] using h.2.1
+  · have hto : toCore (genesisIndexed t0) = GraphState.init t0 := hcore
+    change ChangesRepresent (rebuildIndex (genesisRec t0)) (toCore (genesisIndexed t0))
+    rw [hto]
+    exact h.2.2.1
+  · have hto : toCore (genesisIndexed t0) = GraphState.init t0 := hcore
+    change SetsRepresent (rebuildIndex (genesisRec t0)) (toCore (genesisIndexed t0))
+    rw [hto]
+    exact h.2.2.2
+
 end GraphIndexSpec
