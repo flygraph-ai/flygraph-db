@@ -19048,4 +19048,224 @@ theorem edgeEndpointsMismatchQ_eq_core (s : RecState) (hreach : Reachable (toCor
     | mk esrc edst =>
       simp [edgeEndpointsMismatchQ, GraphState.edgeEndpointsMismatch, hq, hc]
 
+theorem nextEventRec_id (s : RecState) (now : Timestamp) :
+    (nextEventRec s now).eventId = (nextEvent (toCore s) now).eventId := by
+  simp [nextEventRec_eq]
+
+theorem checkOp_addKind_agrees (s : RecState) (now : Timestamp) (k : Kind)
+    (hrep : IndexRepresents s) :
+    CheckAgrees (checkOp s now (.addKind k)) (step (toCore s) now (.addKind k)) := by
+  have hex := kindExistsQ_eq_core s hrep k
+  have hret := kindRetiredQ_eq_core s hrep k
+  have hid := nextEventRec_id s now
+  simp [checkOp, step, nextEventRec_eq, CheckAgrees, checkErrToStore, hex, hret]
+  cases isReserved k <;> cases (toCore s).kindRetired k <;> cases (toCore s).kindExists k <;>
+    simp [hid]
+
+theorem checkOp_retireKind_agrees (s : RecState) (now : Timestamp) (k : Kind)
+    (hrep : IndexRepresents s) :
+    CheckAgrees (checkOp s now (.retireKind k)) (step (toCore s) now (.retireKind k)) := by
+  have hex := kindExistsQ_eq_core s hrep k
+  have hret := kindRetiredQ_eq_core s hrep k
+  have hid := nextEventRec_id s now
+  simp [checkOp, step, nextEventRec_eq, CheckAgrees, checkErrToStore, hex, hret]
+  cases isSeedKind k <;> cases (toCore s).kindExists k <;> cases (toCore s).kindRetired k <;>
+    simp [hid]
+
+theorem checkOp_recordNode_agrees (s : RecState) (now : Timestamp) (nid : NodeId) (k : Kind)
+    (val : Option String) (hrep : IndexRepresents s) :
+    CheckAgrees (checkOp s now (.recordNode nid k val))
+      (step (toCore s) now (.recordNode nid k val)) := by
+  have hact := kindActiveQ_eq_core s hrep k
+  have hret := nodeRetiredQ_eq_core s hrep nid
+  have hex := nodeExistsQ_eq_core s hrep nid
+  have hid := nextEventRec_id s now
+  simp [checkOp, step, nextEventRec_eq, hact, hret, hex]
+  by_cases hka : (toCore s).kindActive k = false
+  · simp [hka, CheckAgrees, checkErrToStore]
+  · have hka' : (toCore s).kindActive k = true := by
+      cases hb : (toCore s).kindActive k <;> simp_all
+    simp [hka']
+    by_cases hl : k = kLease
+    · simp [hl, CheckAgrees, checkErrToStore]
+    · simp [hl]
+      by_cases hnr : (toCore s).nodeRetired nid = true
+      · simp [hnr, CheckAgrees, checkErrToStore]
+      · have hnr' : (toCore s).nodeRetired nid = false := by
+          cases hb : (toCore s).nodeRetired nid <;> simp_all
+        simp [hnr']
+        by_cases hkr : k = kRetired
+        · simp [hkr]
+          by_cases hne : (toCore s).nodeExists nid = false
+          · simp [hne, CheckAgrees, checkErrToStore]
+          · have hne' : (toCore s).nodeExists nid = true := by
+              cases hb : (toCore s).nodeExists nid <;> simp_all
+            simp [hne']
+            cases val with
+            | none =>
+              simp [CheckAgrees, hid]
+            | some v =>
+              simp [CheckAgrees, checkErrToStore]
+        · simp [hkr, CheckAgrees, hid]
+
+theorem checkOp_recordEdge_agrees (s : RecState) (now : Timestamp) (eid : EdgeId)
+    (src dst : NodeId) (k : Kind) (hreach : Reachable (toCore s)) (hrep : IndexRepresents s)
+    (hfirst : EdgeFirstRepresent s.index s.edges) :
+    CheckAgrees (checkOp s now (.recordEdge eid src dst k))
+      (step (toCore s) now (.recordEdge eid src dst k)) := by
+  have hact := kindActiveQ_eq_core s hrep k
+  have hret := edgeRetiredQ_eq_core s hrep eid
+  have hsrcE := nodeExistsQ_eq_core s hrep src
+  have hdstE := nodeExistsQ_eq_core s hrep dst
+  have hsrcR := nodeRetiredQ_eq_core s hrep src
+  have hdstR := nodeRetiredQ_eq_core s hrep dst
+  have hmm := edgeEndpointsMismatchQ_eq_core s hreach hrep hfirst eid src dst
+  have hex := edgeExistsQ_eq_core s hrep eid
+  have hid := nextEventRec_id s now
+  simp [checkOp, step, nextEventRec_eq, hact, hret, hsrcE, hdstE, hsrcR, hdstR, hmm, hex]
+  by_cases hka : (toCore s).kindActive k = false
+  · simp [hka, CheckAgrees, checkErrToStore]
+  · have hka' : (toCore s).kindActive k = true := by
+      cases hb : (toCore s).kindActive k <;> simp_all
+    simp [hka']
+    by_cases hl : k = kLease
+    · simp [hl, CheckAgrees, checkErrToStore]
+    · simp [hl]
+      by_cases her : (toCore s).edgeRetired eid = true
+      · simp [her, CheckAgrees, checkErrToStore]
+      · have her' : (toCore s).edgeRetired eid = false := by
+          cases hb : (toCore s).edgeRetired eid <;> simp_all
+        simp [her']
+        by_cases hmiss : (toCore s).nodeExists src = false ∨ (toCore s).nodeExists dst = false
+        · simp [hmiss, CheckAgrees, checkErrToStore]
+        · simp [hmiss]
+          by_cases hretn : (toCore s).nodeRetired src = true ∨ (toCore s).nodeRetired dst = true
+          · simp [hretn, CheckAgrees, checkErrToStore]
+          · simp [hretn]
+            by_cases hmm' : (toCore s).edgeEndpointsMismatch eid src dst = true
+            · simp [hmm', CheckAgrees, checkErrToStore]
+            · have hmmf : (toCore s).edgeEndpointsMismatch eid src dst = false := by
+                cases hb : (toCore s).edgeEndpointsMismatch eid src dst <;> simp_all
+              simp [hmmf]
+              by_cases hkr : k = kRetired
+              · simp [hkr]
+                by_cases hexe : (toCore s).edgeExists eid = false
+                · simp [hexe, CheckAgrees, checkErrToStore]
+                · have hexe' : (toCore s).edgeExists eid = true := by
+                    cases hb : (toCore s).edgeExists eid <;> simp_all
+                  simp [hexe', CheckAgrees, hid]
+              · simp [hkr, CheckAgrees, hid]
+
+theorem checkOp_acquireClaim_agrees (s : RecState) (now : Timestamp) (nid : NodeId)
+    (holder : String) (exp : Timestamp) (cid : ClaimId) (hrep : IndexRepresents s) :
+    CheckAgrees (checkOp s now (.acquireClaim nid holder exp cid))
+      (step (toCore s) now (.acquireClaim nid holder exp cid)) := by
+  have hex := nodeExistsQ_eq_core s hrep nid
+  have hret := nodeRetiredQ_eq_core s hrep nid
+  have hcid := claimExistsQ_eq_core s hrep cid
+  have hclaim := nodeHasActiveClaimQ_eq_core s nid (nextEventRec s now).recordedAt hrep
+  have hclock : (nextEventRec s now).recordedAt = (nextEvent (toCore s) now).recordedAt := by
+    simp [nextEventRec_eq]
+  have hid := nextEventRec_id s now
+  simp [checkOp, step, nextEventRec_eq, hex, hret, hcid, hclaim, hclock]
+  by_cases hne : (toCore s).nodeExists nid = false
+  · simp [hne, CheckAgrees, checkErrToStore]
+  · have hne' : (toCore s).nodeExists nid = true := by
+      cases hb : (toCore s).nodeExists nid <;> simp_all
+    simp [hne']
+    by_cases hnr : (toCore s).nodeRetired nid = true
+    · simp [hnr, CheckAgrees, checkErrToStore]
+    · have hnr' : (toCore s).nodeRetired nid = false := by
+        cases hb : (toCore s).nodeRetired nid <;> simp_all
+      simp [hnr']
+      by_cases hce : (toCore s).claimExists cid = true
+      · simp [hce, CheckAgrees, checkErrToStore]
+      · have hce' : (toCore s).claimExists cid = false := by
+          cases hb : (toCore s).claimExists cid <;> simp_all
+        simp [hce']
+        by_cases hle : exp ≤ (nextEvent (toCore s) now).recordedAt
+        · simp [hle, CheckAgrees, checkErrToStore]
+        · simp [hle]
+          have hcq :
+              nodeHasActiveClaimQ s nid (nextEvent (toCore s) now).recordedAt =
+                (toCore s).nodeHasActiveClaim nid (nextEvent (toCore s) now).recordedAt := by
+            simpa [hclock] using hclaim
+          by_cases hac : (toCore s).nodeHasActiveClaim nid (nextEvent (toCore s) now).recordedAt = true
+          · simp [hcq, hac, CheckAgrees, checkErrToStore]
+          · have hac' :
+                (toCore s).nodeHasActiveClaim nid (nextEvent (toCore s) now).recordedAt = false := by
+              cases hb : (toCore s).nodeHasActiveClaim nid
+                  (nextEvent (toCore s) now).recordedAt <;> simp_all
+            simp [hcq, hac', CheckAgrees, hid]
+
+theorem checkOp_retireClaim_agrees (s : RecState) (now : Timestamp) (cid : ClaimId)
+    (hrep : IndexRepresents s) :
+    CheckAgrees (checkOp s now (.retireClaim cid)) (step (toCore s) now (.retireClaim cid)) := by
+  have hlease := claimLeaseQ_eq_core s hrep cid
+  have hret := claimRetiredQ_eq_core s hrep cid
+  have hid := nextEventRec_id s now
+  simp [checkOp, step, nextEventRec_eq, CheckAgrees, checkErrToStore, hlease, hret]
+  cases (toCore s).claimLease cid with
+  | none =>
+    simp
+  | some old =>
+    cases (toCore s).claimRetired cid <;> simp [hid]
+
+theorem checkOp_transferClaim_agrees (s : RecState) (now : Timestamp) (oldCid : ClaimId)
+    (newHolder : String) (newExp : Timestamp) (newCid : ClaimId) (hrep : IndexRepresents s) :
+    CheckAgrees (checkOp s now (.transferClaim oldCid newHolder newExp newCid))
+      (step (toCore s) now (.transferClaim oldCid newHolder newExp newCid)) := by
+  have hlease := claimLeaseQ_eq_core s hrep oldCid
+  have hretC := claimRetiredQ_eq_core s hrep oldCid
+  have hfresh := claimExistsQ_eq_core s hrep newCid
+  have hid := nextEventRec_id s now
+  have hclock : (nextEventRec s now).recordedAt = (nextEvent (toCore s) now).recordedAt := by
+    simp [nextEventRec_eq]
+  simp [checkOp, step, nextEventRec_eq, hlease, hretC, hfresh, hclock]
+  cases hlook : (toCore s).claimLease oldCid with
+  | none =>
+    simp [CheckAgrees, checkErrToStore]
+  | some old =>
+    have hnode := nodeRetiredQ_eq_core s hrep old.nodeId
+    simp [hnode]
+    by_cases hcr : (toCore s).claimRetired oldCid = true
+    · simp [hcr, CheckAgrees, checkErrToStore]
+    · have hcr' : (toCore s).claimRetired oldCid = false := by
+        cases hb : (toCore s).claimRetired oldCid <;> simp_all
+      simp [hcr']
+      by_cases hnr : (toCore s).nodeRetired old.nodeId = true
+      · simp [hnr, CheckAgrees, checkErrToStore]
+      · have hnr' : (toCore s).nodeRetired old.nodeId = false := by
+          cases hb : (toCore s).nodeRetired old.nodeId <;> simp_all
+        simp [hnr']
+        by_cases hge : (nextEvent (toCore s) now).recordedAt ≥ old.expiresAt
+        · simp [hge, CheckAgrees, checkErrToStore]
+        · simp [hge]
+          by_cases hfr : (toCore s).claimExists newCid = true ∨ newCid = oldCid
+          · simp [hfr, CheckAgrees, checkErrToStore]
+          · simp [hfr]
+            by_cases hle : newExp ≤ (nextEvent (toCore s) now).recordedAt
+            · simp [hle, CheckAgrees, checkErrToStore]
+            · simp [hle, CheckAgrees, hid]
+
+theorem checkOp_agrees (s : RecState) (now : Timestamp) (op : WriteOp)
+    (hreach : Reachable (toCore s)) (hrep : IndexRepresents s)
+    (hfirst : EdgeFirstRepresent s.index s.edges) :
+    CheckAgrees (checkOp s now op) (step (toCore s) now op) := by
+  cases op with
+  | addKind k =>
+    exact checkOp_addKind_agrees s now k hrep
+  | retireKind k =>
+    exact checkOp_retireKind_agrees s now k hrep
+  | recordNode nid k val =>
+    exact checkOp_recordNode_agrees s now nid k val hrep
+  | recordEdge eid src dst k =>
+    exact checkOp_recordEdge_agrees s now eid src dst k hreach hrep hfirst
+  | acquireClaim nid holder exp cid =>
+    exact checkOp_acquireClaim_agrees s now nid holder exp cid hrep
+  | retireClaim cid =>
+    exact checkOp_retireClaim_agrees s now cid hrep
+  | transferClaim oldCid newHolder newExp newCid =>
+    exact checkOp_transferClaim_agrees s now oldCid newHolder newExp newCid hrep
+
 end GraphIndexSpec
