@@ -8345,6 +8345,36 @@ theorem genesis_claimLease_bound (t0 : Timestamp) :
   intro cid i hlook
   simp [genesisRec, GraphIndex.empty, mapLookup] at hlook
 
+theorem leaseNodeRows_mem (claims : List ClaimRow) (nr : NodeId → Bool) (nid : NodeId) (r : Nat) :
+    r ∈ leaseNodeRows claims nr nid ↔
+      r < claims.length ∧ leaseRowLive claims nr r = true ∧
+        (match listGet? claims r with
+          | some row => row.nodeId = nid
+          | none => False) := by
+  unfold leaseNodeRows liveLeaseRows
+  constructor
+  · intro h
+    have hf := List.mem_filter.mp h
+    have hr := List.mem_filter.mp hf.1
+    have hlt : r < claims.length := List.mem_range.mp hr.1
+    refine ⟨hlt, hr.2, ?_⟩
+    cases hg : listGet? claims r with
+    | none =>
+      simp [hg] at hf
+    | some row =>
+      simp [hg] at hf
+      exact hf.2
+  · intro ⟨hlt, hlive, hnid⟩
+    apply List.mem_filter.mpr
+    constructor
+    · exact List.mem_filter.mpr ⟨List.mem_range.mpr hlt, hlive⟩
+    · cases hg : listGet? claims r with
+      | none =>
+        simp [hg] at hnid
+      | some row =>
+        simp [hg] at hnid ⊢
+        exact hnid
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
