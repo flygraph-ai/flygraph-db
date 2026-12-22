@@ -16565,4 +16565,79 @@ theorem dropEdgesTouching_stable (idx : GraphIndex) (edges : List EdgeRow) (nid 
     have := ih (dropActiveEdge idx edges eid)
     simp [this, hst, hby]
 
+theorem nodeByIdRows_append_retired (nodes : List NodeRow) (row : NodeRow) (nid : NodeId)
+    (hkind : row.kind = kRetired) :
+    nodeByIdRows (nodes ++ [row]) nid =
+      if nid == row.nodeId then [] else nodeByIdRows nodes nid := by
+  have hrows := activeNodeRows_append_retired nodes row hkind
+  unfold nodeByIdRows
+  rw [hrows]
+  by_cases hid : nid = row.nodeId
+  · subst hid
+    simp
+    intro off hoff hnid
+    have hlt := activeNodeRows_lt nodes off hoff
+    cases hg : listGet? nodes off with
+    | none =>
+      simp [listGet?_append_lt nodes row off hlt, hg] at hnid
+    | some r =>
+      have hr : r.nodeId = row.nodeId := by
+        simpa [listGet?_append_lt nodes row off hlt, hg] using hnid
+      simp [hg, hr]
+  · have hbeq : (nid == row.nodeId) = false := beq_false_of_ne hid
+    simp [hbeq]
+    apply List.filter_congr
+    intro off hoff
+    have hlt := activeNodeRows_lt nodes off hoff
+    cases hg : listGet? nodes off with
+    | none =>
+      simp [listGet?_append_lt nodes row off hlt, hg]
+    | some r =>
+      simp [listGet?_append_lt nodes row off hlt, hg]
+      by_cases hnid : r.nodeId = nid
+      · have hne : (r.nodeId == row.nodeId) = false := by
+          rw [hnid]
+          exact beq_false_of_ne hid
+        simp [hnid, hne, hid]
+      · simp [hnid]
+
+def nodeSlotKeysOf (nodes : List NodeRow) (rows : List Nat) : List (NodeId × Kind) :=
+  rows.filterMap (nodeSlotKey nodes)
+
+def tombstoneNodeRows (slots : LiveSlots (NodeId × Kind)) (nodes : List NodeRow)
+    (rows : List Nat) : LiveSlots (NodeId × Kind) :=
+  rows.foldl
+    (fun acc i =>
+      match nodeSlotKey nodes i with
+      | some key => acc.tombstone key
+      | none => acc)
+    slots
+
+theorem tombstoneNodeRows_eq (slots : LiveSlots (NodeId × Kind)) (nodes : List NodeRow)
+    (rows : List Nat) (h : ∀ i ∈ rows, (nodeSlotKey nodes i).isSome = true) :
+    tombstoneNodeRows slots nodes rows = tombstoneKeys slots (nodeSlotKeysOf nodes rows) := by
+  induction rows generalizing slots with
+  | nil =>
+    simp [tombstoneNodeRows, tombstoneKeys, nodeSlotKeysOf]
+  | cons i rest ih =>
+    have hi := h i (by simp)
+    cases hk : nodeSlotKey nodes i with
+    | none =>
+      simp [hk] at hi
+    | some key =>
+      have hrest : ∀ j ∈ rest, (nodeSlotKey nodes j).isSome = true :=
+        fun j hj => h j (List.mem_cons_of_mem i hj)
+      simp [tombstoneNodeRows, tombstoneKeys, nodeSlotKeysOf, hk]
+      exact ih (slots.tombstone key) hrest
+
+theorem nodeByIdRows_keys (nodes : List NodeRow) (nid : NodeId) (off : Nat)
+    (h : off ∈ nodeByIdRows nodes nid) :
+    ∃ row, listGet? nodes off = some row ∧ row.nodeId = nid ∧
+      nodeSlotKey nodes off = some (nid, row.kind) := by
+  have hf := List.mem_filter.mp h
+  rcases activeNodeRows_get nodes off hf.1 with ⟨row, hget⟩
+  have hnid : row.nodeId = nid := by
+    simpa [hget] using hf.2
+  exact ⟨row, hget, hnid, by simp [nodeSlotKey, hget, hnid]⟩
+
 end GraphIndexSpec
