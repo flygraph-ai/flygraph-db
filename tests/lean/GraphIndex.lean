@@ -9972,6 +9972,343 @@ theorem activeNodeRows_get (nodes : List NodeRow) (r : Nat) (h : r ∈ activeNod
   have hlt : r < nodes.length := List.mem_range.mp hf.1
   exact ⟨nodes[r], by simp [listGet?, hlt]⟩
 
+def activeNodeList (nodes : List NodeRow) : List NodeRow :=
+  (activeNodeRows nodes).reverse.filterMap fun i => listGet? nodes i
+
+def activeEdgeList (nodes : List NodeRow) (edges : List EdgeRow) : List EdgeRow :=
+  (activeEdgeRows nodes edges).reverse.filterMap fun i => listGet? edges i
+
+theorem nodeRetiredIn_append (nodes : List NodeRow) (row : NodeRow) (nid : NodeId) :
+    nodeRetiredIn (nodes ++ [row]) nid =
+      (nodeRetiredIn nodes nid || (row.nodeId == nid && row.kind == kRetired)) := by
+  simp [nodeRetiredIn, List.any_append]
+
+theorem laterSameNodeKey_false_iff (nodes : List NodeRow) (r : Nat) (row : NodeRow)
+    (hget : listGet? nodes r = some row) :
+    laterSameNodeKey nodes r = false ↔
+      ∀ i, r < i → ∀ later, listGet? nodes i = some later →
+        (later.nodeId == row.nodeId && later.kind == row.kind) = false := by
+  constructor
+  · intro h i hlt later hlater
+    have hi : i < nodes.length := (List.getElem?_eq_some_iff.mp hlater).1
+    have hany : (List.range nodes.length).any (fun j =>
+        decide (r < j) &&
+          match listGet? nodes j with
+          | some x => x.nodeId == row.nodeId && x.kind == row.kind
+          | none => false) = false := by
+      simpa [laterSameNodeKey, hget] using h
+    have := List.any_eq_false.mp hany i (List.mem_range.mpr hi)
+    simp [hlt, hlater] at this
+    cases hb : later.nodeId == row.nodeId
+    · simp [hb]
+    · cases hk : later.kind == row.kind
+      · simp [hk]
+      · have hid : later.nodeId = row.nodeId := beq_iff_eq.mp hb
+        have hkeq : later.kind = row.kind := beq_iff_eq.mp hk
+        exact (this hid hkeq).elim
+  · intro h
+    have hany : (List.range nodes.length).any (fun j =>
+        decide (r < j) &&
+          match listGet? nodes j with
+          | some x => x.nodeId == row.nodeId && x.kind == row.kind
+          | none => false) = false := by
+      apply Bool.eq_false_iff.mpr
+      intro hany
+      have ⟨i, hi, hp⟩ := List.any_eq_true.mp hany
+      have hlt : r < i := by
+        simp at hp
+        exact hp.1
+      cases hl : listGet? nodes i with
+      | none =>
+        simp [hl] at hp
+      | some later =>
+        have := h i hlt later hl
+        simp [hl, this] at hp
+    simpa [laterSameNodeKey, hget] using hany
+
+theorem find?_append_some {α : Type} (xs ys : List α) (p : α → Bool) (x : α)
+    (h : xs.find? p = some x) :
+    (xs ++ ys).find? p = some x := by
+  induction xs with
+  | nil =>
+    simp at h
+  | cons a as ih =>
+    cases hp : p a
+    · have h' : as.find? p = some x := by
+        simpa [List.find?_cons, hp] using h
+      simpa [List.find?_cons, hp] using ih h'
+    · have hx : a = x := by
+        simpa [List.find?_cons, hp] using h
+      subst hx
+      simp [List.append_eq, List.find?_cons, hp]
+
+theorem find?_reverse_last_node (nodes : List NodeRow) (r : Nat) (row : NodeRow)
+    (hget : listGet? nodes r = some row)
+    (hlast : laterSameNodeKey nodes r = false) :
+    nodes.reverse.find? (fun x => x.nodeId == row.nodeId && x.kind == row.kind) = some row := by
+  induction nodes generalizing r with
+  | nil =>
+    simp [listGet?] at hget
+  | cons x xs ih =>
+    cases r with
+    | zero =>
+      have hx : x = row := by
+        simpa [listGet?] using hget
+      subst hx
+      have hnone : xs.reverse.find? (fun y => y.nodeId == x.nodeId && y.kind == x.kind) = none := by
+        apply List.find?_eq_none.mpr
+        intro y hy
+        have hy' : y ∈ xs := List.mem_reverse.mp hy
+        have ⟨i, hi, hgeti⟩ := List.mem_iff_getElem.mp hy'
+        have hlater : listGet? (x :: xs) (i + 1) = some y := by
+          simp [listGet?, hi, hgeti]
+        have := (laterSameNodeKey_false_iff (x :: xs) 0 x (by simp [listGet?])).mp hlast
+          (i + 1) (Nat.succ_pos i) y hlater
+        simpa using this
+      have hp : (x.nodeId == x.nodeId && x.kind == x.kind) = true := by simp
+      simp [List.reverse_cons, List.find?_append, hnone, hp]
+    | succ r' =>
+      have hget' : listGet? xs r' = some row := by
+        simpa [listGet?] using hget
+      have hlast' : laterSameNodeKey xs r' = false := by
+        have hiff := (laterSameNodeKey_false_iff (x :: xs) (r' + 1) row hget).mp hlast
+        apply (laterSameNodeKey_false_iff xs r' row hget').mpr
+        intro i hlt later hlater
+        have := hiff (i + 1) (Nat.succ_lt_succ hlt) later (by simpa [listGet?] using hlater)
+        exact this
+      have hfind := ih r' hget' hlast'
+      have happ := find?_append_some xs.reverse [x]
+        (fun y => y.nodeId == row.nodeId && y.kind == row.kind) row hfind
+      simpa [List.reverse_cons] using happ
+
+theorem activeNodeRows_mem (nodes : List NodeRow) (r : Nat) :
+    r ∈ activeNodeRows nodes ↔ r < nodes.length ∧ nodeRowActive nodes r = true := by
+  simp [activeNodeRows, List.mem_filter, List.mem_range]
+
+theorem nodeRowActive_get (nodes : List NodeRow) (r : Nat) (row : NodeRow)
+    (hget : listGet? nodes r = some row) (hact : nodeRowActive nodes r = true) :
+    nodeRetiredIn nodes row.nodeId = false ∧ laterSameNodeKey nodes r = false := by
+  simp [nodeRowActive, hget] at hact
+  exact hact
+
+theorem activeNodeList_mem (nodes : List NodeRow) (row : NodeRow) :
+    row ∈ activeNodeList nodes ↔
+      ∃ r, listGet? nodes r = some row ∧ nodeRowActive nodes r = true := by
+  constructor
+  · intro h
+    have ⟨i, hi, hget⟩ := List.mem_filterMap.mp h
+    have hi' : i ∈ activeNodeRows nodes := List.mem_reverse.mp hi
+    have := (activeNodeRows_mem nodes i).mp hi'
+    exact ⟨i, hget, this.2⟩
+  · intro ⟨r, hget, hact⟩
+    have hlt : r < nodes.length := (List.getElem?_eq_some_iff.mp hget).1
+    have hr : r ∈ activeNodeRows nodes := (activeNodeRows_mem nodes r).mpr ⟨hlt, hact⟩
+    exact List.mem_filterMap.mpr ⟨r, List.mem_reverse.mpr hr, hget⟩
+
+theorem nodeRetiredIn_toCore_nodes (s : RecState) (nid : NodeId) :
+    nodeRetiredIn s.nodes nid = (toCore s).nodeRetired nid :=
+  (nodeRetiredIn_toCore s nid).symm
+
+theorem find?_reverse_last_node_index (nodes : List NodeRow) (row : NodeRow)
+    (hfind : nodes.reverse.find? (fun x => x.nodeId == row.nodeId && x.kind == row.kind) =
+      some row) :
+    ∃ r, listGet? nodes r = some row ∧ laterSameNodeKey nodes r = false := by
+  have hchar := (List.find?_eq_some_iff_append).mp hfind
+  rcases hchar with ⟨hp, as, bs, hrev, hpref⟩
+  have hnodes : nodes = bs.reverse ++ row :: as.reverse := by
+    have := congrArg List.reverse hrev
+    simpa [List.reverse_append, List.reverse_cons, List.reverse_reverse] using this
+  let r := bs.reverse.length
+  have hget : listGet? nodes r = some row := by
+    simp [hnodes, r, listGet?]
+  refine ⟨r, hget, ?_⟩
+  apply (laterSameNodeKey_false_iff nodes r row hget).mpr
+  intro i hlt later hlater
+  have hi : i < nodes.length := (List.getElem?_eq_some_iff.mp hlater).1
+  have hlen : nodes.length = bs.length + 1 + as.length := by
+    simp [hnodes]
+    omega
+  have hiAs : i - (r + 1) < as.length := by
+    simp [r] at hlt hi hlen ⊢
+    omega
+  have hlaterAs : listGet? as.reverse (i - (r + 1)) = some later := by
+    have hidx : i = bs.reverse.length + 1 + (i - (r + 1)) := by
+      have : r = bs.reverse.length := rfl
+      omega
+    have hr : r = bs.length := List.length_reverse
+    have hge : ¬ i < bs.reverse.length := Nat.not_lt_of_ge (Nat.le_of_lt hlt)
+    have hsub : i - bs.reverse.length = 1 + (i - (r + 1)) := by
+      omega
+    rw [← hlater, hnodes]
+    have hltbs : ¬ i < bs.length := by
+      simpa [hr] using hge
+    simp [listGet?, List.getElem?_append, hltbs]
+    have : i - bs.length = (i - (r + 1)) + 1 := by
+      omega
+    simp [this]
+  have hmem : later ∈ as := by
+    have : later ∈ as.reverse := List.mem_of_getElem? hlaterAs
+    simpa using List.mem_reverse.mp this
+  have := hpref later hmem
+  cases hb : later.nodeId == row.nodeId && later.kind == row.kind
+  · rfl
+  · simp [hb] at this
+
+theorem activeNodeList_mem_core (s : RecState) (row : NodeRow) :
+    row ∈ activeNodeList s.nodes ↔ row ∈ (toCore s).activeNodes := by
+  constructor
+  · intro h
+    have ⟨r, hget, hact⟩ := (activeNodeList_mem s.nodes row).mp h
+    have ⟨hret, hlast⟩ := nodeRowActive_get s.nodes r row hget hact
+    have hfind := find?_reverse_last_node s.nodes r row hget hlast
+    have hretC : (toCore s).nodeRetired row.nodeId = false := by
+      simpa [nodeRetiredIn_toCore] using hret
+    exact (activeNodes_exact (toCore s) row).mpr ⟨by simpa [toCore] using hfind, hretC⟩
+  · intro h
+    have ⟨hfind, hret⟩ := (activeNodes_exact (toCore s) row).mp h
+    have hfind' : s.nodes.reverse.find? (fun x => x.nodeId == row.nodeId && x.kind == row.kind) =
+        some row := by
+      simpa [toCore] using hfind
+    have ⟨r, hget, hlast⟩ := find?_reverse_last_node_index s.nodes row hfind'
+    have hretIn : nodeRetiredIn s.nodes row.nodeId = false := by
+      simpa [nodeRetiredIn_toCore] using hret
+    have hact : nodeRowActive s.nodes r = true := by
+      simp [nodeRowActive, hget, hretIn, hlast]
+    exact (activeNodeList_mem s.nodes row).mpr ⟨r, hget, hact⟩
+
+def nodesOnlyState (nodes : List NodeRow) : GraphState :=
+  { events := [], vocab := [], nodes := nodes.reverse, edges := [], claims := [] }
+
+theorem nodesOnly_retired (nodes : List NodeRow) (nid : NodeId) :
+    (nodesOnlyState nodes).nodeRetired nid = nodeRetiredIn nodes nid := by
+  simp [nodesOnlyState, GraphState.nodeRetired, nodeRetiredIn, List.any_reverse]
+
+theorem activeNodeRows_nodup (nodes : List NodeRow) : (activeNodeRows nodes).Nodup :=
+  (List.nodup_range).sublist (List.filter_sublist)
+
+theorem activeNodeList_nodup (nodes : List NodeRow) (hnd : nodes.Nodup) :
+    (activeNodeList nodes).Nodup := by
+  have hrev : (activeNodeRows nodes).reverse.Nodup :=
+    nodup_reverse (activeNodeRows nodes) (activeNodeRows_nodup nodes)
+  have hf : (activeNodeList nodes).Pairwise (· ≠ ·) := by
+    refine (List.pairwise_filterMap).mpr ?_
+    refine ((List.nodup_iff_pairwise_ne).mp hrev).imp ?_
+    intro i j hij row hrow row' hrow'
+    have hi : i < nodes.length := (List.getElem?_eq_some_iff.mp hrow).1
+    intro heq
+    have hsome : nodes[i]? = nodes[j]? := by
+      simp [listGet?] at hrow hrow'
+      simp [hrow, hrow', heq]
+    have : i = j := (List.Nodup.getElem?_inj hi hnd).mp hsome
+    exact hij this
+  exact (List.nodup_iff_pairwise_ne).mpr hf
+
+theorem range_filterMap_get (nodes : List NodeRow) :
+    (List.range nodes.length).filterMap (fun i => listGet? nodes i) = nodes := by
+  induction nodes with
+  | nil =>
+    simp
+  | cons x xs ih =>
+    have hlen : (x :: xs).length = xs.length + 1 := rfl
+    rw [hlen, List.range_succ_eq_map]
+    simp [listGet?, List.filterMap_cons]
+    have hmap : List.filterMap ((fun i => (x :: xs)[i]?) ∘ Nat.succ) (List.range xs.length) =
+        List.filterMap (fun i => xs[i]?) (List.range xs.length) := by
+      have : ((fun i => (x :: xs)[i]?) ∘ Nat.succ) = fun i => xs[i]? := by
+        funext i
+        simp [Function.comp, List.getElem?_cons_succ]
+      simp [this]
+    have ih' : List.filterMap (fun i => xs[i]?) (List.range xs.length) = xs := by
+      simpa [listGet?] using ih
+    simpa [hmap] using ih'
+
+theorem activeNodeList_sublist (nodes : List NodeRow) :
+    (activeNodeList nodes).Sublist nodes.reverse := by
+  have hsub : (activeNodeRows nodes).Sublist (List.range nodes.length) := List.filter_sublist
+  have hrev : (activeNodeRows nodes).reverse.Sublist (List.range nodes.length).reverse :=
+    List.Sublist.reverse hsub
+  have hmap := List.Sublist.filterMap (fun i => listGet? nodes i) hrev
+  have hfull : ((List.range nodes.length).reverse.filterMap fun i => listGet? nodes i) =
+      nodes.reverse := by
+    simpa [List.filterMap_reverse] using congrArg List.reverse (range_filterMap_get nodes)
+  simpa [activeNodeList, hfull] using hmap
+
+theorem activeNodes_go_sublist (s : GraphState) (seen : List (NodeId × Kind)) (rows : List NodeRow) :
+    (GraphState.activeNodes.go s seen rows).Sublist rows := by
+  induction rows generalizing seen with
+  | nil =>
+    simp [GraphState.activeNodes.go]
+  | cons r rs ih =>
+    unfold GraphState.activeNodes.go
+    split
+    · exact List.Sublist.cons _ (ih seen)
+    · exact List.Sublist.cons_cons _ (ih _)
+
+theorem activeNodes_sublist (s : GraphState) : s.activeNodes.Sublist s.nodes :=
+  activeNodes_go_sublist s [] s.nodes
+
+theorem activeNodes_nodup (s : GraphState) (h : s.nodes.Nodup) : s.activeNodes.Nodup :=
+  h.sublist (activeNodes_sublist s)
+
+theorem nodup_sublist_eq {α : Type} (xs ys zs : List α)
+    (hz : zs.Nodup)
+    (hx : xs.Sublist zs) (hy : ys.Sublist zs)
+    (hnx : xs.Nodup) (hny : ys.Nodup)
+    (hm : ∀ a, a ∈ xs ↔ a ∈ ys) : xs = ys := by
+  induction zs generalizing xs ys with
+  | nil =>
+    have hxs : xs = [] := List.sublist_nil.mp hx
+    have hys : ys = [] := List.sublist_nil.mp hy
+    simp [hxs, hys]
+  | cons z zs ih =>
+    have hz' : zs.Nodup := (List.nodup_cons.mp hz).2
+    have hzNot : z ∉ zs := (List.nodup_cons.mp hz).1
+    have hx' := List.sublist_cons_iff.mp hx
+    have hy' := List.sublist_cons_iff.mp hy
+    rcases hx' with hxTail | ⟨xs', hxsEq, hxSub⟩
+    · rcases hy' with hyTail | ⟨ys', hysEq, hySub⟩
+      · exact ih xs ys hz' hxTail hyTail hnx hny hm
+      · have hzY : z ∈ ys := by simp [hysEq]
+        have hzX : z ∈ xs := (hm z).mpr hzY
+        have : z ∈ zs := hxTail.subset hzX
+        exact (hzNot this).elim
+    · rcases hy' with hyTail | ⟨ys', hysEq, hySub⟩
+      · have hzX : z ∈ xs := by simp [hxsEq]
+        have hzY : z ∈ ys := (hm z).mp hzX
+        have : z ∈ zs := hyTail.subset hzY
+        exact (hzNot this).elim
+      · have hnx' : xs'.Nodup := (List.nodup_cons.mp (hxsEq ▸ hnx)).2
+        have hny' : ys'.Nodup := (List.nodup_cons.mp (hysEq ▸ hny)).2
+        have hm' : ∀ a, a ∈ xs' ↔ a ∈ ys' := by
+          intro a
+          constructor
+          · intro ha
+            have haY : a ∈ ys := (hm a).mp (by simp [hxsEq, ha])
+            have : a ∈ z :: ys' := by simpa [hysEq] using haY
+            rcases List.mem_cons.mp this with heq | ht
+            · have : z ∈ xs' := heq ▸ ha
+              exact absurd this (List.nodup_cons.mp (hxsEq ▸ hnx)).1
+            · exact ht
+          · intro ha
+            have haX : a ∈ xs := (hm a).mpr (by simp [hysEq, ha])
+            have : a ∈ z :: xs' := by simpa [hxsEq] using haX
+            rcases List.mem_cons.mp this with heq | ht
+            · have : z ∈ ys' := heq ▸ ha
+              exact absurd this (List.nodup_cons.mp (hysEq ▸ hny)).1
+            · exact ht
+        have := ih xs' ys' hz' hxSub hySub hnx' hny' hm'
+        simp [hxsEq, hysEq, this]
+
+theorem activeNodeList_eq_core (s : RecState) (hreach : Reachable (toCore s)) :
+    activeNodeList s.nodes = (toCore s).activeNodes := by
+  have hnd : (toCore s).nodes.Nodup := (reachable_noDuplicateRows (toCore s) hreach).nodes
+  have hndRec : s.nodes.Nodup := by
+    simpa [toCore] using nodup_reverse (toCore s).nodes hnd
+  refine nodup_sublist_eq (activeNodeList s.nodes) (toCore s).activeNodes (toCore s).nodes hnd
+    ?_ (activeNodes_sublist (toCore s)) (activeNodeList_nodup s.nodes hndRec)
+    (activeNodes_nodup (toCore s) hnd) (activeNodeList_mem_core s)
+  simpa [toCore] using activeNodeList_sublist s.nodes
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
