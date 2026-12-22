@@ -2,6 +2,7 @@
 
 mod apply;
 mod codec;
+mod compiled;
 mod error;
 mod index;
 mod model;
@@ -9,6 +10,14 @@ mod query;
 mod reader;
 mod recover;
 mod store;
+
+#[doc(hidden)]
+pub mod compiled_replay_experiment {
+    pub use crate::compiled::{
+        Mode, Rejection, ReplayReport, SkipReason, catch_up_report, hits, replay_report,
+        reset_hits, set_mode,
+    };
+}
 
 pub use codec::{decode_graph_op, decode_graph_state, encode_graph_op, encode_graph_state};
 pub use error::StoreError;
