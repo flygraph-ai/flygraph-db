@@ -13916,4 +13916,163 @@ theorem old_slots_invariant_breaks :
           ((slots.tombstone key).compact some).rows := by
   refine ⟨(LiveSlots.empty.insert 0 0), 0, ?_, ?_⟩ <;> decide
 
+theorem nodeRetiredIn_append_unretired (nodes : List NodeRow) (row : NodeRow) (nid : NodeId)
+    (hkind : (row.kind == kRetired) = false) :
+    nodeRetiredIn (nodes ++ [row]) nid = nodeRetiredIn nodes nid := by
+  simp [nodeRetiredIn_append, hkind]
+
+theorem laterSameNodeKey_append_lt (nodes : List NodeRow) (added : NodeRow) (r : Nat)
+    (row : NodeRow) (hlt : r < nodes.length) (hg : listGet? nodes r = some row) :
+    laterSameNodeKey (nodes ++ [added]) r =
+      (laterSameNodeKey nodes r || (row.nodeId == added.nodeId && row.kind == added.kind)) := by
+  have hg' : listGet? (nodes ++ [added]) r = some row := by
+    rw [listGet?_append_lt nodes added r hlt, hg]
+  have hlen : (nodes ++ [added]).length = nodes.length + 1 := by simp
+  have hany :
+      (List.range nodes.length).any (fun i =>
+          decide (r < i) &&
+            match listGet? (nodes ++ [added]) i with
+            | some later => later.nodeId == row.nodeId && later.kind == row.kind
+            | none => false) =
+        (List.range nodes.length).any (fun i =>
+          decide (r < i) &&
+            match listGet? nodes i with
+            | some later => later.nodeId == row.nodeId && later.kind == row.kind
+            | none => false) := by
+    apply any_congr
+    intro i hi
+    have hi' : i < nodes.length := List.mem_range.mp hi
+    simp [listGet?_append_lt nodes added i hi']
+  have hgetLast : listGet? (nodes ++ [added]) nodes.length = some added :=
+    listGet?_append_last nodes added
+  have hlast :
+      (decide (r < nodes.length) &&
+          (match listGet? (nodes ++ [added]) nodes.length with
+            | some later => later.nodeId == row.nodeId && later.kind == row.kind
+            | none => false)) =
+        (added.nodeId == row.nodeId && added.kind == row.kind) := by
+    rw [hgetLast]
+    simp [hlt]
+  have hbeqId : (added.nodeId == row.nodeId) = (row.nodeId == added.nodeId) := by
+    cases h1 : added.nodeId == row.nodeId
+    · cases h2 : row.nodeId == added.nodeId
+      · rfl
+      · have : row.nodeId = added.nodeId := beq_iff_eq.mp h2
+        simp [this] at h1
+    · have : added.nodeId = row.nodeId := beq_iff_eq.mp h1
+      simp [this]
+  have hbeqK : (added.kind == row.kind) = (row.kind == added.kind) := by
+    cases h1 : added.kind == row.kind
+    · cases h2 : row.kind == added.kind
+      · rfl
+      · have : row.kind = added.kind := beq_iff_eq.mp h2
+        simp [this] at h1
+    · have : added.kind = row.kind := beq_iff_eq.mp h1
+      simp [this]
+  have hnew :
+      laterSameNodeKey (nodes ++ [added]) r =
+        ((List.range nodes.length).any (fun i =>
+            decide (r < i) &&
+              match listGet? (nodes ++ [added]) i with
+              | some later => later.nodeId == row.nodeId && later.kind == row.kind
+              | none => false) ||
+          (decide (r < nodes.length) &&
+            match listGet? (nodes ++ [added]) nodes.length with
+            | some later => later.nodeId == row.nodeId && later.kind == row.kind
+            | none => false)) := by
+    simp [laterSameNodeKey, hg', hlen, List.range_succ, List.any_append]
+  have hold :
+      laterSameNodeKey nodes r =
+        (List.range nodes.length).any (fun i =>
+          decide (r < i) &&
+            match listGet? nodes i with
+            | some later => later.nodeId == row.nodeId && later.kind == row.kind
+            | none => false) := by
+    simp [laterSameNodeKey, hg]
+  rw [hnew, hany, hlast, hbeqId, hbeqK, hold]
+
+theorem laterSameNodeKey_append_last (nodes : List NodeRow) (added : NodeRow) :
+    laterSameNodeKey (nodes ++ [added]) nodes.length = false := by
+  have hget : listGet? (nodes ++ [added]) nodes.length = some added :=
+    listGet?_append_last nodes added
+  have hlen : (nodes ++ [added]).length = nodes.length + 1 := by simp
+  have hany :
+      (List.range (nodes.length + 1)).any (fun i =>
+          decide (nodes.length < i) &&
+            match listGet? (nodes ++ [added]) i with
+            | some later => later.nodeId == added.nodeId && later.kind == added.kind
+            | none => false) = false := by
+    apply Bool.eq_false_iff.mpr
+    intro hany
+    have ⟨i, hi, hp⟩ := List.any_eq_true.mp hany
+    have hi' : i < nodes.length + 1 := List.mem_range.mp hi
+    have hlt : nodes.length < i := by
+      simp at hp
+      exact hp.1
+    omega
+  simpa [laterSameNodeKey, hget, hlen] using hany
+
+theorem nodeRowActive_append_normal_lt (nodes : List NodeRow) (added : NodeRow) (r : Nat)
+    (hkind : (added.kind == kRetired) = false) (hlt : r < nodes.length) :
+    nodeRowActive (nodes ++ [added]) r =
+      (nodeRowActive nodes r &&
+        match listGet? nodes r with
+        | some row => !(row.nodeId == added.nodeId && row.kind == added.kind)
+        | none => false) := by
+  cases hg : listGet? nodes r with
+  | none =>
+    have : listGet? (nodes ++ [added]) r = none := by
+      rw [listGet?_append_lt nodes added r hlt, hg]
+    simp [nodeRowActive, this, hg]
+  | some row =>
+    have hg' : listGet? (nodes ++ [added]) r = some row := by
+      rw [listGet?_append_lt nodes added r hlt, hg]
+    have hret := nodeRetiredIn_append_unretired nodes added row.nodeId hkind
+    have hlat := laterSameNodeKey_append_lt nodes added r row hlt hg
+    simp [nodeRowActive, hg, hg', hret, hlat]
+    cases nodeRetiredIn nodes row.nodeId <;> cases laterSameNodeKey nodes r <;>
+      cases hbeq : (row.nodeId == added.nodeId && row.kind == added.kind) <;>
+        simp [hbeq]
+
+theorem nodeRowActive_append_normal_last (nodes : List NodeRow) (added : NodeRow)
+    (hkind : (added.kind == kRetired) = false)
+    (hret : nodeRetiredIn nodes added.nodeId = false) :
+    nodeRowActive (nodes ++ [added]) nodes.length = true := by
+  have hget : listGet? (nodes ++ [added]) nodes.length = some added :=
+    listGet?_append_last nodes added
+  have hret' : nodeRetiredIn (nodes ++ [added]) added.nodeId = false := by
+    simp [nodeRetiredIn_append_unretired nodes added added.nodeId hkind, hret]
+  have hlat := laterSameNodeKey_append_last nodes added
+  simp [nodeRowActive, hget, hret', hlat]
+
+theorem activeNodeRows_append_normal (nodes : List NodeRow) (row : NodeRow)
+    (hkind : (row.kind == kRetired) = false)
+    (hret : nodeRetiredIn nodes row.nodeId = false) :
+    activeNodeRows (nodes ++ [row]) =
+      (activeNodeRows nodes).filter (fun off =>
+          match listGet? nodes off with
+          | some r => !(r.nodeId == row.nodeId && r.kind == row.kind)
+          | none => false) ++
+        [nodes.length] := by
+  have hlen : (nodes ++ [row]).length = nodes.length + 1 := by simp
+  have hlast := nodeRowActive_append_normal_last nodes row hkind hret
+  unfold activeNodeRows
+  rw [hlen, List.range_succ, List.filter_append]
+  have hpref :
+      (List.range nodes.length).filter (nodeRowActive (nodes ++ [row])) =
+        ((List.range nodes.length).filter (nodeRowActive nodes)).filter (fun off =>
+            match listGet? nodes off with
+            | some r => !(r.nodeId == row.nodeId && r.kind == row.kind)
+            | none => false) := by
+    rw [List.filter_filter]
+    apply List.filter_congr
+    intro r hr
+    have hlt : r < nodes.length := List.mem_range.mp hr
+    have := nodeRowActive_append_normal_lt nodes row r hkind hlt
+    simp [this, Bool.and_comm]
+  have hlastF : List.filter (nodeRowActive (nodes ++ [row])) [nodes.length] =
+      [nodes.length] := by
+    simp [hlast]
+  simp [hpref, hlastF]
+
 end GraphIndexSpec
