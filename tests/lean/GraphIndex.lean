@@ -13842,6 +13842,73 @@ theorem rebuild_claimHistory_eq (s : RecState) (nid : NodeId) :
   rw [claimHistoryOffsets_zip]
   simp [mapLookup]
 
+theorem claimLeaseFold_lookup (claims : List ClaimRow) (xs : List (ClaimRow × Nat))
+    (acc : List (ClaimId × Nat)) (cid : ClaimId)
+    (hxs : ∀ p ∈ xs, listGet? claims p.2 = some p.1) :
+    mapLookup (xs.foldl (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) acc) cid =
+      match (xs.filter fun p => p.1.claimId == cid && p.1.kind == kLease).getLast? with
+      | some p => some p.2
+      | none => mapLookup acc cid := by
+  induction xs generalizing acc with
+  | nil =>
+    simp
+  | cons p rest ih =>
+    have hrest : ∀ q ∈ rest, listGet? claims q.2 = some q.1 :=
+      fun q hq => hxs q (List.mem_cons_of_mem p hq)
+    by_cases hl : p.1.kind = kLease
+    · have hlb : (p.1.kind == kLease) = true := by simp [hl]
+      have hfold :
+          (p :: rest).foldl
+              (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) acc =
+            rest.foldl
+              (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc)
+              (mapInsert acc p.1.claimId p.2) := by
+        simp [hl]
+      rw [hfold, ih _ hrest]
+      by_cases hid : p.1.claimId = cid
+      · have hfilter :
+            ((p :: rest).filter fun q => q.1.claimId == cid && q.1.kind == kLease) =
+              p :: rest.filter fun q => q.1.claimId == cid && q.1.kind == kLease := by
+          simp [hid, hl]
+        rw [hfilter]
+        cases hg : (rest.filter fun q => q.1.claimId == cid && q.1.kind == kLease).getLast? with
+        | none =>
+          have hnil : rest.filter (fun q => q.1.claimId == cid && q.1.kind == kLease) = [] :=
+            List.getLast?_eq_none_iff.mp hg
+          simp [hnil, hid, mapLookup_insert_eq]
+        | some q =>
+          have hlast : (p :: rest.filter fun q => q.1.claimId == cid && q.1.kind == kLease).getLast? =
+              some q := by
+            simp [List.getLast?_cons, hg]
+          simp [hlast, hg]
+      · have hbeq : (p.1.claimId == cid) = false := beq_false_of_ne hid
+        have hfilter :
+            ((p :: rest).filter fun q => q.1.claimId == cid && q.1.kind == kLease) =
+              rest.filter fun q => q.1.claimId == cid && q.1.kind == kLease := by
+          simp [hbeq]
+        rw [hfilter]
+        cases hg : (rest.filter fun q => q.1.claimId == cid && q.1.kind == kLease).getLast? with
+        | none =>
+          simp [hg, mapLookup_insert_ne acc p.1.claimId cid p.2 (Ne.symm hid)]
+        | some q =>
+          simp [hg]
+    · have hlb : (p.1.kind == kLease) = false := by
+        cases hb : p.1.kind == kLease
+        · rfl
+        · exact (hl (beq_iff_eq.mp hb)).elim
+      have hfold :
+          (p :: rest).foldl
+              (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) acc =
+            rest.foldl
+              (fun acc p => if p.1.kind == kLease then mapInsert acc p.1.claimId p.2 else acc) acc := by
+        simp [hl]
+      rw [hfold, ih acc hrest]
+      have hfilter :
+          ((p :: rest).filter fun q => q.1.claimId == cid && q.1.kind == kLease) =
+            rest.filter fun q => q.1.claimId == cid && q.1.kind == kLease := by
+        simp [hlb]
+      rw [hfilter]
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
