@@ -34,12 +34,11 @@ LEAN_PATH=tests/lean lean --root tests/lean tests/lean/GraphTrace.lean
 LEAN_PATH=tests/lean lean --root tests/lean -o tests/lean/CompiledReplay.olean tests/lean/CompiledReplay.lean
 mkdir -p /tmp/flygraph-lean
 cp tests/lean/*.olean /tmp/flygraph-lean/
-cp tests/lean/revised/R*.lean /tmp/flygraph-lean/
-for f in /tmp/flygraph-lean/R*.lean; do
-  m=$(basename "$f" .lean)
-  [ "$m" = Reader ] && continue
+for src in tests/lean/revised/*.lean; do
+  m=$(basename "$src" .lean)
+  cp "$src" /tmp/flygraph-lean/
   status=0
-  out=$(LEAN_PATH=/tmp/flygraph-lean lean --root /tmp/flygraph-lean -o "/tmp/flygraph-lean/$m.olean" "$f" 2>&1) || status=$?
+  out=$(LEAN_PATH=/tmp/flygraph-lean lean --root /tmp/flygraph-lean -o "/tmp/flygraph-lean/$m.olean" "/tmp/flygraph-lean/$m.lean" 2>&1) || status=$?
   if [ -n "$out" ] || [ "$status" -ne 0 ]; then printf '%s\n' "$out"; exit 1; fi
 done
 ```

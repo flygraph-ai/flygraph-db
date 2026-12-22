@@ -340,7 +340,7 @@ fn revised_lean_files() -> Vec<PathBuf> {
     for entry in entries {
         let path = entry.unwrap_or_else(|e| panic!("{e:?}")).path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name.starts_with('R') && name.ends_with(".lean") {
+        if name.ends_with(".lean") {
             files.push(path);
         }
     }
@@ -358,14 +358,6 @@ fn assert_forbidden_in(source: &str) {
             "forbidden token {token}"
         );
     }
-}
-
-fn namespace_of(source: &str) -> String {
-    source
-        .lines()
-        .find_map(|line| line.strip_prefix("namespace "))
-        .map(|name| name.trim().to_string())
-        .unwrap_or_else(|| panic!("missing namespace"))
 }
 
 fn compile_revised_file(dir: &Path, src: &Path) {
@@ -393,20 +385,38 @@ fn compile_revised_file(dir: &Path, src: &Path) {
     );
 }
 
+fn module_axiom_source(module: &str) -> String {
+    format!(
+        "import Lean\nimport {module}\nopen Lean Elab Command\nrun_cmd do\n  let env ← getEnv\n  let some idx := env.getModuleIdx? `{module} | throwError \"missing module\"\n  let names := env.constants.fold (init := (#[] : Array Name)) fun acc name _ =>\n    if env.getModuleIdxFor? name == some idx then acc.push name else acc\n  for name in names do\n    let some info := env.find? name | throwError \"missing declaration\"\n    match info with\n    | .axiomInfo _ => throwError \"module declares an axiom\"\n    | _ => pure ()\n    let axs ← collectAxioms name\n    for a in axs do\n      unless a == `propext || a == `Classical.choice || a == `Quot.sound do\n        throwError \"nonstandard axiom\"\n"
+    )
+}
+
+fn assert_module_axioms(dir: &Path, module: &str) {
+    let check = dir.join("Check.lean");
+    fs::write(&check, module_axiom_source(module)).unwrap_or_else(|e| panic!("{e:?}"));
+    let output = Command::new("lean")
+        .env("LEAN_PATH", dir)
+        .arg("--root")
+        .arg(dir)
+        .arg(&check)
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.is_empty() && stderr.is_empty(),
+        "{stdout}{stderr}"
+    );
+}
+
 fn assert_revised_axioms(dir: &Path) {
     for src in revised_lean_files() {
         let text = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{e:?}"));
         assert_forbidden_in(&text);
         compile_revised_file(dir, &src);
-        let names = column0_theorems(&text);
         let file_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if names.is_empty() {
-            assert_eq!(file_name, "R8Trace.lean");
-            continue;
-        }
-        let namespace = namespace_of(&text);
-        let import = file_name.trim_end_matches(".lean");
-        assert_standard_axioms(dir, import, &namespace, &names);
+        let module = file_name.trim_end_matches(".lean");
+        assert_module_axioms(dir, module);
     }
 }
 
