@@ -35,6 +35,14 @@ jobs:
         run: cargo clippy --workspace --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
       - name: cargo test
         run: cargo test --workspace --locked
+      - name: cargo clippy compiled replay
+        run: cargo clippy -p flygraph-db-graph --locked --all-targets --features compiled-replay-experiment,compiled-replay-hits -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+      - name: cargo test compiled replay
+        run: cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits
+      - name: cargo test compiled replay a
+        run: FLYGRAPH_COMPILED_REPLAY=a cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits --test differential --test index_parity --test effective_time --test multiprocess
+      - name: cargo test compiled replay b
+        run: FLYGRAPH_COMPILED_REPLAY=b cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits --test differential --test index_parity --test effective_time --test multiprocess
       - name: cargo bench no-run
         run: cargo bench --workspace --locked --no-run
       - name: lean model
@@ -140,3 +148,11 @@ jobs:
         run: cargo clippy --workspace --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
       - name: cargo test
         run: cargo test --workspace --locked
+      - name: cargo clippy compiled replay
+        run: cargo clippy -p flygraph-db-graph --locked --all-targets --features compiled-replay-experiment,compiled-replay-hits -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+      - name: cargo test compiled replay
+        run: cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits
+      - name: cargo test compiled replay a
+        run: FLYGRAPH_COMPILED_REPLAY=a cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits --test differential --test index_parity --test effective_time --test multiprocess
+      - name: cargo test compiled replay b
+        run: FLYGRAPH_COMPILED_REPLAY=b cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment,compiled-replay-hits --test differential --test index_parity --test effective_time --test multiprocess

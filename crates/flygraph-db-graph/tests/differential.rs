@@ -677,6 +677,95 @@ fn failed_ops_snapshot_script_matches_oracle() {
     assert_eq!(oracle_lines, store_lines);
 }
 
+fn graph_lines(lines: &[String]) -> Vec<String> {
+    let start = lines
+        .iter()
+        .rposition(|line| line.starts_with("graph "))
+        .unwrap_or_else(|| panic!("missing graph"));
+    let mut out = Vec::new();
+    for line in &lines[start..] {
+        if line.starts_with("head ") || line == "end" {
+            break;
+        }
+        out.push(line.clone());
+    }
+    out
+}
+
+#[test]
+fn acquire_record_retire_window_catch_up_matches_lean() {
+    let seed = [
+        WriteOp::AddKind {
+            kind: "person".into(),
+        },
+        WriteOp::RecordNode {
+            node_id: "n1".into(),
+            kind: "person".into(),
+            value: Some("ann".into()),
+        },
+    ];
+    let window = [
+        WriteOp::AcquireClaim {
+            node_id: "n1".into(),
+            holder: "ann".into(),
+            expires_at: 80,
+            claim_id: "c1".into(),
+        },
+        WriteOp::RecordNode {
+            node_id: "n1".into(),
+            kind: "person".into(),
+            value: Some("held".into()),
+        },
+        WriteOp::RetireClaim {
+            claim_id: "c1".into(),
+        },
+    ];
+    let mut script: Vec<String> = vec!["GT 0".into()];
+    for (i, op) in seed.iter().chain(window.iter()).enumerate() {
+        script.push(format!("GA {} {}", i + 1, hex_encode(&encode_graph_op(op))));
+    }
+    script.push("GQ".into());
+    let refs: Vec<&str> = script.iter().map(String::as_str).collect();
+    let lean_lines = run_lean_graph(&lean_script(&refs));
+    let dir = temp_dir("window-batch");
+    let mut writer = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    writer.set_genesis(0).unwrap_or_else(|e| panic!("{e:?}"));
+    for (i, op) in seed.iter().enumerate() {
+        writer
+            .append_raw((i as i64) + 1, &encode_graph_op(op))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    let mut reader = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    reader.vocabulary().unwrap_or_else(|e| panic!("{e:?}"));
+    for (i, op) in window.iter().enumerate() {
+        writer
+            .append_raw((seed.len() + i) as i64 + 1, &encode_graph_op(op))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    #[cfg(all(
+        feature = "compiled-replay-experiment",
+        feature = "compiled-replay-hits"
+    ))]
+    flygraph_db_graph::compiled_replay_experiment::reset_hits();
+    reader.vocabulary().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(render_graph(reader.graph_state()), graph_lines(&lean_lines));
+    #[cfg(all(
+        feature = "compiled-replay-experiment",
+        feature = "compiled-replay-hits"
+    ))]
+    {
+        let mode = std::env::var("FLYGRAPH_COMPILED_REPLAY").unwrap_or_default();
+        if mode.eq_ignore_ascii_case("a") || mode.eq_ignore_ascii_case("b") {
+            assert!(
+                flygraph_db_graph::compiled_replay_experiment::hits() > 0,
+                "compiled window count {}",
+                flygraph_db_graph::compiled_replay_experiment::hits()
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn empty_log_is_implicit_genesis() {
     let store = GraphStore::open_in_memory().unwrap_or_else(|e| panic!("{e:?}"));
