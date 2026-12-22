@@ -20789,4 +20789,132 @@ theorem nodesByKindsQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
     simpa [activeNodesQ] using hnodes
   simp [nodesByKindsQ, GraphState.nodesByKinds, hlive, hfun, distinctIdsRec_eq]
 
+theorem nodeHistoryFold_lookup (nodes : List NodeRow) (xs : List (NodeRow × Nat))
+    (acc : List (NodeId × List Nat)) (nid : NodeId) :
+    (mapLookup (xs.foldl (fun acc p => pushListMap acc p.1.nodeId p.2) acc) nid).getD [] =
+      (mapLookup acc nid).getD [] ++
+        (xs.filter fun p => p.1.nodeId == nid).map (·.2) := by
+  induction xs generalizing acc with
+  | nil =>
+    simp
+  | cons p rest ih =>
+    have hstep :
+        (p :: rest).foldl (fun acc p => pushListMap acc p.1.nodeId p.2) acc =
+          rest.foldl (fun acc p => pushListMap acc p.1.nodeId p.2)
+            (pushListMap acc p.1.nodeId p.2) :=
+      rfl
+    rw [hstep, ih]
+    by_cases hn : p.1.nodeId = nid
+    · have hpush := pushListMap_lookup_self acc nid p.2
+      simp [hn, hpush]
+    · have hne : nid ≠ p.1.nodeId := Ne.symm hn
+      have hpush := pushListMap_lookup_ne acc p.1.nodeId nid p.2 hne
+      have hbeq : (p.1.nodeId == nid) = false := beq_false_of_ne hn
+      simp [hpush, hbeq]
+
+theorem filterMap_nodeRow_eq_filter_map (xs : List (NodeRow × Nat)) (nid : NodeId) :
+    (xs.filterMap fun p => if p.1.nodeId == nid then some p.2 else none) =
+      (xs.filter fun p => p.1.nodeId == nid).map (·.2) := by
+  induction xs with
+  | nil =>
+    simp
+  | cons p rest ih =>
+    have hfun :
+        (fun p : NodeRow × Nat => if p.1.nodeId == nid then some p.2 else none) =
+          (fun p => if p.1.nodeId = nid then some p.2 else none) := by
+      funext q
+      by_cases hq : q.1.nodeId = nid <;> simp [hq]
+    by_cases hn : p.1.nodeId = nid
+    · have hbeq : (p.1.nodeId == nid) = true := by simp [hn]
+      rw [List.filterMap_cons, List.filter_cons, hbeq]
+      simp
+      rw [← hfun]
+      exact ih
+    · have hbeq : (p.1.nodeId == nid) = false := beq_false_of_ne hn
+      rw [List.filterMap_cons, List.filter_cons, hbeq]
+      simp
+      rw [← hfun]
+      exact ih
+
+theorem nodeHistoryOffsets_zip (nodes : List NodeRow) (nid : NodeId) :
+    nodeHistoryOffsets nodes nid =
+      (nodes.zipIdx.filter fun p => p.1.nodeId == nid).map (·.2) := by
+  simpa [nodeHistoryOffsets] using filterMap_nodeRow_eq_filter_map nodes.zipIdx nid
+
+theorem rebuild_nodeHistory_eq (s : RecState) (nid : NodeId) :
+    (mapLookup (rebuildIndex s).nodeHistory nid).getD [] = nodeHistoryOffsets s.nodes nid := by
+  have hmap : (rebuildIndex s).nodeHistory =
+      s.nodes.zipIdx.foldl (fun acc p => pushListMap acc p.1.nodeId p.2) [] := by
+    simp [rebuildIndex]
+  rw [hmap]
+  rw [nodeHistoryFold_lookup s.nodes s.nodes.zipIdx [] nid]
+  rw [nodeHistoryOffsets_zip]
+  simp [mapLookup]
+
+theorem rebuild_nodeHistory_represent (s : RecState) :
+    NodeHistoryRepresent (rebuildIndex s) s.nodes :=
+  rebuild_nodeHistory_eq s
+
+theorem zipIdx_filter_map_fst_nodes (nodes : List NodeRow) (pred : NodeRow → Bool) :
+    (nodes.zipIdx.filter fun p => pred p.1).map (·.1) = nodes.filter pred := by
+  induction nodes with
+  | nil =>
+    rfl
+  | cons n rest ih =>
+    have hzip : (n :: rest).zipIdx = (n, 0) :: rest.zipIdx.map (fun q => (q.1, q.2 + 1)) := by
+      induction rest with
+      | nil =>
+        rfl
+      | cons d ds ih =>
+        simp [List.zipIdx, List.zipIdx_succ]
+    have hmap :
+        ((rest.zipIdx.map fun q => (q.1, q.2 + 1)).filter fun p => pred p.1).map (·.1) =
+          (rest.zipIdx.filter fun p => pred p.1).map (·.1) := by
+      induction rest.zipIdx with
+      | nil =>
+        rfl
+      | cons q qs ihq =>
+        cases hq : pred q.1 with
+        | false =>
+          simp [List.filter_cons, hq, ihq]
+        | true =>
+          simp [List.filter_cons, hq, ihq]
+    rw [hzip, List.filter_cons, List.filter_cons]
+    cases hc : pred n with
+    | false =>
+      simp [hc, hmap, ih]
+    | true =>
+      simp [hc, hmap, ih]
+
+theorem zipIdx_get_node (nodes : List NodeRow) (p : NodeRow × Nat) (hp : p ∈ nodes.zipIdx) :
+    listGet? nodes p.2 = some p.1 := by
+  have h := List.mem_zipIdx hp
+  have hi : p.2 < nodes.length := by simpa using h.2.1
+  have hrow : nodes[p.2] = p.1 := by simpa using h.2.2.symm
+  have hget : listGet? nodes p.2 = some nodes[p.2] := List.getElem?_eq_getElem hi
+  simp [hget, hrow]
+
+theorem filterMap_zip_offsets (nodes : List NodeRow) (xs : List (NodeRow × Nat))
+    (hxs : ∀ p ∈ xs, listGet? nodes p.2 = some p.1) :
+    (xs.map (·.2)).filterMap (fun i => listGet? nodes i) = xs.map (·.1) := by
+  induction xs with
+  | nil =>
+    simp
+  | cons p rest ih =>
+    have hp := hxs p List.mem_cons_self
+    have hrest : ∀ q ∈ rest, listGet? nodes q.2 = some q.1 :=
+      fun q hq => hxs q (List.mem_cons_of_mem p hq)
+    simp [hp, ih hrest]
+
+theorem nodeHistoryOffsets_filterMap (nodes : List NodeRow) (nid : NodeId) :
+    (nodeHistoryOffsets nodes nid).filterMap (fun i => listGet? nodes i) =
+      nodes.filter fun r => r.nodeId == nid := by
+  rw [nodeHistoryOffsets_zip]
+  have hxs : ∀ p ∈ nodes.zipIdx.filter fun p => p.1.nodeId == nid,
+      listGet? nodes p.2 = some p.1 := by
+    intro p hp
+    exact zipIdx_get_node nodes p (List.mem_filter.mp hp).1
+  rw [filterMap_zip_offsets nodes _ hxs]
+  exact zipIdx_filter_map_fst_nodes nodes (fun r => r.nodeId == nid)
+
 end GraphIndexSpec
