@@ -10758,6 +10758,520 @@ theorem edgesToQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
       · simp [hg, hdst, ih]
       · simp [hg, hdst, ih]
 
+theorem any_congr {α : Type} (xs : List α) (p q : α → Bool) (h : ∀ x ∈ xs, p x = q x) :
+    xs.any p = xs.any q := by
+  induction xs with
+  | nil =>
+    simp
+  | cons x rest ih =>
+    have hx : p x = q x := h x (by simp)
+    have hrest : ∀ y ∈ rest, p y = q y := fun y hy => h y (List.mem_cons_of_mem x hy)
+    simp [hx, ih hrest]
+
+theorem edgeRetiredIn_append (edges : List EdgeRow) (row : EdgeRow) (eid : EdgeId) :
+    edgeRetiredIn (edges ++ [row]) eid =
+      (edgeRetiredIn edges eid || ((row.edgeId == eid) && (row.kind == kRetired))) := by
+  simp [edgeRetiredIn, List.any_append]
+
+theorem edgeRetiredIn_append_unretired (edges : List EdgeRow) (row : EdgeRow) (eid : EdgeId)
+    (hkind : (row.kind == kRetired) = false) :
+    edgeRetiredIn (edges ++ [row]) eid = edgeRetiredIn edges eid := by
+  simp [edgeRetiredIn_append, hkind]
+
+theorem laterSameEdge_append_lt (edges : List EdgeRow) (added : EdgeRow) (r : Nat)
+    (row : EdgeRow) (hlt : r < edges.length) (hg : listGet? edges r = some row) :
+    laterSameEdge (edges ++ [added]) r =
+      (laterSameEdge edges r || (row.edgeId == added.edgeId)) := by
+  have hg' : listGet? (edges ++ [added]) r = some row := by
+    rw [listGet?_append_lt edges added r hlt, hg]
+  have hlen : (edges ++ [added]).length = edges.length + 1 := by simp
+  have hany :
+      (List.range edges.length).any (fun i =>
+          decide (r < i) &&
+            match listGet? (edges ++ [added]) i with
+            | some later => later.edgeId == row.edgeId
+            | none => false) =
+        (List.range edges.length).any (fun i =>
+          decide (r < i) &&
+            match listGet? edges i with
+            | some later => later.edgeId == row.edgeId
+            | none => false) := by
+    apply any_congr
+    intro i hi
+    have hi' : i < edges.length := List.mem_range.mp hi
+    simp [listGet?_append_lt edges added i hi']
+  have hgetLast : listGet? (edges ++ [added]) edges.length = some added :=
+    listGet?_append_last edges added
+  have hlast :
+      (decide (r < edges.length) &&
+          (match listGet? (edges ++ [added]) edges.length with
+            | some later => later.edgeId == row.edgeId
+            | none => false)) =
+        (added.edgeId == row.edgeId) := by
+    rw [hgetLast]
+    simp [hlt]
+  have hbeq : (added.edgeId == row.edgeId) = (row.edgeId == added.edgeId) := by
+    cases h1 : added.edgeId == row.edgeId
+    · cases h2 : row.edgeId == added.edgeId
+      · rfl
+      · have : row.edgeId = added.edgeId := beq_iff_eq.mp h2
+        have : added.edgeId = row.edgeId := this.symm
+        simp [this] at h1
+    · have : added.edgeId = row.edgeId := beq_iff_eq.mp h1
+      simp [this]
+  have hnew :
+      laterSameEdge (edges ++ [added]) r =
+        ((List.range edges.length).any (fun i =>
+            decide (r < i) &&
+              match listGet? (edges ++ [added]) i with
+              | some later => later.edgeId == row.edgeId
+              | none => false) ||
+          (decide (r < edges.length) &&
+            match listGet? (edges ++ [added]) edges.length with
+            | some later => later.edgeId == row.edgeId
+            | none => false)) := by
+    unfold laterSameEdge
+    simp [hg', hlen, List.range_succ, List.any_append]
+  have hold :
+      laterSameEdge edges r =
+        (List.range edges.length).any (fun i =>
+          decide (r < i) &&
+            match listGet? edges i with
+            | some later => later.edgeId == row.edgeId
+            | none => false) := by
+    simp [laterSameEdge, hg]
+  rw [hnew, hany, hlast, hbeq, hold]
+
+theorem laterSameEdge_append_last (edges : List EdgeRow) (added : EdgeRow) :
+    laterSameEdge (edges ++ [added]) edges.length = false := by
+  have hget : listGet? (edges ++ [added]) edges.length = some added :=
+    listGet?_append_last edges added
+  have hlen : (edges ++ [added]).length = edges.length + 1 := by simp
+  have hany :
+      (List.range (edges.length + 1)).any (fun i =>
+          decide (edges.length < i) &&
+            match listGet? (edges ++ [added]) i with
+            | some later => later.edgeId == added.edgeId
+            | none => false) = false := by
+    apply Bool.eq_false_iff.mpr
+    intro hany
+    have ⟨i, hi, hp⟩ := List.any_eq_true.mp hany
+    have hi' : i < edges.length + 1 := List.mem_range.mp hi
+    have hlt : edges.length < i := by
+      simp at hp
+      exact hp.1
+    omega
+  simpa [laterSameEdge, hget, hlen] using hany
+
+theorem edgeRowActive_append_unretired_lt (nodes : List NodeRow) (edges : List EdgeRow)
+    (added : EdgeRow) (r : Nat) (hkind : (added.kind == kRetired) = false)
+    (hlt : r < edges.length) :
+    edgeRowActive nodes (edges ++ [added]) r =
+      (edgeRowActive nodes edges r &&
+        match listGet? edges r with
+        | some row => row.edgeId != added.edgeId
+        | none => false) := by
+  cases hg : listGet? edges r with
+  | none =>
+    have : listGet? (edges ++ [added]) r = none := by
+      rw [listGet?_append_lt edges added r hlt, hg]
+    simp [edgeRowActive, this, hg]
+  | some row =>
+    have hg' : listGet? (edges ++ [added]) r = some row := by
+      rw [listGet?_append_lt edges added r hlt, hg]
+    have hret := edgeRetiredIn_append_unretired edges added row.edgeId hkind
+    have hlat := laterSameEdge_append_lt edges added r row hlt hg
+    simp [edgeRowActive, hg, hg', hret, hlat]
+    cases edgeRetiredIn edges row.edgeId <;> cases laterSameEdge edges r <;>
+      cases nodeActiveIn nodes row.srcNodeId <;> cases nodeActiveIn nodes row.dstNodeId <;>
+        cases hbeq : row.edgeId == added.edgeId <;>
+          simp [bne, hbeq]
+
+theorem edgeRowActive_append_unretired_last (nodes : List NodeRow) (edges : List EdgeRow)
+    (added : EdgeRow) (hkind : (added.kind == kRetired) = false)
+    (hret : edgeRetiredIn edges added.edgeId = false)
+    (hsrc : nodeActiveIn nodes added.srcNodeId = true)
+    (hdst : nodeActiveIn nodes added.dstNodeId = true) :
+    edgeRowActive nodes (edges ++ [added]) edges.length = true := by
+  have hget : listGet? (edges ++ [added]) edges.length = some added :=
+    listGet?_append_last edges added
+  have hret' : edgeRetiredIn (edges ++ [added]) added.edgeId = false := by
+    simp [edgeRetiredIn_append_unretired edges added added.edgeId hkind, hret]
+  have hlat := laterSameEdge_append_last edges added
+  simp [edgeRowActive, hget, hret', hlat, hsrc, hdst]
+
+theorem filter_range_append_last (n : Nat) (pNew pOld : Nat → Bool)
+    (h : ∀ r, r < n → pNew r = pOld r) :
+    (List.range n).filter pNew = (List.range n).filter pOld := by
+  apply List.filter_congr
+  intro r hr
+  exact h r (List.mem_range.mp hr)
+
+theorem activeEdgeRows_append_normal (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : EdgeRow) (hkind : (row.kind == kRetired) = false)
+    (hret : edgeRetiredIn edges row.edgeId = false)
+    (hsrc : nodeActiveIn nodes row.srcNodeId = true)
+    (hdst : nodeActiveIn nodes row.dstNodeId = true) :
+    activeEdgeRows nodes (edges ++ [row]) =
+      (activeEdgeRows nodes edges).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false) ++
+        [edges.length] := by
+  have hlen : (edges ++ [row]).length = edges.length + 1 := by simp
+  have hlast := edgeRowActive_append_unretired_last nodes edges row hkind hret hsrc hdst
+  unfold activeEdgeRows
+  rw [hlen, List.range_succ, List.filter_append]
+  have hpref :
+      (List.range edges.length).filter (edgeRowActive nodes (edges ++ [row])) =
+        ((List.range edges.length).filter (edgeRowActive nodes edges)).filter (fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false) := by
+    rw [List.filter_filter]
+    apply List.filter_congr
+    intro r hr
+    have hlt : r < edges.length := List.mem_range.mp hr
+    have := edgeRowActive_append_unretired_lt nodes edges row r hkind hlt
+    simp [this, Bool.and_comm]
+  have hlastF : List.filter (edgeRowActive nodes (edges ++ [row])) [edges.length] =
+      [edges.length] := by
+    simp [hlast]
+  simp [hpref, hlastF]
+
+theorem edgeRowActive_append_retired_lt (nodes : List NodeRow) (edges : List EdgeRow)
+    (added : EdgeRow) (r : Nat) (hkind : added.kind = kRetired) (hlt : r < edges.length) :
+    edgeRowActive nodes (edges ++ [added]) r =
+      (edgeRowActive nodes edges r &&
+        match listGet? edges r with
+        | some row => row.edgeId != added.edgeId
+        | none => false) := by
+  cases hg : listGet? edges r with
+  | none =>
+    have : listGet? (edges ++ [added]) r = none := by
+      rw [listGet?_append_lt edges added r hlt, hg]
+    simp [edgeRowActive, this, hg]
+  | some row =>
+    have hg' : listGet? (edges ++ [added]) r = some row := by
+      rw [listGet?_append_lt edges added r hlt, hg]
+    have hret : edgeRetiredIn (edges ++ [added]) row.edgeId =
+        (edgeRetiredIn edges row.edgeId || (row.edgeId == added.edgeId)) := by
+      have hk : (added.kind == kRetired) = true := by simp [hkind]
+      have hcomm : (added.edgeId == row.edgeId) = (row.edgeId == added.edgeId) := by
+        cases h1 : added.edgeId == row.edgeId
+        · cases h2 : row.edgeId == added.edgeId
+          · rfl
+          · have : row.edgeId = added.edgeId := beq_iff_eq.mp h2
+            simp [this] at h1
+        · have : added.edgeId = row.edgeId := beq_iff_eq.mp h1
+          simp [this]
+      simp [edgeRetiredIn_append, hk, hcomm]
+    have hlat := laterSameEdge_append_lt edges added r row hlt hg
+    simp [edgeRowActive, hg, hg', hret, hlat]
+    cases edgeRetiredIn edges row.edgeId <;> cases laterSameEdge edges r <;>
+      cases nodeActiveIn nodes row.srcNodeId <;> cases nodeActiveIn nodes row.dstNodeId <;>
+        cases hbeq : row.edgeId == added.edgeId <;>
+          simp [bne, hbeq]
+
+theorem edgeRowActive_append_retired_last (nodes : List NodeRow) (edges : List EdgeRow)
+    (added : EdgeRow) (hkind : added.kind = kRetired) :
+    edgeRowActive nodes (edges ++ [added]) edges.length = false := by
+  have hget : listGet? (edges ++ [added]) edges.length = some added :=
+    listGet?_append_last edges added
+  have hret : edgeRetiredIn (edges ++ [added]) added.edgeId = true := by
+    have hk : (added.kind == kRetired) = true := by simp [hkind]
+    simp [edgeRetiredIn_append, hk]
+  simp [edgeRowActive, hget, hret]
+
+theorem activeEdgeRows_append_retired (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : EdgeRow) (hkind : row.kind = kRetired) :
+    activeEdgeRows nodes (edges ++ [row]) =
+      (activeEdgeRows nodes edges).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false) := by
+  have hlen : (edges ++ [row]).length = edges.length + 1 := by simp
+  have hlast := edgeRowActive_append_retired_last nodes edges row hkind
+  unfold activeEdgeRows
+  rw [hlen, List.range_succ, List.filter_append]
+  have hpref :
+      (List.range edges.length).filter (edgeRowActive nodes (edges ++ [row])) =
+        ((List.range edges.length).filter (edgeRowActive nodes edges)).filter (fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false) := by
+    rw [List.filter_filter]
+    apply List.filter_congr
+    intro r hr
+    have hlt : r < edges.length := List.mem_range.mp hr
+    have := edgeRowActive_append_retired_lt nodes edges row r hkind hlt
+    simp [this, Bool.and_comm]
+  have hlastF : List.filter (edgeRowActive nodes (edges ++ [row])) [edges.length] = [] := by
+    simp [hlast]
+  simp [hpref, hlastF]
+
+theorem filter_src_append_lt (edges : List EdgeRow) (row : EdgeRow) (nid : NodeId)
+    (xs : List Nat) (hxs : ∀ off ∈ xs, off < edges.length) :
+    (xs.filter fun off =>
+        match listGet? (edges ++ [row]) off with
+        | some r => r.srcNodeId == nid
+        | none => false) =
+      xs.filter fun off =>
+        match listGet? edges off with
+        | some r => r.srcNodeId == nid
+        | none => false := by
+  apply List.filter_congr
+  intro off hoff
+  simp [listGet?_append_lt edges row off (hxs off hoff)]
+
+theorem filter_dst_append_lt (edges : List EdgeRow) (row : EdgeRow) (nid : NodeId)
+    (xs : List Nat) (hxs : ∀ off ∈ xs, off < edges.length) :
+    (xs.filter fun off =>
+        match listGet? (edges ++ [row]) off with
+        | some r => r.dstNodeId == nid
+        | none => false) =
+      xs.filter fun off =>
+        match listGet? edges off with
+        | some r => r.dstNodeId == nid
+        | none => false := by
+  apply List.filter_congr
+  intro off hoff
+  simp [listGet?_append_lt edges row off (hxs off hoff)]
+
+theorem activeEdgeRows_lt (nodes : List NodeRow) (edges : List EdgeRow) (off : Nat)
+    (h : off ∈ activeEdgeRows nodes edges) : off < edges.length :=
+  ((activeEdgeRows_mem nodes edges off).mp h).1
+
+theorem edgeFromRows_append_normal (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : EdgeRow) (nid : NodeId) (hkind : (row.kind == kRetired) = false)
+    (hret : edgeRetiredIn edges row.edgeId = false)
+    (hsrc : nodeActiveIn nodes row.srcNodeId = true)
+    (hdst : nodeActiveIn nodes row.dstNodeId = true) :
+    edgeFromRows nodes (edges ++ [row]) nid =
+      (edgeFromRows nodes edges nid).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false) ++
+        (if row.srcNodeId == nid then [edges.length] else []) := by
+  have hrows := activeEdgeRows_append_normal nodes edges row hkind hret hsrc hdst
+  have hlt : ∀ off ∈ activeEdgeRows nodes edges, off < edges.length :=
+    fun off h => activeEdgeRows_lt nodes edges off h
+  have hltF :
+      ∀ off ∈ (activeEdgeRows nodes edges).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false),
+        off < edges.length :=
+    fun off h => hlt off (List.mem_filter.mp h).1
+  unfold edgeFromRows
+  rw [hrows, List.filter_append]
+  have hpref := filter_src_append_lt edges row nid
+    ((activeEdgeRows nodes edges).filter fun off =>
+      match listGet? edges off with
+      | some r => r.edgeId != row.edgeId
+      | none => false) hltF
+  rw [hpref]
+  have hswap :
+      (((activeEdgeRows nodes edges).filter fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false).filter fun off =>
+          match listGet? edges off with
+          | some r => r.srcNodeId == nid
+          | none => false) =
+        ((edgeFromRows nodes edges nid).filter fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false) := by
+    simp [edgeFromRows, List.filter_filter]
+    apply List.filter_congr
+    intro off _
+    cases listGet? edges off <;> simp [Bool.and_comm]
+  rw [hswap]
+  have hget : listGet? (edges ++ [row]) edges.length = some row :=
+    listGet?_append_last edges row
+  have hprefEq :
+      (edgeFromRows nodes edges nid).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false) =
+        ((activeEdgeRows nodes edges).filter fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false).filter fun off =>
+          match listGet? edges off with
+          | some r => r.srcNodeId == nid
+          | none => false :=
+    hswap.symm
+  rw [hprefEq]
+  have hcomm :
+      ((activeEdgeRows nodes edges).filter fun off =>
+          match listGet? edges off with
+          | some r => r.srcNodeId == nid
+          | none => false).filter (fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false) =
+        ((activeEdgeRows nodes edges).filter fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false).filter fun off =>
+          match listGet? edges off with
+          | some r => r.srcNodeId == nid
+          | none => false := by
+    rw [List.filter_filter, List.filter_filter]
+    apply List.filter_congr
+    intro off _
+    cases listGet? edges off <;> simp [Bool.and_comm]
+  rw [hcomm]
+  by_cases hs : row.srcNodeId = nid
+  · simp [hget, hs]
+  · have hbeq : (row.srcNodeId == nid) = false := beq_false_of_ne hs
+    simp [hget, hbeq]
+
+theorem edgeToRows_append_normal (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : EdgeRow) (nid : NodeId) (hkind : (row.kind == kRetired) = false)
+    (hret : edgeRetiredIn edges row.edgeId = false)
+    (hsrc : nodeActiveIn nodes row.srcNodeId = true)
+    (hdst : nodeActiveIn nodes row.dstNodeId = true) :
+    edgeToRows nodes (edges ++ [row]) nid =
+      (edgeToRows nodes edges nid).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false) ++
+        (if row.dstNodeId == nid then [edges.length] else []) := by
+  have hrows := activeEdgeRows_append_normal nodes edges row hkind hret hsrc hdst
+  have hlt : ∀ off ∈ activeEdgeRows nodes edges, off < edges.length :=
+    fun off h => activeEdgeRows_lt nodes edges off h
+  have hltF :
+      ∀ off ∈ (activeEdgeRows nodes edges).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false),
+        off < edges.length :=
+    fun off h => hlt off (List.mem_filter.mp h).1
+  unfold edgeToRows
+  rw [hrows, List.filter_append]
+  have hpref := filter_dst_append_lt edges row nid
+    ((activeEdgeRows nodes edges).filter fun off =>
+      match listGet? edges off with
+      | some r => r.edgeId != row.edgeId
+      | none => false) hltF
+  rw [hpref]
+  have hswap :
+      (((activeEdgeRows nodes edges).filter fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false).filter fun off =>
+          match listGet? edges off with
+          | some r => r.dstNodeId == nid
+          | none => false) =
+        ((edgeToRows nodes edges nid).filter fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false) := by
+    simp [edgeToRows, List.filter_filter]
+    apply List.filter_congr
+    intro off _
+    cases listGet? edges off <;> simp [Bool.and_comm]
+  rw [hswap]
+  have hget : listGet? (edges ++ [row]) edges.length = some row :=
+    listGet?_append_last edges row
+  have hprefEq :
+      (edgeToRows nodes edges nid).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false) =
+        ((activeEdgeRows nodes edges).filter fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false).filter fun off =>
+          match listGet? edges off with
+          | some r => r.dstNodeId == nid
+          | none => false :=
+    hswap.symm
+  rw [hprefEq]
+  have hcomm :
+      ((activeEdgeRows nodes edges).filter fun off =>
+          match listGet? edges off with
+          | some r => r.dstNodeId == nid
+          | none => false).filter (fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false) =
+        ((activeEdgeRows nodes edges).filter fun off =>
+            match listGet? edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false).filter fun off =>
+          match listGet? edges off with
+          | some r => r.dstNodeId == nid
+          | none => false := by
+    rw [List.filter_filter, List.filter_filter]
+    apply List.filter_congr
+    intro off _
+    cases listGet? edges off <;> simp [Bool.and_comm]
+  rw [hcomm]
+  by_cases hs : row.dstNodeId = nid
+  · simp [hget, hs]
+  · have hbeq : (row.dstNodeId == nid) = false := beq_false_of_ne hs
+    simp [hget, hbeq]
+
+theorem edgeFromRows_append_retired (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : EdgeRow) (nid : NodeId) (hkind : row.kind = kRetired) :
+    edgeFromRows nodes (edges ++ [row]) nid =
+      (edgeFromRows nodes edges nid).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false) := by
+  have hrows := activeEdgeRows_append_retired nodes edges row hkind
+  have hltF :
+      ∀ off ∈ (activeEdgeRows nodes edges).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false),
+        off < edges.length :=
+    fun off h => activeEdgeRows_lt nodes edges off (List.mem_filter.mp h).1
+  unfold edgeFromRows
+  rw [hrows]
+  have hpref := filter_src_append_lt edges row nid
+    ((activeEdgeRows nodes edges).filter fun off =>
+      match listGet? edges off with
+      | some r => r.edgeId != row.edgeId
+      | none => false) hltF
+  rw [hpref]
+  simp [edgeFromRows, List.filter_filter]
+  apply List.filter_congr
+  intro off _
+  cases listGet? edges off <;> simp [Bool.and_comm]
+
+theorem edgeToRows_append_retired (nodes : List NodeRow) (edges : List EdgeRow)
+    (row : EdgeRow) (nid : NodeId) (hkind : row.kind = kRetired) :
+    edgeToRows nodes (edges ++ [row]) nid =
+      (edgeToRows nodes edges nid).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false) := by
+  have hrows := activeEdgeRows_append_retired nodes edges row hkind
+  have hltF :
+      ∀ off ∈ (activeEdgeRows nodes edges).filter (fun off =>
+          match listGet? edges off with
+          | some r => r.edgeId != row.edgeId
+          | none => false),
+        off < edges.length :=
+    fun off h => activeEdgeRows_lt nodes edges off (List.mem_filter.mp h).1
+  unfold edgeToRows
+  rw [hrows]
+  have hpref := filter_dst_append_lt edges row nid
+    ((activeEdgeRows nodes edges).filter fun off =>
+      match listGet? edges off with
+      | some r => r.edgeId != row.edgeId
+      | none => false) hltF
+  rw [hpref]
+  simp [edgeToRows, List.filter_filter]
+  apply List.filter_congr
+  intro off _
+  cases listGet? edges off <;> simp [Bool.and_comm]
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
