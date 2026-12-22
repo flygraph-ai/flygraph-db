@@ -1,13 +1,17 @@
+#[path = "open_files/mod.rs"]
+mod open_files;
 #[path = "tempdir/mod.rs"]
 mod tempdir;
 
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use flygraph_db::{EventId, EventLog, EventLogReader, LogError};
+use open_files::open_handles;
 use tempdir::temp_dir;
 
 fn append_next(log: &mut EventLog, payload: &[u8]) {
@@ -46,10 +50,13 @@ fn wait_ok(child: std::process::Child) {
     );
 }
 
-fn count_fds() -> usize {
-    fs::read_dir("/proc/self/fd")
-        .unwrap_or_else(|e| panic!("{e:?}"))
-        .count()
+fn store_paths(dir: &Path) -> Vec<PathBuf> {
+    let log = dir.join("log");
+    let mut paths = vec![dir.to_path_buf(), dir.join("LOCK"), log.clone()];
+    for entry in fs::read_dir(&log).unwrap_or_else(|e| panic!("{e:?}")) {
+        paths.push(entry.unwrap_or_else(|e| panic!("{e:?}")).path());
+    }
+    paths
 }
 
 #[test]
@@ -230,14 +237,18 @@ fn reader_open_fds_stay_constant() {
             .unwrap_or_else(|e| panic!("{e:?}"));
     }
     let mut reader = EventLogReader::open_dir(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    let before = count_fds();
+    let before = open_handles(&store_paths(&dir));
+    assert!(before > 0);
+    let probe = fs::File::open(dir.join("log").join("00000000000000000001.fglog"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(open_handles(&store_paths(&dir)), before + 1);
+    drop(probe);
     for i in 24..48 {
         log.append((i as i64) + 1, b"fd")
             .unwrap_or_else(|e| panic!("{e:?}"));
         reader.refresh().unwrap_or_else(|e| panic!("{e:?}"));
         let _ = reader.iter_all().unwrap_or_else(|e| panic!("{e:?}"));
     }
-    let after = count_fds();
-    assert!(after <= before + 2);
+    assert_eq!(open_handles(&store_paths(&dir)), before);
     let _ = fs::remove_dir_all(&dir);
 }

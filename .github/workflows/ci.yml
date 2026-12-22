@@ -105,6 +105,8 @@ jobs:
         include:
           - os: ubuntu-latest
             check_name: test (ubuntu-latest, stable)
+          - os: macos-latest
+            check_name: test (macos-latest, stable)
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -125,4 +127,4 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
       - name: cargo test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
