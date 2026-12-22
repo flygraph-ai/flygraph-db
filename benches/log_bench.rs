@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use std::time::Instant;
 
 use flygraph_db::{Durability, EventId, EventLog};

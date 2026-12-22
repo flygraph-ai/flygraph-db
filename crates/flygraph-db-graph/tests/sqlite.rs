@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use flygraph_core::{
     Change as CoreChange, ClaimRow as CoreClaim, EdgeRow as CoreEdge, EventId as CoreEventId,
     GraphStore as CoreStore, NodeRow as CoreNode, StoreError as CoreError,
