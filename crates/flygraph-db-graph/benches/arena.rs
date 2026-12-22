@@ -381,9 +381,6 @@ fn main() {
     run_w5(&cfg, &root, &mut report);
     run_w6(&cfg, &fixture, &mut report);
     print_scorecard(&report);
-    println!("{}", comparison_label());
-    println!("{}", like_for_like_note());
-    println!("{}", workload_note());
     if let Some(path) = &cfg.json {
         write_json(path, &cfg, &report);
     }
@@ -554,20 +551,6 @@ fn comparison_label() -> &'static str {
     }
 }
 
-fn disk_tier(tier: &str) -> bool {
-    tier == "durable_single" || tier == "buffered_sync"
-}
-
-fn labeled_extra(tier: &str, extra: &str) -> String {
-    if !disk_tier(tier) {
-        extra.to_string()
-    } else if extra.is_empty() {
-        comparison_label().to_string()
-    } else {
-        format!("{extra} {}", comparison_label())
-    }
-}
-
 fn workload_note() -> &'static str {
     "PR #16 changed the generated operation sequence (swap_remove in World), so runs before and after it are not op-for-op identical"
 }
@@ -580,11 +563,11 @@ fn sync_disclosure() -> String {
     let os = env::consts::OS;
     format!(
         "Durability disclosure ({os}): flygraph-db EventLog Durability::Full calls File::sync_data(). \
-         On macOS, Rust 1.89 File::sync_data issues fcntl F_FULLFSYNC. On Linux, Rust 1.89 \
-         File::sync_data issues fdatasync. flygraph-core 1.1.0 opens bundled SQLite 3.55.0 in WAL \
-         mode with PRAGMA synchronous=FULL and leaves default PRAGMA fullfsync=OFF. On macOS that \
-         SQLite default issues fsync, which moves data to the drive without flushing the drive cache; \
-         F_FULLFSYNC asks the drive to flush that cache. On Linux that SQLite default issues \
+         On macOS, Rust 1.89 and 1.100.1 File::sync_data issue fcntl F_FULLFSYNC. On Linux, Rust 1.89 \
+         and 1.100.1 File::sync_data issue fdatasync. flygraph-core 1.1.0 opens bundled SQLite 3.55.0 \
+         in WAL mode with PRAGMA synchronous=FULL and leaves default PRAGMA fullfsync=OFF. On macOS \
+         that SQLite default issues fsync, which moves data to the drive without flushing the drive \
+         cache; F_FULLFSYNC asks the drive to flush that cache. On Linux that SQLite default issues \
          fdatasync. Tier 1 durable_single is production defaults: flygraph-db-graph Durability::Full \
          vs flygraph-core 1.1.0 WAL+synchronous=FULL with SQLite default PRAGMA fullfsync=OFF. {like} \
          Tier 2 compares flygraph-db-graph buffered writes plus a final sync against the same default \
@@ -593,16 +576,14 @@ fn sync_disclosure() -> String {
          writes stay Full-durable on the GraphStore API. The harness times Tier 2 flygraph-db-graph \
          writes through EventLog Durability::Buffered plus a final sync of identical encoded graph \
          ops. Tier 3 is open_in_memory on both engines. GraphStore also opens EventLog at the 64 MiB \
-         default segment size; --segment-bytes is recorded in meta. {workload}.",
-        like = like_for_like_note(),
-        workload = workload_note()
+         default segment size; --segment-bytes is recorded in meta.",
+        like = like_for_like_note()
     )
 }
 
 fn print_banner(cfg: &Config) {
     println!("flygraph head-to-head arena");
     println!("{}", sync_disclosure());
-    println!("{}", like_for_like_note());
     println!("{}", comparison_label());
     println!("{}", workload_note());
     println!(
@@ -3719,9 +3700,8 @@ fn print_row(row: &Row) {
         disk,
         parity
     );
-    let extra = labeled_extra(&row.tier, &row.extra);
-    if !extra.is_empty() {
-        println!("  {extra}");
+    if !row.extra.is_empty() {
+        println!("  {}", row.extra);
     }
 }
 
@@ -3780,29 +3760,11 @@ fn push_meta(out: &mut String, cfg: &Config, report: &Report) {
         "    \"like_for_like_durable_single\": {},\n",
         like_for_like_durable()
     ));
-    out.push_str(&format!(
-        "    \"like_for_like_sqlite_fullfsync\": {},\n",
-        json_str(like_for_like_sqlite_status())
-    ));
-    out.push_str(&format!(
-        "    \"like_for_like_note\": {},\n",
-        json_str(like_for_like_note())
-    ));
     out.push_str(&format!("    \"rss_bytes\": {},\n", rss_bytes()));
     out.push_str(&format!(
         "    \"parity\": {}\n",
         json_str(overall_parity(report).label())
     ));
-}
-
-fn like_for_like_sqlite_status() -> &'static str {
-    if apple_os() {
-        "unavailable"
-    } else if env::consts::OS == "linux" {
-        "not_needed"
-    } else {
-        "not_applicable"
-    }
 }
 
 fn push_results(out: &mut String, report: &Report) {
@@ -3837,10 +3799,7 @@ fn push_result_row(out: &mut String, row: &Row, engine: &str, stats: &Stats, dis
     ));
     out.push_str(&format!("      \"disk_bytes\": {disk},\n"));
     out.push_str(&format!("      \"parity\": {},\n", json_str(parity)));
-    out.push_str(&format!(
-        "      \"extra\": {}\n",
-        json_str(&labeled_extra(&row.tier, &row.extra))
-    ));
+    out.push_str(&format!("      \"extra\": {}\n", json_str(&row.extra)));
     out.push_str("    }");
 }
 
