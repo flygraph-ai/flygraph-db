@@ -4374,6 +4374,15 @@ def EdgesFromRepresent (idx : GraphIndex) (s : RecState) : Prop :=
 def EdgesToRepresent (idx : GraphIndex) (s : RecState) : Prop :=
   ∀ nid, (mapLookup idx.edgesTo nid).getD [] = edgeToRows s.nodes s.edges nid
 
+def nodeByIdRows (nodes : List NodeRow) (nid : NodeId) : List Nat :=
+  (activeNodeRows nodes).filter fun off =>
+    match listGet? nodes off with
+    | some row => row.nodeId == nid
+    | none => false
+
+def ActiveNodesByIdRepresent (idx : GraphIndex) (s : RecState) : Prop :=
+  ∀ nid, (mapLookup idx.activeNodesById nid).getD [] = nodeByIdRows s.nodes nid
+
 def claimRetiredIn (claims : List ClaimRow) (cid : ClaimId) : Bool :=
   claims.any fun c => c.claimId == cid && c.kind == kRetired
 
@@ -4436,7 +4445,90 @@ def IndexRepresents (s : RecState) : Prop :=
         SetsRepresent s.index (toCore s) ∧
           ClaimsRepresent s.index s ∧
             EdgesFromRepresent s.index s ∧
-              EdgesToRepresent s.index s
+              EdgesToRepresent s.index s ∧
+                ActiveNodesByIdRepresent s.index s
+
+theorem noteEvent_activeNodesById (idx : GraphIndex) (ev : EventRow) :
+    (noteEvent idx ev).activeNodesById = idx.activeNodesById := by
+  unfold noteEvent
+  cases mapLookup idx.changesAt ev.eventId <;> rfl
+
+theorem sealChanges_activeNodesById (s : RecState) :
+    (sealChanges s).activeNodesById = s.index.activeNodesById := by
+  unfold sealChanges
+  cases s.events.getLast? <;> rfl
+
+theorem activeNodesById_frame (s s' : RecState)
+    (hnodes : s'.nodes = s.nodes)
+    (hmap : s'.index.activeNodesById = s.index.activeNodesById)
+    (h : ActiveNodesByIdRepresent s.index s) :
+    ActiveNodesByIdRepresent s'.index s' := by
+  intro nid
+  simpa [ActiveNodesByIdRepresent, nodeByIdRows, hnodes, hmap] using h nid
+
+theorem noteVocab_activeNodesById (idx : GraphIndex) (row : VocabRow) :
+    (noteVocab idx row).activeNodesById = idx.activeNodesById := by
+  unfold noteVocab
+  cases row.action <;> rfl
+
+theorem dropLiveLease_activeNodesById (idx : GraphIndex) (claims : List ClaimRow)
+    (claimId : ClaimId) (nodeId : NodeId) :
+    (dropLiveLease idx claims claimId nodeId).activeNodesById = idx.activeNodesById := by
+  simp [dropLiveLease]
+
+theorem noteClaim_activeNodesById (idx : GraphIndex) (claims : List ClaimRow) (i : Nat) :
+    (noteClaim idx claims i).activeNodesById = idx.activeNodesById := by
+  unfold noteClaim
+  cases hg : listGet? claims i with
+  | none =>
+    simp [hg]
+  | some row =>
+    simp [hg]
+    by_cases hr : row.kind = kRetired
+    · simp [hr, dropLiveLease]
+    · simp [hr]
+      split
+      · split <;> rfl
+      · split <;> rfl
+
+theorem dropActiveEdge_activeNodesById (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId) :
+    (dropActiveEdge idx edges eid).activeNodesById = idx.activeNodesById := by
+  unfold dropActiveEdge
+  cases h : idx.activeEdges.offset eid with
+  | none =>
+    simp [h]
+  | some off =>
+    cases h2 : listGet? edges off with
+    | none =>
+      simp [h, h2]
+    | some row =>
+      simp [h, h2]
+
+theorem bumpActiveEdge_activeNodesById (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) :
+    (bumpActiveEdge idx edges i).activeNodesById = idx.activeNodesById := by
+  unfold bumpActiveEdge
+  cases listGet? edges i <;> rfl
+
+theorem noteEdge_activeNodesById (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) :
+    (noteEdge idx edges i).activeNodesById = idx.activeNodesById := by
+  unfold noteEdge
+  cases hg : listGet? edges i with
+  | none =>
+    simp [hg]
+  | some row =>
+    simp [hg]
+    by_cases hr : row.kind = kRetired
+    · simp [hr, dropActiveEdge_activeNodesById]
+    · simp [hr]
+      split
+      · rfl
+      · split
+        · split
+          · simp [bumpActiveEdge_activeNodesById, dropActiveEdge_activeNodesById]
+          · rfl
+        · split
+          · simp [bumpActiveEdge_activeNodesById, dropActiveEdge_activeNodesById]
+          · rfl
 
 theorem setInsert_contains [BEq K] [LawfulBEq K] (acc : List K) (a k : K) :
     listContains (setInsert acc a) k = (listContains acc k || a == k) := by
@@ -7056,7 +7148,7 @@ theorem addKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
     simpa [EdgesFromRepresent, edgeFromRows, hmap, hedges, hnodes] using hold
   have htoE : EdgesToRepresent s'.index s' := by
     intro nid
-    have hold := hrep.2.2.2.2.2.2 nid
+    have hold := hrep.2.2.2.2.2.2.1 nid
     have hedges : s'.edges = s.edges := addKind_edges s ev k
     have hnodes : s'.nodes = s.nodes := addKind_nodes s ev k
     have hmap : s'.index.edgesTo = s.index.edgesTo := addKind_edgesTo s ev k
@@ -7093,7 +7185,11 @@ theorem addKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
         simp [hneId] at hf
         simpa [hto', GraphState.changesAt] using hf
       simp [holdLook, holdRep, hcoreCh]
-  exact ⟨hkinds, hslots, hchanges, hsets, hclaimsRep, hfrom, htoE⟩
+  have hby : ActiveNodesByIdRepresent s'.index s' := by
+    refine activeNodesById_frame s s' (addKind_nodes s ev k) ?_ hrep.2.2.2.2.2.2.2
+    simp [s', applyChecked_addKind_eq, sealChanges_activeNodesById, noteVocab_activeNodesById,
+      noteEvent_activeNodesById]
+  exact ⟨hkinds, hslots, hchanges, hsets, hclaimsRep, hfrom, htoE, hby⟩
 
 theorem checkOp_retireKind_guards (s : RecState) (now : Timestamp) (k : Kind)
     (hk : KindsRepresent s.index (toCore s)) :
@@ -7503,7 +7599,7 @@ theorem retireKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
     simpa [EdgesFromRepresent, edgeFromRows, hmap, hedges, hnodes] using hold
   have htoE : EdgesToRepresent s'.index s' := by
     intro nid
-    have hold := hrep.2.2.2.2.2.2 nid
+    have hold := hrep.2.2.2.2.2.2.1 nid
     have hedges : s'.edges = s.edges := retireKind_edges s ev k
     have hnodes : s'.nodes = s.nodes := retireKind_nodes s ev k
     have hmap : s'.index.edgesTo = s.index.edgesTo := retireKind_edgesTo s ev k
@@ -7540,7 +7636,11 @@ theorem retireKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
         simp [hneId] at hf
         simpa [hto', GraphState.changesAt] using hf
       simp [holdLook, holdRep, hcoreCh]
-  exact ⟨hkinds, hslots, hchanges, hsets, hclaimsRep, hfrom, htoE⟩
+  have hby : ActiveNodesByIdRepresent s'.index s' := by
+    refine activeNodesById_frame s s' (retireKind_nodes s ev k) ?_ hrep.2.2.2.2.2.2.2
+    simp [s', applyChecked_retireKind_eq, sealChanges_activeNodesById, noteVocab_activeNodesById,
+      noteEvent_activeNodesById]
+  exact ⟨hkinds, hslots, hchanges, hsets, hclaimsRep, hfrom, htoE, hby⟩
 
 theorem listGet?_append_lt {α : Type} (xs : List α) (row : α) (i : Nat) (h : i < xs.length) :
     listGet? (xs ++ [row]) i = listGet? xs i := by
@@ -8833,7 +8933,7 @@ theorem acquireClaim_preserves (s : RecState) (now : Timestamp) (nid : NodeId) (
     exact hold
   have hedgesT : EdgesToRepresent s'.index s' := by
     intro nid'
-    have hold := hrep.2.2.2.2.2.2 nid'
+    have hold := hrep.2.2.2.2.2.2.1 nid'
     rw [heTo, hnEq, heEq]
     exact hold
   have hchanges : ChangesRepresent s'.index (toCore s') := by
@@ -8913,7 +9013,13 @@ theorem acquireClaim_preserves (s : RecState) (now : Timestamp) (nid : NodeId) (
           simp [GraphState.changesAt]
         simp [this, hch, hf]
       simp [holdLook, holdRep, hcoreCh]
-  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims', hedgesF, hedgesT⟩, hcore⟩
+  have hby : ActiveNodesByIdRepresent s'.index s' := by
+    refine activeNodesById_frame s s' ?_ ?_ hrep.2.2.2.2.2.2.2
+    · have hs' := applyChecked_acquire_eq s ev nid holder exp cid
+      simp [s', hs']
+    · have hs' := applyChecked_acquire_eq s ev nid holder exp cid
+      simp [s', hs', sealChanges_activeNodesById, noteClaim_activeNodesById, noteEvent_activeNodesById]
+  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims', hedgesF, hedgesT, hby⟩, hcore⟩
 
 theorem claimLeaseQ_noteEvent (s : RecState) (ev : EventRow) (cid : ClaimId) :
     claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } cid =
@@ -9190,7 +9296,7 @@ theorem retireClaim_preserves (s : RecState) (now : Timestamp) (cid : ClaimId)
     exact hold
   have hedgesT : EdgesToRepresent s'.index s' := by
     intro nid'
-    have hold := hrep.2.2.2.2.2.2 nid'
+    have hold := hrep.2.2.2.2.2.2.1 nid'
     rw [heTo, hnEq, heEq]
     exact hold
   have hchanges : ChangesRepresent s'.index (toCore s') := by
@@ -9270,7 +9376,13 @@ theorem retireClaim_preserves (s : RecState) (now : Timestamp) (cid : ClaimId)
           simp [GraphState.changesAt]
         simp [this, hch, hf]
       simp [holdLook, holdRep, hcoreCh]
-  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims', hedgesF, hedgesT⟩, hcore⟩
+  have hby : ActiveNodesByIdRepresent s'.index s' := by
+    refine activeNodesById_frame s s' ?_ ?_ hrep.2.2.2.2.2.2.2
+    · have hs' := applyChecked_retire_eq s ev cid old hQ
+      simp [s', hs']
+    · have hs' := applyChecked_retire_eq s ev cid old hQ
+      simp [s', hs', sealChanges_activeNodesById, noteClaim_activeNodesById, noteEvent_activeNodesById]
+  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims', hedgesF, hedgesT, hby⟩, hcore⟩
 
 theorem claimExists_push_ne (g : GraphState) (row : ClaimRow) (cid : ClaimId)
     (hne : row.claimId ≠ cid) :
@@ -9788,7 +9900,7 @@ theorem transferClaim_preserves (s : RecState) (now : Timestamp) (oldCid : Claim
     exact hold
   have hedgesT : EdgesToRepresent s'.index s' := by
     intro nid'
-    have hold := hrep.2.2.2.2.2.2 nid'
+    have hold := hrep.2.2.2.2.2.2.1 nid'
     rw [heTo, hnEq, heEq]
     exact hold
   have hchanges : ChangesRepresent s'.index (toCore s') := by
@@ -9886,7 +9998,13 @@ theorem transferClaim_preserves (s : RecState) (now : Timestamp) (oldCid : Claim
           simp [GraphState.changesAt]
         simp [this, hch, hf]
       simp [holdLook, holdRep, hcoreCh]
-  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims', hedgesF, hedgesT⟩, hcore⟩
+  have hby : ActiveNodesByIdRepresent s'.index s' := by
+    refine activeNodesById_frame s s' ?_ ?_ hrep.2.2.2.2.2.2.2
+    · have hs' := applyChecked_transfer_eq s ev oldCid newHolder newExp newCid old hQ
+      simp [s', hs']
+    · have hs' := applyChecked_transfer_eq s ev oldCid newHolder newExp newCid old hQ
+      simp [s', hs', sealChanges_activeNodesById, noteClaim_activeNodesById, noteEvent_activeNodesById]
+  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims', hedgesF, hedgesT, hby⟩, hcore⟩
 
 theorem nodeHasActiveClaimQ_eq_core (s : RecState) (nid : NodeId) (now : Timestamp)
     (hrep : IndexRepresents s) :
@@ -10737,7 +10855,7 @@ theorem edgesToQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
     (hrep : IndexRepresents s) (nid : NodeId) :
     edgesToQ s nid = (toCore s).edgesTo nid := by
   have hlist : (mapLookup s.index.edgesTo nid).getD [] = edgeToRows s.nodes s.edges nid :=
-    hrep.2.2.2.2.2.2 nid
+    hrep.2.2.2.2.2.2.1 nid
   have hrows : edgesToQ s nid =
       (edgeToRows s.nodes s.edges nid).reverse.filterMap fun i => listGet? s.edges i := by
     simp [edgesToQ, hlist]
@@ -12355,7 +12473,7 @@ theorem recordEdge_retire_preserves (s : RecState) (now : Timestamp) (eid : Edge
   have hto0 : ∀ nid, (mapLookup idx0.edgesTo nid).getD [] =
       expectedTo edges' (activeEdgeRows s.nodes s.edges) nid := by
     intro nid
-    have hold := hrep.2.2.2.2.2.2 nid
+    have hold := hrep.2.2.2.2.2.2.1 nid
     have happ := expectedTo_append s.edges row (activeEdgeRows s.nodes s.edges) nid
       (fun r hr => activeEdgeRows_lt s.nodes s.edges r hr)
     have : expectedTo edges' (activeEdgeRows s.nodes s.edges) nid =
@@ -12793,7 +12911,13 @@ theorem recordEdge_retire_preserves (s : RecState) (now : Timestamp) (eid : Edge
           simp [GraphState.changesAt]
         simp [this, hch, hf]
       simp [holdLook, holdRep, hcoreCh]
-  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims, hfrom, hto⟩, hcore⟩
+  have hby : ActiveNodesByIdRepresent s'.index s' := by
+    refine activeNodesById_frame s s' ?_ ?_ hrep.2.2.2.2.2.2.2
+    · have hs' := applyChecked_recordEdge_eq s ev eid src dst kRetired
+      simp [s', hs']
+    · have hs' := applyChecked_recordEdge_eq s ev eid src dst kRetired
+      simp [s', hs', sealChanges_activeNodesById, noteEdge_activeNodesById, noteEvent_activeNodesById]
+  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims, hfrom, hto, hby⟩, hcore⟩
 
 theorem recordEdge_normal_preserves (s : RecState) (now : Timestamp) (eid : EdgeId)
     (src dst : NodeId) (k : Kind) (eventId : EventId) (g' : GraphState)
@@ -12897,7 +13021,7 @@ theorem recordEdge_normal_preserves (s : RecState) (now : Timestamp) (eid : Edge
   have hto0 : ∀ nid, (mapLookup idx0.edgesTo nid).getD [] =
       expectedTo edges' (activeEdgeRows s.nodes s.edges) nid := by
     intro nid
-    have hold := hrep.2.2.2.2.2.2 nid
+    have hold := hrep.2.2.2.2.2.2.1 nid
     have happ := expectedTo_append s.edges row (activeEdgeRows s.nodes s.edges) nid
       (fun r hr => activeEdgeRows_lt s.nodes s.edges r hr)
     have : expectedTo edges' (activeEdgeRows s.nodes s.edges) nid =
@@ -13412,7 +13536,13 @@ theorem recordEdge_normal_preserves (s : RecState) (now : Timestamp) (eid : Edge
           simp [GraphState.changesAt]
         simp [this, hch, hf]
       simp [holdLook, holdRep, hcoreCh]
-  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims, hfrom, hto⟩, hcore⟩
+  have hby : ActiveNodesByIdRepresent s'.index s' := by
+    refine activeNodesById_frame s s' ?_ ?_ hrep.2.2.2.2.2.2.2
+    · have hs' := applyChecked_recordEdge_eq s ev eid src dst k
+      simp [s', hs']
+    · have hs' := applyChecked_recordEdge_eq s ev eid src dst k
+      simp [s', hs', sealChanges_activeNodesById, noteEdge_activeNodesById, noteEvent_activeNodesById]
+  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims, hfrom, hto, hby⟩, hcore⟩
 
 theorem mapLookup_map_reverse [BEq K] [LawfulBEq K] (m : List (K × List Nat)) (k : K) :
     mapLookup (m.map fun p => (p.1, p.2.reverse)) k = (mapLookup m k).map List.reverse := by
@@ -14541,6 +14671,127 @@ theorem changesAt_push_node (g : GraphState) (row : NodeRow) (eid : EventId)
     have hnf := filter_event_cons_ne (fun r : NodeRow => r.eventId) row g.nodes eid hne
     simp [hid, hnf]
 
+theorem nodeByIdRows_append_normal (nodes : List NodeRow) (row : NodeRow) (nid : NodeId)
+    (hkind : (row.kind == kRetired) = false)
+    (hret : nodeRetiredIn nodes row.nodeId = false) :
+    nodeByIdRows (nodes ++ [row]) nid =
+      if nid == row.nodeId then
+        (nodeByIdRows nodes nid).filter (fun off =>
+            match listGet? nodes off with
+            | some r => r.kind != row.kind
+            | none => true) ++
+          [nodes.length]
+      else
+        nodeByIdRows nodes nid := by
+  have hrows := activeNodeRows_append_normal nodes row hkind hret
+  unfold nodeByIdRows
+  rw [hrows, List.filter_append]
+  by_cases hid : nid = row.nodeId
+  · subst hid
+    simp
+    have hlast : listGet? (nodes ++ [row]) nodes.length = some row :=
+      listGet?_append_last nodes row
+    simp [hlast]
+    have hpref :
+        ((activeNodeRows nodes).filter (fun off =>
+            match listGet? nodes off with
+            | some r => !(r.nodeId == row.nodeId && r.kind == row.kind)
+            | none => false)).filter (fun off =>
+            match listGet? (nodes ++ [row]) off with
+            | some r => r.nodeId == row.nodeId
+            | none => false) =
+          ((activeNodeRows nodes).filter (fun off =>
+            match listGet? nodes off with
+            | some r => r.nodeId == row.nodeId
+            | none => false)).filter (fun off =>
+            match listGet? nodes off with
+            | some r => r.kind != row.kind
+            | none => true) := by
+      rw [List.filter_filter, List.filter_filter]
+      apply List.filter_congr
+      intro off hoff
+      have hlt := activeNodeRows_lt nodes off hoff
+      cases hg : listGet? nodes off with
+      | none =>
+        simp [listGet?_append_lt nodes row off hlt, hg]
+      | some r =>
+        have hget' : listGet? (nodes ++ [row]) off = some r := by
+          simpa [listGet?_append_lt nodes row off hlt] using hg
+        simp [hget', hg]
+        by_cases hidr : r.nodeId = row.nodeId
+        · by_cases hkr : r.kind = row.kind
+          · have hne : (r.kind != row.kind) = false := by simp [hkr]
+            simp [hidr, hkr, hne]
+          · have hne : (r.kind != row.kind) = true := by simp [hkr]
+            have hnand : (!(true && (r.kind == row.kind))) = true := by
+              simp [hkr]
+            simp [hidr, hne, hnand, hkr]
+        · have hneId : (r.nodeId == row.nodeId) = false := beq_false_of_ne hidr
+          simp [hneId]
+    simpa [List.filter_filter] using hpref
+  · have hbeq : (nid == row.nodeId) = false := beq_false_of_ne hid
+    simp [hbeq]
+    have hlast : listGet? (nodes ++ [row]) nodes.length = some row :=
+      listGet?_append_last nodes row
+    have hlastF :
+        (match listGet? (nodes ++ [row]) nodes.length with
+          | some r => r.nodeId == nid
+          | none => false) = false := by
+      have : (row.nodeId == nid) = false := beq_false_of_ne (Ne.symm hid)
+      simp [hlast, this]
+    have hlastDrop :
+        ([nodes.length].filter fun off =>
+            match listGet? (nodes ++ [row]) off with
+            | some r => r.nodeId == nid
+            | none => false) = [] := by
+      simp [hlastF]
+    rw [hlastDrop, List.append_nil]
+    apply List.filter_congr
+    intro off hoff
+    have hlt := activeNodeRows_lt nodes off hoff
+    cases hg : listGet? nodes off with
+    | none =>
+      simp [listGet?_append_lt nodes row off hlt, hg]
+    | some r =>
+      have hget' : listGet? (nodes ++ [row]) off = some r := by
+        simpa [listGet?_append_lt nodes row off hlt] using hg
+      simp [hget', hg]
+      by_cases hidr : r.nodeId = nid
+      · have hne : r.nodeId ≠ row.nodeId := by
+          intro heq
+          exact hid (hidr.symm.trans heq)
+        intro _
+        have hne' : r.nodeId ≠ row.nodeId := by
+          rw [hidr]
+          exact hid
+        exact Or.inl hne'
+      · simp [hidr]
+
+theorem bumpActiveNode_byId (idx : GraphIndex) (nodes : List NodeRow) (i : Nat)
+    (nid : NodeId) (row : NodeRow) (hget : listGet? nodes i = some row) :
+    (mapLookup (bumpActiveNode idx nodes i).activeNodesById nid).getD [] =
+      if row.nodeId == nid then
+        (((mapLookup idx.activeNodesById row.nodeId).getD []).filter fun item =>
+            match listGet? nodes item with
+            | some r => r.kind != row.kind
+            | none => true) ++ [i]
+      else
+        (mapLookup idx.activeNodesById nid).getD [] := by
+  unfold bumpActiveNode
+  simp [hget]
+  by_cases hid : row.nodeId = nid
+  · subst hid
+    simp [mapLookup_insert_eq]
+  · have hne : nid ≠ row.nodeId := Ne.symm hid
+    have hbeq : (row.nodeId == nid) = false := beq_false_of_ne hid
+    have hlook := mapLookup_insert_ne idx.activeNodesById row.nodeId nid
+      ((((mapLookup idx.activeNodesById row.nodeId).getD []).filter fun item =>
+          match listGet? nodes item with
+          | some r => r.kind != row.kind
+          | none => true) ++ [i]) hne
+    have hneIf : ¬ row.nodeId = nid := hid
+    simp [hneIf, hlook]
+
 theorem recordNode_normal_preserves (s : RecState) (now : Timestamp) (nid : NodeId)
     (k : Kind) (val : Option String) (eventId : EventId) (g' : GraphState)
     (hk : k ≠ kRetired)
@@ -14903,7 +15154,7 @@ theorem recordNode_normal_preserves (s : RecState) (now : Timestamp) (nid : Node
     simpa [hf, hnodes, hedges, hrows] using hold
   have hto : EdgesToRepresent s'.index s' := by
     intro n
-    have hold := hrep.2.2.2.2.2.2 n
+    have hold := hrep.2.2.2.2.2.2.1 n
     have hf : s'.index.edgesTo = s.index.edgesTo := by
       rw [hs']
       simp [sealChanges_edgesTo]
@@ -14993,7 +15244,44 @@ theorem recordNode_normal_preserves (s : RecState) (now : Timestamp) (nid : Node
           simp [GraphState.changesAt]
         simp [this, hch, hf]
       simp [holdLook, holdRep, hcoreCh]
-  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims, hfrom, hto⟩, hcore⟩
+  have hby : ActiveNodesByIdRepresent s'.index s' := by
+    intro m
+    have hold := hrep.2.2.2.2.2.2.2 m
+    have hf : s'.index.activeNodesById =
+        (bumpActiveNode idx1 nodes' s.nodes.length).activeNodesById := by
+      rw [hs']
+      simp [sealChanges_activeNodesById, sNote, hnote]
+    have hnodes : s'.nodes = nodes' := by
+      simp [hs', sNote]
+    have hbump := bumpActiveNode_byId idx1 nodes' s.nodes.length m row hget
+    have hidx1 : idx1.activeNodesById = s.index.activeNodesById := by
+      simp [idx1, idx0, noteEvent_activeNodesById]
+    have hnew := nodeByIdRows_append_normal s.nodes row m hkindB hretIn
+    rw [hf, hnodes, hbump, hnew]
+    by_cases hid : m = row.nodeId
+    · have hL : (row.nodeId == m) = true := by simp [hid]
+      have hR : (m == row.nodeId) = true := by simp [hid]
+      simp [hL, hR, hidx1]
+      have hold' :
+          (mapLookup s.index.activeNodesById row.nodeId).getD [] =
+            nodeByIdRows s.nodes row.nodeId := by
+        simpa [hid] using hold
+      rw [hold', hid]
+      apply List.filter_congr
+      intro off hoff
+      have hact : off ∈ activeNodeRows s.nodes := (List.mem_filter.mp hoff).1
+      have hlt := activeNodeRows_lt s.nodes off hact
+      simp [nodes', listGet?_append_lt s.nodes row off hlt]
+    · have hL : ¬ (row.nodeId == m) = true := by
+        intro h
+        exact hid (beq_iff_eq.mp h).symm
+      have hR : ¬ (m == row.nodeId) = true := by
+        intro h
+        exact hid (beq_iff_eq.mp h)
+      have hLf : (row.nodeId == m) = false := Bool.eq_false_iff.mpr hL
+      have hRf : (m == row.nodeId) = false := Bool.eq_false_iff.mpr hR
+      simp [hLf, hRf, hidx1, hold]
+  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims, hfrom, hto, hby⟩, hcore⟩
 
 theorem nodeRetiredIn_append_retired (nodes : List NodeRow) (row : NodeRow) (nid : NodeId)
     (hkind : row.kind = kRetired) :
