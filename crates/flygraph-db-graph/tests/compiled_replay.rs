@@ -15,6 +15,7 @@ use flygraph_db_graph::{
     encode_graph_op, encode_graph_state,
 };
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -818,11 +819,11 @@ fn arb_id() -> impl Strategy<Value = String> {
 
 fn arb_kind() -> impl Strategy<Value = String> {
     prop_oneof![
-        Just("person".to_string()),
-        Just("task".to_string()),
-        Just("flygraph:retired".to_string()),
-        Just("flygraph:lease".to_string()),
-        Just("unknown".to_string()),
+        4 => Just("person".to_string()),
+        1 => Just("task".to_string()),
+        3 => Just("flygraph:retired".to_string()),
+        1 => Just("flygraph:lease".to_string()),
+        1 => Just("unknown".to_string()),
     ]
 }
 
@@ -832,11 +833,30 @@ fn arb_matching_window() -> impl Strategy<Value = [WriteOp; 3]> {
         prop_oneof![Just("c1".to_string()), Just("c2".to_string())],
         arb_kind(),
         proptest::option::of("[a-z]{0,3}"),
-        1i64..40,
+        prop_oneof![1i64..12, 20i64..90],
     )
         .prop_map(|(node, claim, kind, value, exp)| {
             window_ops(&node, &claim, &kind, value.as_deref(), exp)
         })
+}
+
+fn arb_retire_node_window() -> impl Strategy<Value = [WriteOp; 3]> {
+    (
+        prop_oneof![Just("n1".to_string()), Just("n2".to_string())],
+        prop_oneof![Just("c1".to_string()), Just("c2".to_string())],
+        20i64..90,
+    )
+        .prop_map(|(node, claim, exp)| window_ops(&node, &claim, "flygraph:retired", None, exp))
+}
+
+fn arb_reuse_claim_window() -> impl Strategy<Value = [WriteOp; 3]> {
+    (
+        prop_oneof![Just("n1".to_string()), Just("n2".to_string())],
+        Just("c1".to_string()),
+        arb_kind(),
+        20i64..90,
+    )
+        .prop_map(|(node, claim, kind, exp)| window_ops(&node, &claim, &kind, None, exp))
 }
 
 fn arb_mismatch_window() -> impl Strategy<Value = [WriteOp; 3]> {
@@ -869,7 +889,9 @@ fn arb_mismatch_window() -> impl Strategy<Value = [WriteOp; 3]> {
 
 fn arb_window() -> impl Strategy<Value = [WriteOp; 3]> {
     prop_oneof![
-        8 => arb_matching_window(),
+        6 => arb_matching_window(),
+        4 => arb_retire_node_window(),
+        4 => arb_reuse_claim_window(),
         2 => arb_mismatch_window(),
     ]
 }
@@ -895,12 +917,26 @@ proptest! {
         interrupt in proptest::option::of(arb_interrupt()),
         junk in any::<bool>(),
         force_interrupt in proptest::bool::weighted(0.2),
+        live_claim in proptest::bool::weighted(0.45),
     ) {
         let dir = temp_dir("prop");
-        let mut store = GraphStore::open(&dir).unwrap();
+        let mut store = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
         seed(&mut store);
         store.add_kind(4, "task").ok();
         let mut ts = 10i64;
+        if live_claim {
+            append_op(
+                &mut store,
+                ts,
+                &WriteOp::AcquireClaim {
+                    node_id: "n1".into(),
+                    holder: "ann".into(),
+                    expires_at: 200,
+                    claim_id: "c1".into(),
+                },
+            );
+            ts += 1;
+        }
         let mut saw_window = false;
         for ops in &windows {
             if force_interrupt {
@@ -928,7 +964,9 @@ proptest! {
                 }
             }
             if junk {
-                store.append_raw(ts, &[0xff, 0x00]).unwrap();
+                store
+                    .append_raw(ts, &[0xff, 0x00])
+                    .unwrap_or_else(|e| panic!("{e:?}"));
                 ts += 1;
             }
         }
@@ -1026,40 +1064,321 @@ fn repeated_sequence_is_applied_once() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn generated_cases_reach_compiled_path() {
-    let mut reached = 0u32;
-    for i in 0..64 {
-        let dir = temp_dir(&format!("hit-{i}"));
-        let mut store = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-        seed(&mut store);
-        if i % 5 == 0 {
-            append_op(
-                &mut store,
-                10,
-                &WriteOp::AddKind {
-                    kind: "task".into(),
-                },
-            );
+fn generated_case_events(
+    windows: &[[WriteOp; 3]],
+    interrupt: &Option<WriteOp>,
+    junk: bool,
+    force_interrupt: bool,
+    live_claim: bool,
+) -> Vec<EventRecord> {
+    let mut events = Vec::new();
+    let mut seq = 1u64;
+    let seed_ops = [
+        WriteOp::AddKind {
+            kind: "person".into(),
+        },
+        WriteOp::RecordNode {
+            node_id: "n1".into(),
+            kind: "person".into(),
+            value: Some("ann".into()),
+        },
+        WriteOp::RecordNode {
+            node_id: "n2".into(),
+            kind: "person".into(),
+            value: Some("bob".into()),
+        },
+        WriteOp::AddKind {
+            kind: "task".into(),
+        },
+    ];
+    let mut ts = 1i64;
+    for op in seed_ops {
+        events.push(EventRecord {
+            id: flygraph_db::EventId(seq),
+            timestamp: ts,
+            payload: encode_graph_op(&op),
+        });
+        seq += 1;
+        ts += 1;
+    }
+    ts = 10;
+    if live_claim {
+        events.push(EventRecord {
+            id: flygraph_db::EventId(seq),
+            timestamp: ts,
+            payload: encode_graph_op(&WriteOp::AcquireClaim {
+                node_id: "n1".into(),
+                holder: "ann".into(),
+                expires_at: 200,
+                claim_id: "c1".into(),
+            }),
+        });
+        seq += 1;
+        ts += 1;
+    }
+    for ops in windows {
+        if force_interrupt {
+            if let Some(op) = interrupt {
+                for item in [&ops[0], op, &ops[1], &ops[2]] {
+                    events.push(EventRecord {
+                        id: flygraph_db::EventId(seq),
+                        timestamp: ts,
+                        payload: encode_graph_op(item),
+                    });
+                    seq += 1;
+                    ts += 1;
+                }
+            } else {
+                for item in ops {
+                    events.push(EventRecord {
+                        id: flygraph_db::EventId(seq),
+                        timestamp: ts,
+                        payload: encode_graph_op(item),
+                    });
+                    seq += 1;
+                    ts += 1;
+                }
+            }
         } else {
-            append_window(
-                &mut store,
-                10,
-                11,
-                12,
-                &window_ops("n1", "c1", "person", Some("g"), 80),
+            for item in ops {
+                events.push(EventRecord {
+                    id: flygraph_db::EventId(seq),
+                    timestamp: ts,
+                    payload: encode_graph_op(item),
+                });
+                seq += 1;
+                ts += 1;
+            }
+        }
+        if junk {
+            events.push(EventRecord {
+                id: flygraph_db::EventId(seq),
+                timestamp: ts,
+                payload: vec![0xff, 0x00],
+            });
+            seq += 1;
+            ts += 1;
+        }
+    }
+    events
+}
+
+fn case_flags(events: &[EventRecord]) -> (bool, bool, bool, bool) {
+    let report = replay_report(0, events, Mode::Off);
+    let mut retire_node = false;
+    let mut acquire_ok = false;
+    let mut reject_acquire_accept_retire = false;
+    let mut hit = false;
+    let mut i = 0usize;
+    while i < events.len() {
+        if i + 2 < events.len() {
+            let d1 = flygraph_db_graph::decode_graph_op(&events[i].payload);
+            let d2 = flygraph_db_graph::decode_graph_op(&events[i + 1].payload);
+            let d3 = flygraph_db_graph::decode_graph_op(&events[i + 2].payload);
+            if is_decoded_window(&d1, &d2, &d3) {
+                hit = true;
+                if let Some(WriteOp::RecordNode { kind, .. }) = &d2
+                    && kind == "flygraph:retired"
+                {
+                    retire_node = true;
+                }
+                let acq_rejected = report.rejections.iter().any(|r| r.index == i);
+                let ret_rejected = report.rejections.iter().any(|r| r.index == i + 2);
+                if !acq_rejected {
+                    acquire_ok = true;
+                }
+                if acq_rejected && !ret_rejected {
+                    reject_acquire_accept_retire = true;
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (hit, retire_node, reject_acquire_accept_retire, acquire_ok)
+}
+
+fn is_decoded_window(a: &Option<WriteOp>, b: &Option<WriteOp>, c: &Option<WriteOp>) -> bool {
+    match (a, b, c) {
+        (
+            Some(WriteOp::AcquireClaim {
+                node_id, claim_id, ..
+            }),
+            Some(WriteOp::RecordNode { node_id: n2, .. }),
+            Some(WriteOp::RetireClaim { claim_id: c2 }),
+        ) => node_id == n2 && claim_id == c2,
+        _ => false,
+    }
+}
+
+#[test]
+fn generated_property_cases_meet_minimum_counts() {
+    let strategy = (
+        proptest::collection::vec(arb_window(), 1..5),
+        proptest::option::of(arb_interrupt()),
+        any::<bool>(),
+        proptest::bool::weighted(0.2),
+        proptest::bool::weighted(0.45),
+    );
+    let mut min_hit = u32::MAX;
+    let mut min_retire = u32::MAX;
+    let mut min_reject_retire = u32::MAX;
+    let mut min_acquire_ok = u32::MAX;
+    for seed in 0u64..20 {
+        let mut runner = proptest::test_runner::TestRunner::new_with_rng(
+            proptest::test_runner::Config::with_cases(256),
+            proptest::test_runner::TestRng::from_seed(
+                proptest::test_runner::RngAlgorithm::ChaCha,
+                &seed.to_le_bytes().repeat(4)[..32],
+            ),
+        );
+        let mut hit = 0u32;
+        let mut retire = 0u32;
+        let mut reject_retire = 0u32;
+        let mut acquire_ok = 0u32;
+        for _ in 0..256 {
+            let tree = strategy
+                .new_tree(&mut runner)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            let (windows, interrupt, junk, force_interrupt, live_claim) = tree.current();
+            let events =
+                generated_case_events(&windows, &interrupt, junk, force_interrupt, live_claim);
+            let flags = case_flags(&events);
+            if flags.0 {
+                hit += 1;
+            }
+            if flags.1 {
+                retire += 1;
+            }
+            if flags.2 {
+                reject_retire += 1;
+            }
+            if flags.3 {
+                acquire_ok += 1;
+            }
+        }
+        min_hit = min_hit.min(hit);
+        min_retire = min_retire.min(retire);
+        min_reject_retire = min_reject_retire.min(reject_retire);
+        min_acquire_ok = min_acquire_ok.min(acquire_ok);
+    }
+    assert!(min_hit >= 160, "min compiled windows {min_hit}");
+    assert!(min_retire >= 80, "min retire-node windows {min_retire}");
+    assert!(
+        min_reject_retire >= 40,
+        "min rejected-acquire accepted-retire {min_reject_retire}"
+    );
+    assert!(
+        min_acquire_ok >= 80,
+        "min accepted acquire {min_acquire_ok}"
+    );
+}
+
+#[test]
+fn window_retiring_node_with_edges_both_ways_drops_them_from_active_queries() {
+    for mode in [Mode::A, Mode::B] {
+        let dir = temp_dir("edges");
+        let mut writer = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        seed(&mut writer);
+        writer
+            .record_node(4, "n3", "person", None)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        writer
+            .record_edge(5, "out", "n1", "n2", "person")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        writer
+            .record_edge(6, "in", "n3", "n1", "person")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        writer
+            .record_edge(7, "other", "n2", "n3", "person")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        writer.write_snapshot().unwrap_or_else(|e| panic!("{e:?}"));
+        let mut off = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut on = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        append_window(
+            &mut writer,
+            10,
+            11,
+            12,
+            &window_ops("n1", "c1", "flygraph:retired", None, 80),
+        );
+        set_mode(Mode::Off);
+        assert_eq!(
+            off.active_edges().unwrap_or_else(|e| panic!("{e:?}")).len(),
+            1
+        );
+        assert_eq!(
+            off.edges_from("n1").unwrap_or_else(|e| panic!("{e:?}")),
+            vec![]
+        );
+        assert_eq!(
+            off.edges_to("n1").unwrap_or_else(|e| panic!("{e:?}")),
+            vec![]
+        );
+        with_mode(mode, || {
+            assert_eq!(
+                on.active_edges().unwrap_or_else(|e| panic!("{e:?}")),
+                off.active_edges().unwrap_or_else(|e| panic!("{e:?}"))
             );
-        }
-        drop(store);
-        let events = load_events(&dir);
-        let _ = with_mode(Mode::A, || replay_report(0, &events, Mode::A));
-        if hits() > 0 {
-            reached += 1;
-        }
+            assert_eq!(hits(), 1);
+            for node in ["n1", "n2", "n3"] {
+                assert_eq!(
+                    on.edges_from(node).unwrap_or_else(|e| panic!("{e:?}")),
+                    off.edges_from(node).unwrap_or_else(|e| panic!("{e:?}"))
+                );
+                assert_eq!(
+                    on.edges_to(node).unwrap_or_else(|e| panic!("{e:?}")),
+                    off.edges_to(node).unwrap_or_else(|e| panic!("{e:?}"))
+                );
+            }
+            let mut reopened = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(hits(), 2);
+            assert_eq!(
+                reopened.active_edges().unwrap_or_else(|e| panic!("{e:?}")),
+                off.active_edges().unwrap_or_else(|e| panic!("{e:?}"))
+            );
+        });
         let _ = fs::remove_dir_all(&dir);
     }
-    assert!(
-        reached >= 48,
-        "compiled path reached in {reached} of 64 cases"
-    );
+}
+
+#[test]
+fn window_recording_a_retired_kind_already_on_the_node_is_rejected() {
+    for mode in [Mode::A, Mode::B] {
+        let dir = temp_dir("retired-kind");
+        let mut writer = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        seed(&mut writer);
+        writer.add_kind(4, "k").unwrap_or_else(|e| panic!("{e:?}"));
+        writer
+            .record_node(5, "n1", "k", Some("old"))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        writer
+            .retire_kind(6, "k")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        writer.write_snapshot().unwrap_or_else(|e| panic!("{e:?}"));
+        let mut off = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut on = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+        append_window(
+            &mut writer,
+            10,
+            11,
+            12,
+            &window_ops("n1", "c2", "k", Some("new"), 80),
+        );
+        set_mode(Mode::Off);
+        let before = off.graph_state().node_history("n1").len();
+        off.active_edges().unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(off.graph_state().node_history("n1").len(), before);
+        let want = query_fingerprint(off.graph_state(), 20);
+        with_mode(mode, || {
+            on.active_edges().unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(hits(), 1);
+            assert_eq!(query_fingerprint(on.graph_state(), 20), want);
+            let reopened = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(hits(), 2);
+            assert_eq!(query_fingerprint(reopened.graph_state(), 20), want);
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

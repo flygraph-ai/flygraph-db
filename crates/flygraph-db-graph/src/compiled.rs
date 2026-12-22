@@ -2,10 +2,13 @@ use std::cell::Cell;
 
 use flygraph_db::EventRecord;
 
-use crate::apply::{next_event, step_in_place};
+use crate::apply::{
+    apply_acquire_claim, apply_record_node, apply_retire_claim, check_acquire, check_node_write,
+    check_record_after_acquire, check_retire_claim, next_event, step_in_place,
+};
 use crate::codec::decode_graph_op;
 use crate::error::StoreError;
-use crate::model::{ClaimRec, GraphState, K_LEASE, K_RETIRED, NodeRec, WriteOp, implicit_genesis};
+use crate::model::{ClaimRec, GraphState, K_RETIRED, WriteOp, implicit_genesis};
 
 const MODE_UNSET: u8 = 255;
 const MODE_OFF: u8 = 0;
@@ -108,10 +111,6 @@ pub fn current_mode() -> Mode {
     })
 }
 
-pub fn active() -> bool {
-    current_mode() != Mode::Off
-}
-
 fn bump_hits() {
     #[cfg(feature = "compiled-replay-hits")]
     HITS.with(|cell| cell.set(cell.get().saturating_add(1)));
@@ -150,10 +149,6 @@ fn apply_slot(
     }
 }
 
-fn apply_op(state: &mut GraphState, now: i64, op: &WriteOp) -> Result<(), StoreError> {
-    step_in_place(state, now, op).map(|_| ())
-}
-
 fn skip_specialized(
     result: Result<(), StoreError>,
     index: usize,
@@ -164,6 +159,43 @@ fn skip_specialized(
     }
 }
 
+fn specialized_acquire(
+    state: &mut GraphState,
+    now: i64,
+    node_id: &str,
+    holder: &str,
+    expires_at: i64,
+    claim_id: &str,
+) -> Result<(), StoreError> {
+    let ev = next_event(state, now);
+    check_acquire(state, &ev, node_id, expires_at, claim_id)?;
+    state.push_event_row(ev.clone());
+    apply_acquire_claim(state, &ev, node_id, holder, expires_at, claim_id);
+    Ok(())
+}
+
+fn specialized_record(
+    state: &mut GraphState,
+    now: i64,
+    node_id: &str,
+    kind: &str,
+    value: &Option<String>,
+) -> Result<(), StoreError> {
+    let ev = next_event(state, now);
+    check_node_write(state, node_id, kind, value)?;
+    state.push_event_row(ev.clone());
+    apply_record_node(state, &ev, node_id, kind, value);
+    Ok(())
+}
+
+fn specialized_retire(state: &mut GraphState, now: i64, claim_id: &str) -> Result<(), StoreError> {
+    let ev = next_event(state, now);
+    check_retire_claim(state, claim_id)?;
+    state.push_event_row(ev.clone());
+    apply_retire_claim(state, &ev, claim_id);
+    Ok(())
+}
+
 fn compiled_window_a(
     state: &mut GraphState,
     a: &Slot<'_>,
@@ -171,23 +203,44 @@ fn compiled_window_a(
     c: &Slot<'_>,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    let (Some(acquire), Some(record), Some(retire)) =
-        (a.decoded.as_ref(), b.decoded.as_ref(), c.decoded.as_ref())
+    let (
+        Some(WriteOp::AcquireClaim {
+            node_id,
+            holder,
+            expires_at,
+            claim_id,
+        }),
+        Some(WriteOp::RecordNode {
+            node_id: rec_node,
+            kind,
+            value,
+        }),
+        Some(WriteOp::RetireClaim {
+            claim_id: ret_claim,
+        }),
+    ) = (a.decoded.as_ref(), b.decoded.as_ref(), c.decoded.as_ref())
     else {
         return;
     };
     skip_specialized(
-        apply_op(state, a.event.timestamp, acquire),
+        specialized_acquire(
+            state,
+            a.event.timestamp,
+            node_id,
+            holder,
+            *expires_at,
+            claim_id,
+        ),
         a.index,
         rejections,
     );
     skip_specialized(
-        apply_op(state, b.event.timestamp, record),
+        specialized_record(state, b.event.timestamp, rec_node, kind, value),
         b.index,
         rejections,
     );
     skip_specialized(
-        apply_op(state, c.event.timestamp, retire),
+        specialized_retire(state, c.event.timestamp, ret_claim),
         c.index,
         rejections,
     );
@@ -200,29 +253,10 @@ fn record_after_acquire(
     kind: &str,
     value: &Option<String>,
 ) -> Result<(), StoreError> {
-    if !state.kind_active(kind) {
-        return Err(StoreError::InvariantViolation(
-            "INVARIANT: kind unknown or retired".into(),
-        ));
-    }
-    if kind == K_LEASE {
-        return Err(StoreError::InvariantViolation(
-            "INVARIANT: flygraph:lease cannot label a node or an edge".into(),
-        ));
-    }
-    if kind == K_RETIRED && value.is_some() {
-        return Err(StoreError::InvariantViolation(
-            "INVARIANT: node retirement value must be None".into(),
-        ));
-    }
     let ev = next_event(state, now);
+    check_record_after_acquire(state, kind, value)?;
     state.push_event_row(ev.clone());
-    state.push_node_row(NodeRec {
-        event_id: ev.event_id,
-        node_id: node_id.into(),
-        kind: kind.into(),
-        value: value.clone(),
-    });
+    apply_record_node(state, &ev, node_id, kind, value);
     Ok(())
 }
 
@@ -253,33 +287,42 @@ fn compiled_window_b(
     c: &Slot<'_>,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    let (Some(acquire), Some(record), Some(retire)) =
-        (a.decoded.as_ref(), b.decoded.as_ref(), c.decoded.as_ref())
+    let (
+        Some(WriteOp::AcquireClaim {
+            node_id,
+            holder,
+            expires_at,
+            claim_id,
+        }),
+        Some(WriteOp::RecordNode {
+            node_id: rec_node,
+            kind,
+            value,
+        }),
+        Some(WriteOp::RetireClaim {
+            claim_id: ret_claim,
+        }),
+    ) = (a.decoded.as_ref(), b.decoded.as_ref(), c.decoded.as_ref())
     else {
         return;
     };
-    let WriteOp::AcquireClaim {
+    match specialized_acquire(
+        state,
+        a.event.timestamp,
         node_id,
         holder,
-        expires_at,
+        *expires_at,
         claim_id,
-    } = acquire
-    else {
-        return;
-    };
-    let WriteOp::RecordNode { kind, value, .. } = record else {
-        return;
-    };
-    match apply_op(state, a.event.timestamp, acquire) {
+    ) {
         Err(err) => {
             push_rejection(rejections, a.index, SkipReason::Rejected(err));
             skip_specialized(
-                apply_op(state, b.event.timestamp, record),
+                specialized_record(state, b.event.timestamp, rec_node, kind, value),
                 b.index,
                 rejections,
             );
             skip_specialized(
-                apply_op(state, c.event.timestamp, retire),
+                specialized_retire(state, c.event.timestamp, ret_claim),
                 c.index,
                 rejections,
             );
@@ -326,41 +369,28 @@ fn apply_window(
     }
 }
 
-fn next_eligible<'a>(
-    events: &'a [EventRecord],
-    cursor: &mut usize,
-    applied_seq: u64,
-) -> Option<(usize, &'a EventRecord)> {
-    while *cursor < events.len() {
-        let index = *cursor;
-        *cursor += 1;
-        let event = &events[index];
-        if event.id.0 > applied_seq {
-            return Some((index, event));
+fn eligible(events: &[EventRecord], applied_seq: u64) -> Vec<(usize, &EventRecord)> {
+    let mut last = applied_seq;
+    let mut out = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        if event.id.0 > last {
+            out.push((index, event));
+            last = event.id.0;
         }
     }
-    None
+    out
 }
 
-fn take_slot<'a>(
-    events: &'a [EventRecord],
-    cursor: &mut usize,
-    applied_seq: u64,
-) -> Option<Slot<'a>> {
-    let (index, event) = next_eligible(events, cursor, applied_seq)?;
-    Some(Slot {
+fn fill_slot<'a>(index: usize, event: &'a EventRecord) -> Slot<'a> {
+    Slot {
         index,
         event,
         decoded: decode_graph_op(&event.payload),
-    })
+    }
 }
 
-fn window_ready(buf: &[Slot<'_>], applied_seq: u64) -> bool {
-    buf.len() == 3
-        && buf[0].event.id.0 > applied_seq
-        && buf[1].event.id.0 > buf[0].event.id.0
-        && buf[2].event.id.0 > buf[1].event.id.0
-        && is_window(&buf[0].decoded, &buf[1].decoded, &buf[2].decoded)
+fn window_ready(buf: &[Slot<'_>]) -> bool {
+    buf.len() == 3 && is_window(&buf[0].decoded, &buf[1].decoded, &buf[2].decoded)
 }
 
 fn drain_one(
@@ -372,7 +402,6 @@ fn drain_one(
     let slot = buf.remove(0);
     apply_slot(state, &slot, rejections);
     *applied_seq = slot.event.id.0;
-    buf.retain(|item| item.event.id.0 > *applied_seq);
 }
 
 fn drain_window(
@@ -390,23 +419,22 @@ fn drain_window(
 fn scan(
     state: &mut GraphState,
     applied_seq: &mut u64,
-    events: &[EventRecord],
+    pending: &[(usize, &EventRecord)],
     mode: Mode,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
     let mut cursor = 0usize;
     let mut buf: Vec<Slot<'_>> = Vec::with_capacity(3);
     loop {
-        while buf.len() < 3 {
-            match take_slot(events, &mut cursor, *applied_seq) {
-                Some(slot) => buf.push(slot),
-                None => break,
-            }
+        while buf.len() < 3 && cursor < pending.len() {
+            let (index, event) = pending[cursor];
+            cursor += 1;
+            buf.push(fill_slot(index, event));
         }
         if buf.is_empty() {
             break;
         }
-        if mode != Mode::Off && window_ready(&buf, *applied_seq) {
+        if mode != Mode::Off && window_ready(&buf) {
             drain_window(state, applied_seq, &mut buf, mode, rejections);
         } else {
             drain_one(state, applied_seq, &mut buf, rejections);
@@ -421,12 +449,21 @@ pub fn replay_from(
     mode: Mode,
     rejections: &mut Option<&mut Vec<Rejection>>,
 ) {
-    scan(state, applied_seq, events, mode, rejections);
+    let pending = eligible(events, *applied_seq);
+    scan(state, applied_seq, &pending, mode, rejections);
+    if let Some((_, event)) = pending.last() {
+        *applied_seq = event.id.0;
+    }
 }
 
-pub fn replay_production(state: &mut GraphState, applied_seq: &mut u64, events: &[EventRecord]) {
+pub fn replay_production(
+    state: &mut GraphState,
+    applied_seq: &mut u64,
+    events: &[EventRecord],
+    mode: Mode,
+) {
     let mut none = None;
-    replay_from(state, applied_seq, events, current_mode(), &mut none);
+    replay_from(state, applied_seq, events, mode, &mut none);
 }
 
 pub fn replay_report(t0: i64, events: &[EventRecord], mode: Mode) -> ReplayReport {

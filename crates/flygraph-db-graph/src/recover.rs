@@ -8,10 +8,13 @@ use crate::model::{GraphState, implicit_genesis};
 pub fn fold_events(t0: i64, events: &[EventRecord]) -> GraphState {
     let mut state = implicit_genesis(t0);
     #[cfg(feature = "compiled-replay-experiment")]
-    if crate::compiled::active() {
-        let mut applied_seq = 0u64;
-        crate::compiled::replay_production(&mut state, &mut applied_seq, events);
-        return state;
+    {
+        let mode = crate::compiled::current_mode();
+        if mode != crate::compiled::Mode::Off {
+            let mut applied_seq = 0u64;
+            crate::compiled::replay_production(&mut state, &mut applied_seq, events, mode);
+            return state;
+        }
     }
     for event in events {
         apply_payload_in_place(&mut state, event.timestamp, &event.payload);
@@ -25,10 +28,13 @@ fn genesis_t0(state: &GraphState) -> Option<i64> {
 
 fn replay_tail(mut state: GraphState, events: &[EventRecord]) -> GraphState {
     #[cfg(feature = "compiled-replay-experiment")]
-    if crate::compiled::active() {
-        let mut applied_seq = 0u64;
-        crate::compiled::replay_production(&mut state, &mut applied_seq, events);
-        return state;
+    {
+        let mode = crate::compiled::current_mode();
+        if mode != crate::compiled::Mode::Off {
+            let mut applied_seq = 0u64;
+            crate::compiled::replay_production(&mut state, &mut applied_seq, events, mode);
+            return state;
+        }
     }
     for event in events {
         apply_payload_in_place(&mut state, event.timestamp, &event.payload);
@@ -67,9 +73,12 @@ fn recover_snapshot(
 
 pub fn catch_up(state: &mut GraphState, applied_seq: &mut u64, events: &[EventRecord]) {
     #[cfg(feature = "compiled-replay-experiment")]
-    if crate::compiled::active() {
-        crate::compiled::replay_production(state, applied_seq, events);
-        return;
+    {
+        let mode = crate::compiled::current_mode();
+        if mode != crate::compiled::Mode::Off {
+            crate::compiled::replay_production(state, applied_seq, events, mode);
+            return;
+        }
     }
     for event in events {
         if event.id.0 > *applied_seq {

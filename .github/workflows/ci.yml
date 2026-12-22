@@ -43,10 +43,6 @@ jobs:
         run: FLYGRAPH_COMPILED_REPLAY=a cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment --test differential --test index_parity --test effective_time --test multiprocess
       - name: cargo test compiled replay b
         run: FLYGRAPH_COMPILED_REPLAY=b cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment --test differential --test index_parity --test effective_time --test multiprocess
-      - name: cargo test graph compiled replay a
-        run: FLYGRAPH_COMPILED_REPLAY=a cargo test --locked --test graph
-      - name: cargo test graph compiled replay b
-        run: FLYGRAPH_COMPILED_REPLAY=b cargo test --locked --test graph
       - name: cargo bench no-run
         run: cargo bench --workspace --locked --no-run
       - name: lean model
@@ -152,7 +148,3 @@ jobs:
         run: FLYGRAPH_COMPILED_REPLAY=a cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment --test differential --test index_parity --test effective_time --test multiprocess
       - name: cargo test compiled replay b
         run: FLYGRAPH_COMPILED_REPLAY=b cargo test -p flygraph-db-graph --locked --features compiled-replay-experiment --test differential --test index_parity --test effective_time --test multiprocess
-      - name: cargo test graph compiled replay a
-        run: FLYGRAPH_COMPILED_REPLAY=a cargo test --locked --test graph
-      - name: cargo test graph compiled replay b
-        run: FLYGRAPH_COMPILED_REPLAY=b cargo test --locked --test graph
