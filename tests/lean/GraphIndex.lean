@@ -18771,4 +18771,102 @@ theorem rebuild_claims_represent (s : RecState) (hreach : Reachable (toCore s)) 
   · intro nid
     exact rebuild_leasesByNode_eq s nid
 
+def rebuiltState (s : RecState) : RecState :=
+  { s with index := rebuildIndex s }
+
+theorem rebuiltState_toCore (s : RecState) : toCore (rebuiltState s) = toCore s :=
+  toCore_with_index s (rebuildIndex s)
+
+theorem rebuild_index_represents (s : RecState) (hreach : Reachable (toCore s)) :
+    IndexRepresents (rebuiltState s) := by
+  have h := rebuild_represents s hreach
+  have hto := rebuiltState_toCore s
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · change KindsRepresent (rebuildIndex s) (toCore (rebuiltState s))
+    rw [hto]
+    exact h.1
+  · change SlotsRepresentIndex (rebuildIndex s) (rebuiltState s)
+    have hn : (rebuiltState s).nodes = s.nodes := rfl
+    have he : (rebuiltState s).edges = s.edges := rfl
+    simpa [SlotsRepresentIndex, hn, he] using h.2.1
+  · change ChangesRepresent (rebuildIndex s) (toCore (rebuiltState s))
+    rw [hto]
+    exact h.2.2.1
+  · change SetsRepresent (rebuildIndex s) (toCore (rebuiltState s))
+    rw [hto]
+    exact h.2.2.2
+  · change ClaimsRepresent (rebuildIndex s) (rebuiltState s)
+    have hc : (rebuiltState s).claims = s.claims := rfl
+    have hclaims := rebuild_claims_represent s hreach
+    simpa [ClaimsRepresent, hc, hto] using hclaims
+  · change EdgesFromRepresent (rebuildIndex s) (rebuiltState s)
+    intro nid
+    have := rebuild_edgesFrom_represent s nid
+    simpa [EdgesFromRepresent, rebuiltState] using this
+  · change EdgesToRepresent (rebuildIndex s) (rebuiltState s)
+    intro nid
+    have := rebuild_edgesTo_represent s nid
+    simpa [EdgesToRepresent, rebuiltState] using this
+  · change ActiveNodesByIdRepresent (rebuildIndex s) (rebuiltState s)
+    intro nid
+    have := rebuild_activeNodesById_represent s nid
+    simpa [ActiveNodesByIdRepresent, rebuiltState] using this
+
+theorem rebuild_queries_eq_core (s : RecState) (hreach : Reachable (toCore s)) :
+    (∀ nid now, nodeHasActiveClaimQ (rebuiltState s) nid now =
+        (toCore (rebuiltState s)).nodeHasActiveClaim nid now) ∧
+      activeNodesQ (rebuiltState s) = (toCore (rebuiltState s)).activeNodes ∧
+        activeEdgesQ (rebuiltState s) = (toCore (rebuiltState s)).activeEdges ∧
+          (∀ nid, edgesFromQ (rebuiltState s) nid = (toCore (rebuiltState s)).edgesFrom nid) ∧
+            (∀ nid, edgesToQ (rebuiltState s) nid = (toCore (rebuiltState s)).edgesTo nid) := by
+  have hrep := rebuild_index_represents s hreach
+  have hreach' : Reachable (toCore (rebuiltState s)) := by
+    simpa [rebuiltState_toCore] using hreach
+  refine ⟨?_, activeNodesQ_eq_core _ hreach' hrep, activeEdgesQ_eq_core _ hreach' hrep, ?_, ?_⟩
+  · intro nid now
+    exact nodeHasActiveClaimQ_eq_core _ nid now hrep
+  · intro nid
+    exact edgesFromQ_eq_core _ hreach' hrep nid
+  · intro nid
+    exact edgesToQ_eq_core _ hreach' hrep nid
+
+inductive IndexedFrom (s0 : RecState) : List (Timestamp × WriteOp) → RecState → Prop where
+  | start : IndexedFrom s0 [] s0
+  | step (ops : List (Timestamp × WriteOp)) (s : RecState) (now : Timestamp) (op : WriteOp)
+      (eid : EventId) (g' : GraphState)
+      (hs : IndexedFrom s0 ops s)
+      (hstep : step (toCore s) now op = .ok (eid, g')) :
+      IndexedFrom s0 (ops ++ [(now, op)]) (applyChecked s (nextEventRec s now) op)
+
+theorem indexedFrom_represents (s0 : RecState) (ops : List (Timestamp × WriteOp))
+    (s : RecState)
+    (hrep0 : IndexRepresents s0) (hreach0 : Reachable (toCore s0))
+    (h : IndexedFrom s0 ops s) :
+    IndexRepresents s ∧ Reachable (toCore s) := by
+  induction h with
+  | start =>
+    exact ⟨hrep0, hreach0⟩
+  | step ops s now op eid g' hs hstep ih =>
+    have hpres := applyChecked_preserves s now op eid g' ih.2 ih.1 hstep
+    refine ⟨hpres.1, ?_⟩
+    have hreach' : Reachable g' := Reachable.step (toCore s) g' now op eid ih.2 hstep
+    simpa [hpres.2] using hreach'
+
+theorem indexedTrace_from_genesis (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    IndexedFrom (genesisIndexed t0) ops s := by
+  induction h with
+  | genesis =>
+    exact IndexedFrom.start
+  | step ops s now op eid g' hs hstep ih =>
+    exact IndexedFrom.step ops s now op eid g' ih hstep
+
+theorem rebuilt_from_represents (s : RecState) (hreach : Reachable (toCore s))
+    (ops : List (Timestamp × WriteOp)) (s' : RecState)
+    (h : IndexedFrom (rebuiltState s) ops s') :
+    IndexRepresents s' ∧ Reachable (toCore s') :=
+  indexedFrom_represents (rebuiltState s) ops s'
+    (rebuild_index_represents s hreach)
+    (by simpa [rebuiltState_toCore] using hreach) h
+
 end GraphIndexSpec
