@@ -14541,4 +14541,458 @@ theorem changesAt_push_node (g : GraphState) (row : NodeRow) (eid : EventId)
     have hnf := filter_event_cons_ne (fun r : NodeRow => r.eventId) row g.nodes eid hne
     simp [hid, hnf]
 
+theorem recordNode_normal_preserves (s : RecState) (now : Timestamp) (nid : NodeId)
+    (k : Kind) (val : Option String) (eventId : EventId) (g' : GraphState)
+    (hk : k ≠ kRetired)
+    (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s)
+    (hstep : step (toCore s) now (.recordNode nid k val) = .ok (eventId, g')) :
+    IndexRepresents (applyChecked s (nextEventRec s now) (.recordNode nid k val)) ∧
+      toCore (applyChecked s (nextEventRec s now) (.recordNode nid k val)) = g' := by
+  let ev := nextEventRec s now
+  let row := recordNodeRow ev nid k val
+  let s' := applyChecked s ev (.recordNode nid k val)
+  have hg := (recordNode_ok_iff (toCore s) g' now nid k val eventId).mp hstep
+  have hev : ev = nextEvent (toCore s) now := nextEventRec_eq s now
+  have hrowCore :
+      row =
+        { eventId := (toCore s).lastEventId + 1, nodeId := nid, kind := k, value := val } := by
+    simp [row, recordNodeRow, ev, nextEventRec, lastEventId_toCore]
+  have hcore : toCore s' = g' := by
+    have hs' := applyChecked_recordNode_eq s ev nid k val
+    simp [s', hs', hg.2.2.2.2.2.2, toCore, reverse_append_row, hev, row, recordNodeRow, ev,
+      nextEvent, hrowCore]
+  let nodes' := s.nodes ++ [row]
+  let idx0 := noteEvent s.index ev
+  let idx1 : GraphIndex :=
+    { idx0 with
+      nodeExists := setInsert idx0.nodeExists row.nodeId
+      nodeIdsOldest :=
+        if listContains idx0.nodeExists row.nodeId then idx0.nodeIdsOldest
+        else idx0.nodeIdsOldest ++ [row.nodeId]
+      nodeHistory := pushListMap idx0.nodeHistory row.nodeId s.nodes.length
+      carriedKinds :=
+        match mapLookup idx0.carriedKinds row.nodeId with
+        | none => mapInsert idx0.carriedKinds row.nodeId [row.kind]
+        | some ks => mapInsert idx0.carriedKinds row.nodeId (setInsert ks row.kind) }
+  have hget : listGet? nodes' s.nodes.length = some row := listGet?_append_last s.nodes row
+  have hkindB : (row.kind == kRetired) = false := by
+    simp [row, recordNodeRow, hk]
+  have hne := noteEvent_stable s.index ev
+  have hsets0 : SetsRepresent idx0 (toCore s) := by
+    rcases hrep.2.2.2.1 with ⟨a, b, c, d, e, f⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro n; simpa [idx0, noteEvent_nodeExists] using a n
+    · intro n; simpa [idx0, noteEvent_retiredNodes] using b n
+    · intro e; simpa [idx0, noteEvent_edgeExists] using c e
+    · intro e; simpa [idx0, noteEvent_retiredEdges] using d e
+    · intro cid; simpa [idx0, noteEvent_claimExists] using e cid
+    · intro cid; simpa [idx0, noteEvent_retiredClaims] using f cid
+  have hretB : listContains idx0.retiredNodes row.nodeId = false := by
+    have := hsets0.2.1 row.nodeId
+    have hretC : (toCore s).nodeRetired row.nodeId = false := by
+      simpa [row, recordNodeRow] using hg.2.2.1
+    simpa [this] using hretC
+  have hnote : noteNode idx0 nodes' s.edges s.claims s.nodes.length =
+      bumpActiveNode idx1 nodes' s.nodes.length := by
+    have := noteNode_normal_eq idx0 nodes' s.edges s.claims s.nodes.length row hget hkindB hretB
+    simpa [idx1] using this
+  have hretIn : nodeRetiredIn s.nodes row.nodeId = false := by
+    have := nodeRetiredIn_toCore s row.nodeId
+    have hretC : (toCore s).nodeRetired row.nodeId = false := by
+      simpa [row, recordNodeRow] using hg.2.2.1
+    simpa [this] using hretC
+  have hkeep : ∀ e ∈ s.edges, (e.srcNodeId = row.nodeId ∨ e.dstNodeId = row.nodeId) →
+      nodeActiveIn s.nodes row.nodeId = true := by
+    intro e he htouch
+    by_cases hact : nodeActiveIn s.nodes row.nodeId = true
+    · exact hact
+    · have hactF : nodeActiveIn s.nodes row.nodeId = false := by
+        cases hb : nodeActiveIn s.nodes row.nodeId
+        · rfl
+        · exact (hact hb).elim
+      have hexF : nodeExistsIn s.nodes row.nodeId = false := by
+        simp [nodeActiveIn, hretIn] at hactF
+        exact hactF
+      have hends := reachable_edge_nodes_exist (toCore s) hreach e (by
+        simpa [toCore] using List.mem_reverse.mpr he)
+      have hexC : (toCore s).nodeExists row.nodeId = true := by
+        rcases htouch with hs | hd
+        · simpa [hs] using hends.1
+        · simpa [hd] using hends.2
+      have : nodeExistsIn s.nodes row.nodeId = true := by
+        simpa [nodeExistsIn_toCore] using hexC
+      simp [hexF] at this
+  have hrowsN : activeNodeRows nodes' =
+      (activeNodeRows s.nodes).filter (nodeKeyPred s.nodes row.nodeId row.kind) ++
+        [s.nodes.length] := by
+    have := activeNodeRows_append_normal s.nodes row hkindB hretIn
+    have hcongr :
+        (activeNodeRows s.nodes).filter (fun off =>
+            match listGet? s.nodes off with
+            | some r => !(r.nodeId == row.nodeId && r.kind == row.kind)
+            | none => false) =
+          (activeNodeRows s.nodes).filter (nodeKeyPred s.nodes row.nodeId row.kind) := by
+      apply List.filter_congr
+      intro off _
+      rfl
+    simp [nodes']
+    rw [this, hcongr]
+  have hrowsE : activeEdgeRows nodes' s.edges = activeEdgeRows s.nodes s.edges :=
+    activeEdgeRows_append_node_normal s.nodes s.edges row hkindB hretIn hkeep
+  have hslots0 :
+      RepresentsSlots idx0.activeNodes (nodeSlotKey nodes') (activeNodeRows s.nodes) := by
+    have hold := hrep.2.1.1
+    have happ := represents_node_append s.index.activeNodes s.nodes row hold
+    simpa [idx0, hne.2.2.2.1, nodes'] using happ
+  have hslots1 :
+      RepresentsSlots idx1.activeNodes (nodeSlotKey nodes') (activeNodeRows s.nodes) := by
+    simpa [idx1] using hslots0
+  have hbumpSlots :=
+    bumpActiveNode_slots idx1 nodes' s.nodes.length (activeNodeRows s.nodes) row hslots1 hget
+  have hpredEq :
+      (activeNodeRows s.nodes).filter
+          (fun r => nodeSlotKey nodes' r != some (row.nodeId, row.kind)) =
+        (activeNodeRows s.nodes).filter (nodeKeyPred s.nodes row.nodeId row.kind) := by
+    apply List.filter_congr
+    intro off hoff
+    have hlt := activeNodeRows_lt s.nodes off hoff
+    have ⟨r0, hget0⟩ := activeNodeRows_get s.nodes off hoff
+    have hget' : listGet? nodes' off = some r0 := by
+      simpa [nodes', listGet?_append_lt s.nodes row off hlt] using hget0
+    have h1 := nodeSlotKey_ne_pred nodes' row.nodeId row.kind off ⟨r0, hget'⟩
+    have h2 : nodeKeyPred nodes' row.nodeId row.kind off =
+        nodeKeyPred s.nodes row.nodeId row.kind off := by
+      simp [nodeKeyPred, hget', hget0]
+    simpa [h2] using h1
+  let sNote : RecState :=
+    { s with
+      events := s.events ++ [ev]
+      nodes := nodes'
+      index := noteNode idx0 nodes' s.edges s.claims s.nodes.length }
+  have hs' : s' = { sNote with index := sealChanges sNote } := by
+    have := applyChecked_recordNode_eq s ev nid k val
+    simp [s', sNote, nodes', idx0, row, this]
+  have hb := bumpActiveNode_stable idx1 nodes' s.nodes.length
+  have hkinds : KindsRepresent s'.index (toCore s') := by
+    have hto : (toCore s').vocab = (toCore s).vocab := by
+      simp [hcore, hg.2.2.2.2.2.2]
+    have hkd : s'.index.kinds = s.index.kinds := by
+      rw [hs']
+      simp [sealChanges_kinds_eq]
+      change sNote.index.kinds = s.index.kinds
+      simp [sNote, hnote]
+      rw [hb.1]
+      simp [idx1, idx0, noteEvent_kinds]
+    intro kk
+    have hold := hrep.1 kk
+    have hex : (toCore s').kindExists kk = (toCore s).kindExists kk := by
+      simp [GraphState.kindExists, hto]
+    have hret : (toCore s').kindRetired kk = (toCore s).kindRetired kk := by
+      simp [GraphState.kindRetired, hto]
+    simp [hkd, hex, hret, hold]
+  have hslots : SlotsRepresentIndex s'.index s' := by
+    have hnodes : s'.nodes = nodes' := by
+      simp [hs', sNote]
+    have hedges : s'.edges = s.edges := by
+      simp [hs', sNote]
+    refine ⟨?_, ?_⟩
+    · have hact : s'.index.activeNodes =
+          (bumpActiveNode idx1 nodes' s.nodes.length).activeNodes := by
+        rw [hs']
+        simp [sealChanges_activeNodes, sNote, hnote]
+      rw [hact, hnodes, hrowsN]
+      simpa [hpredEq] using hbumpSlots
+    · have hold := hrep.2.1.2
+      have hact : s'.index.activeEdges = s.index.activeEdges := by
+        rw [hs']
+        simp [sealChanges_activeEdges]
+        change sNote.index.activeEdges = s.index.activeEdges
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_field_activeEdges]
+      simpa [hnodes, hedges, hrowsE, hact] using hold
+  have hsets : SetsRepresent s'.index (toCore s') := by
+    have hnodesC : (toCore s').nodes = row :: (toCore s).nodes := by
+      simp [hcore, hg.2.2.2.2.2.2, hrowCore]
+    have hedgesC : (toCore s').edges = (toCore s).edges := by
+      simp [hcore, hg.2.2.2.2.2.2]
+    have hclaimsC : (toCore s').claims = (toCore s).claims := by
+      simp [hcore, hg.2.2.2.2.2.2]
+    have hold := hrep.2.2.2.1
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro n
+      have hx : (toCore s').nodeExists n = (row.nodeId == n || (toCore s).nodeExists n) := by
+        simp [GraphState.nodeExists, hnodesC, List.any_cons]
+      have hf : s'.index.nodeExists = setInsert s.index.nodeExists row.nodeId := by
+        rw [hs']
+        simp [sealChanges_nodeExists]
+        change sNote.index.nodeExists = setInsert s.index.nodeExists row.nodeId
+        simp [sNote, hnote]
+        rw [hb.2.1]
+        simp [idx1, idx0, noteEvent_nodeExists]
+      have hset := setInsert_contains s.index.nodeExists row.nodeId n
+      rw [hf, hx, hset, hold.1 n]
+      exact Bool.or_comm _ _
+    · intro n
+      have hx : (toCore s').nodeRetired n = (toCore s).nodeRetired n := by
+        have hk' : row.kind ≠ kRetired := by
+          simp [row, recordNodeRow, hk]
+        simp [GraphState.nodeRetired, hnodesC, hk']
+      have hf : s'.index.retiredNodes = s.index.retiredNodes := by
+        rw [hs']
+        simp [sealChanges_retiredNodes]
+        change sNote.index.retiredNodes = s.index.retiredNodes
+        simp [sNote, hnote]
+        rw [hb.2.2.1]
+        simp [idx1, idx0, noteEvent_retiredNodes]
+      rw [hf, hx]
+      exact hold.2.1 n
+    · intro e
+      have hx : (toCore s').edgeExists e = (toCore s).edgeExists e := by
+        simp [GraphState.edgeExists, hedgesC]
+      have hf : s'.index.edgeExists = s.index.edgeExists := by
+        rw [hs']
+        simp [sealChanges_edgeExists]
+        change sNote.index.edgeExists = s.index.edgeExists
+        simp [sNote, hnote]
+        rw [hb.2.2.2.1]
+        simp [idx1, idx0, noteEvent_edgeExists]
+      rw [hf, hx]
+      exact hold.2.2.1 e
+    · intro e
+      have hx : (toCore s').edgeRetired e = (toCore s).edgeRetired e := by
+        simp [GraphState.edgeRetired, hedgesC]
+      have hf : s'.index.retiredEdges = s.index.retiredEdges := by
+        rw [hs']
+        simp [sealChanges_retiredEdges]
+        change sNote.index.retiredEdges = s.index.retiredEdges
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_retiredEdges]
+      rw [hf, hx]
+      exact hold.2.2.2.1 e
+    · intro cid
+      have hx : (toCore s').claimExists cid = (toCore s).claimExists cid := by
+        simp [GraphState.claimExists, hclaimsC]
+      have hf : s'.index.claimExists = s.index.claimExists := by
+        rw [hs']
+        simp [sealChanges_claimExists]
+        change sNote.index.claimExists = s.index.claimExists
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimExists]
+      rw [hf, hx]
+      exact hold.2.2.2.2.1 cid
+    · intro cid
+      have hx : (toCore s').claimRetired cid = (toCore s).claimRetired cid := by
+        simp [GraphState.claimRetired, hclaimsC]
+      have hf : s'.index.retiredClaims = s.index.retiredClaims := by
+        rw [hs']
+        simp [sealChanges_retiredClaims]
+        change sNote.index.retiredClaims = s.index.retiredClaims
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_retiredClaims]
+      rw [hf, hx]
+      exact hold.2.2.2.2.2 cid
+  have hclaims : ClaimsRepresent s'.index s' := by
+    have hnr : (toCore s').nodeRetired = (toCore s).nodeRetired := by
+      funext n
+      simp [hcore, hg.2.2.2.2.2.2, GraphState.nodeRetired, hk]
+    have hcl : s'.claims = s.claims := by
+      simp [hs', sNote]
+    rcases hrep.2.2.2.2.1 with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro cid
+      have hf : s'.index.claimExists = s.index.claimExists := by
+        rw [hs']
+        simp [sealChanges_claimExists]
+        change sNote.index.claimExists = s.index.claimExists
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimExists]
+      have hx : (toCore s').claimExists cid = (toCore s).claimExists cid := by
+        simp [hcore, hg.2.2.2.2.2.2, GraphState.claimExists]
+      rw [hf, hx]
+      exact h1 cid
+    · intro cid
+      have hf : s'.index.retiredClaims = s.index.retiredClaims := by
+        rw [hs']
+        simp [sealChanges_retiredClaims]
+        change sNote.index.retiredClaims = s.index.retiredClaims
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_retiredClaims]
+      have hx : (toCore s').claimRetired cid = (toCore s).claimRetired cid := by
+        simp [hcore, hg.2.2.2.2.2.2, GraphState.claimRetired]
+      rw [hf, hx]
+      exact h2 cid
+    · intro cid
+      have hf : s'.index.claimLease = s.index.claimLease := by
+        rw [hs']
+        simp [sealChanges_claimLease]
+        change sNote.index.claimLease = s.index.claimLease
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimLease]
+      have hx : (toCore s').claimLease cid = (toCore s).claimLease cid := by
+        simp [hcore, hg.2.2.2.2.2.2, GraphState.claimLease]
+      have hrowEq : claimLeaseRow s'.claims s'.index cid = claimLeaseRow s.claims s.index cid := by
+        simp [claimLeaseRow, hf, hcl]
+      rw [hrowEq, hx]
+      exact h3 cid
+    · intro n
+      have hf : s'.index.claimHistory = s.index.claimHistory := by
+        rw [hs']
+        simp [sealChanges_claimHistory]
+        change sNote.index.claimHistory = s.index.claimHistory
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimHistory]
+      have hx : claimHistoryOffsets s'.claims n = claimHistoryOffsets s.claims n := by
+        simp [hcl]
+      rw [hf, hx]
+      exact h4 n
+    · have hf : s'.index.liveLeases = s.index.liveLeases := by
+        rw [hs']
+        simp [sealChanges_liveLeases]
+        change sNote.index.liveLeases = s.index.liveLeases
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_liveLeases]
+      simpa [LeasesCanonical, hf, hcl, hnr] using h5
+    · intro cid i hlook
+      have hf : s'.index.claimLease = s.index.claimLease := by
+        rw [hs']
+        simp [sealChanges_claimLease]
+        change sNote.index.claimLease = s.index.claimLease
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimLease]
+      have : mapLookup s.index.claimLease cid = some i := by
+        simpa [hf] using hlook
+      simpa [hcl] using h6 cid i this
+    · intro n
+      have hf : s'.index.leasesByNode = s.index.leasesByNode := by
+        rw [hs']
+        simp [sealChanges_leasesByNode]
+        change sNote.index.leasesByNode = s.index.leasesByNode
+        simp [sNote, hnote]
+        rw [hb.2.2.2.2.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_leasesByNode]
+      have hx : leaseNodeRows s'.claims (toCore s').nodeRetired n =
+          leaseNodeRows s.claims (toCore s).nodeRetired n := by
+        simp [hcl, hnr]
+      rw [hf, hx]
+      exact h7 n
+  have hfrom : EdgesFromRepresent s'.index s' := by
+    intro n
+    have hold := hrep.2.2.2.2.2.1 n
+    have hf : s'.index.edgesFrom = s.index.edgesFrom := by
+      rw [hs']
+      simp [sealChanges_edgesFrom]
+      change sNote.index.edgesFrom = s.index.edgesFrom
+      simp [sNote, hnote]
+      rw [hb.2.2.2.2.2.2.1]
+      simp [idx1, idx0, noteEvent_edgesFrom]
+    have hnodes : s'.nodes = nodes' := by simp [hs', sNote]
+    have hedges : s'.edges = s.edges := by simp [hs', sNote]
+    have hrows : edgeFromRows nodes' s.edges n = edgeFromRows s.nodes s.edges n := by
+      simp [edgeFromRows, hrowsE]
+    simpa [hf, hnodes, hedges, hrows] using hold
+  have hto : EdgesToRepresent s'.index s' := by
+    intro n
+    have hold := hrep.2.2.2.2.2.2 n
+    have hf : s'.index.edgesTo = s.index.edgesTo := by
+      rw [hs']
+      simp [sealChanges_edgesTo]
+      change sNote.index.edgesTo = s.index.edgesTo
+      simp [sNote, hnote]
+      rw [hb.2.2.2.2.2.2.2.1]
+      simp [idx1, idx0, noteEvent_edgesTo]
+    have hnodes : s'.nodes = nodes' := by simp [hs', sNote]
+    have hedges : s'.edges = s.edges := by simp [hs', sNote]
+    have hrows : edgeToRows nodes' s.edges n = edgeToRows s.nodes s.edges n := by
+      simp [edgeToRows, hrowsE]
+    simpa [hf, hnodes, hedges, hrows] using hold
+  have hchanges : ChangesRepresent s'.index (toCore s') := by
+    intro eid'
+    have hlast : sNote.events.getLast? = some ev := by
+      simp [sNote, List.getLast?_concat]
+    have hidEv : ev.eventId = (toCore s).lastEventId + 1 := by
+      simp [ev, nextEventRec, lastEventId_toCore]
+    have holdN : ∀ r ∈ s.nodes, r.eventId ≠ ev.eventId := by
+      intro r hr
+      rw [hidEv]
+      exact old_rows_event_ne (fun r : NodeRow => r.eventId) s.nodes (toCore s).lastEventId
+        (reachable_node_event_le s hreach) r hr
+    have hnewN : ∀ r ∈ [row], r.eventId = ev.eventId := by
+      intro r hr
+      simp at hr
+      simp [hr, row, recordNodeRow]
+    by_cases hid : eid' = ev.eventId
+    · have hsealEq :=
+        sealChanges_eq_core sNote ev hlast s.vocab [] s.nodes [row] s.edges [] s.claims []
+          (by simp [sNote]) (by simp [sNote, nodes']) (by simp [sNote]) (by simp [sNote])
+          (by
+            intro r hr
+            rw [hidEv]
+            exact old_rows_event_ne (fun r : VocabRow => r.eventId) s.vocab (toCore s).lastEventId
+              (reachable_vocab_event_le s hreach) r hr)
+          (by intro r hr; cases hr)
+          (by intro r hr; cases hr)
+          holdN hnewN
+          (by
+            intro r hr
+            rw [hidEv]
+            exact old_rows_event_ne (fun r : EdgeRow => r.eventId) s.edges (toCore s).lastEventId
+              (reachable_edge_event_le s hreach) r hr)
+          (by intro r hr; cases hr)
+          (by
+            intro r hr
+            rw [hidEv]
+            exact old_rows_event_ne (fun r : ClaimRow => r.eventId) s.claims (toCore s).lastEventId
+              (reachable_claim_event_le s hreach) r hr)
+          (by intro r hr; cases hr)
+      have hsidx : s'.index = sealChanges sNote := by
+        simp [hs']
+      rw [hsidx, hid]
+      have hch : (toCore s').changesAt ev.eventId = (toCore sNote).changesAt ev.eventId := by
+        simp [hs', toCore]
+      rw [hch]
+      simp [hsealEq]
+    · have hnoteCh : (noteNode idx0 nodes' s.edges s.claims s.nodes.length).changesAt =
+          idx0.changesAt := by
+        simp [hnote, hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2, idx1]
+      have holdLook : mapLookup s'.index.changesAt eid' = mapLookup s.index.changesAt eid' := by
+        have h3 : mapLookup (sealChanges sNote).changesAt eid' = mapLookup sNote.index.changesAt eid' :=
+          sealChanges_changes_other sNote ev eid' hlast hid
+        have h1 := noteEvent_changes_other s.index ev eid' hid
+        simp [hs', sNote, h3, hnoteCh, idx0, h1]
+      have holdRep := hrep.2.2.1 eid'
+      have hbound := old_core_event_ne s hreach
+      have hrowId : row.eventId = (toCore s).lastEventId + 1 := by
+        simp [row, recordNodeRow, hidEv]
+      have hframe :=
+        changesAt_push_node (toCore s) row eid' hrowId hbound.1 hbound.2.1 hbound.2.2.1 hbound.2.2.2
+      have hneId : eid' ≠ (toCore s).lastEventId + 1 := by
+        intro heq
+        exact hid (by simp [hidEv, heq])
+      have hcoreCh : (toCore s').changesAt eid' = (toCore s).changesAt eid' := by
+        have hf := hframe
+        simp [hneId] at hf
+        have : toCore s' =
+            { toCore s with events := ev :: (toCore s).events, nodes := row :: (toCore s).nodes } := by
+          have hs'' := applyChecked_recordNode_eq s ev nid k val
+          simp [s', hs'', toCore, reverse_append_row, row]
+        have hch :
+            ({ toCore s with events := ev :: (toCore s).events, nodes := row :: (toCore s).nodes }).changesAt
+                eid' =
+              ({ toCore s with nodes := row :: (toCore s).nodes }).changesAt eid' := by
+          simp [GraphState.changesAt]
+        simp [this, hch, hf]
+      simp [holdLook, holdRep, hcoreCh]
+  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims, hfrom, hto⟩, hcore⟩
+
 end GraphIndexSpec
