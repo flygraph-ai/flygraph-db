@@ -14434,4 +14434,111 @@ theorem liveLeaseRows_nodeRetired_eq (claims : List ClaimRow) (nr nr' : NodeId �
   | some row =>
     simp [leaseRowLive, hg, h row.nodeId]
 
+def recordNodeRow (ev : EventRow) (nid : NodeId) (k : Kind) (val : Option String) : NodeRow :=
+  { eventId := ev.eventId, nodeId := nid, kind := k, value := val }
+
+theorem applyChecked_recordNode_eq (s : RecState) (ev : EventRow) (nid : NodeId) (k : Kind)
+    (val : Option String) :
+    applyChecked s ev (.recordNode nid k val) =
+      { s with
+        events := s.events ++ [ev]
+        nodes := s.nodes ++ [recordNodeRow ev nid k val]
+        index :=
+          sealChanges
+            { s with
+              events := s.events ++ [ev]
+              nodes := s.nodes ++ [recordNodeRow ev nid k val]
+              index :=
+                noteNode (noteEvent s.index ev)
+                  (s.nodes ++ [recordNodeRow ev nid k val]) s.edges s.claims s.nodes.length } } := by
+  unfold applyChecked recordNodeRow
+  simp
+
+theorem bumpActiveNode_stable (idx : GraphIndex) (nodes : List NodeRow) (i : Nat) :
+    (bumpActiveNode idx nodes i).kinds = idx.kinds ∧
+      (bumpActiveNode idx nodes i).nodeExists = idx.nodeExists ∧
+        (bumpActiveNode idx nodes i).retiredNodes = idx.retiredNodes ∧
+          (bumpActiveNode idx nodes i).edgeExists = idx.edgeExists ∧
+            (bumpActiveNode idx nodes i).retiredEdges = idx.retiredEdges ∧
+              (bumpActiveNode idx nodes i).activeEdges = idx.activeEdges ∧
+                (bumpActiveNode idx nodes i).edgesFrom = idx.edgesFrom ∧
+                  (bumpActiveNode idx nodes i).edgesTo = idx.edgesTo ∧
+                    (bumpActiveNode idx nodes i).claimExists = idx.claimExists ∧
+                      (bumpActiveNode idx nodes i).retiredClaims = idx.retiredClaims ∧
+                        (bumpActiveNode idx nodes i).claimLease = idx.claimLease ∧
+                          (bumpActiveNode idx nodes i).claimHistory = idx.claimHistory ∧
+                            (bumpActiveNode idx nodes i).liveLeases = idx.liveLeases ∧
+                              (bumpActiveNode idx nodes i).leasesByNode = idx.leasesByNode ∧
+                                (bumpActiveNode idx nodes i).changesAt = idx.changesAt := by
+  unfold bumpActiveNode
+  cases h : listGet? nodes i with
+  | none =>
+    simp [h]
+  | some row =>
+    simp [h]
+
+theorem noteNode_normal_eq (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (claims : List ClaimRow) (i : Nat) (row : NodeRow)
+    (hget : listGet? nodes i = some row)
+    (hkind : (row.kind == kRetired) = false)
+    (hret : listContains idx.retiredNodes row.nodeId = false) :
+    noteNode idx nodes edges claims i =
+      bumpActiveNode
+        { idx with
+          nodeExists := setInsert idx.nodeExists row.nodeId
+          nodeIdsOldest :=
+            if listContains idx.nodeExists row.nodeId then idx.nodeIdsOldest
+            else idx.nodeIdsOldest ++ [row.nodeId]
+          nodeHistory := pushListMap idx.nodeHistory row.nodeId i
+          carriedKinds :=
+            match mapLookup idx.carriedKinds row.nodeId with
+            | none => mapInsert idx.carriedKinds row.nodeId [row.kind]
+            | some ks => mapInsert idx.carriedKinds row.nodeId (setInsert ks row.kind) }
+        nodes i := by
+  have hret' :
+      listContains
+          ({ idx with
+            nodeExists := setInsert idx.nodeExists row.nodeId
+            nodeIdsOldest :=
+              if listContains idx.nodeExists row.nodeId then idx.nodeIdsOldest
+              else idx.nodeIdsOldest ++ [row.nodeId]
+            nodeHistory := pushListMap idx.nodeHistory row.nodeId i
+            carriedKinds :=
+              match mapLookup idx.carriedKinds row.nodeId with
+              | none => mapInsert idx.carriedKinds row.nodeId [row.kind]
+              | some ks => mapInsert idx.carriedKinds row.nodeId (setInsert ks row.kind) }).retiredNodes
+          row.nodeId = false := by
+    simpa using hret
+  have hk : row.kind ≠ kRetired := by
+    intro heq
+    simp [heq] at hkind
+  unfold noteNode
+  simp [hget, hk, hret']
+
+theorem changesAt_push_node (g : GraphState) (row : NodeRow) (eid : EventId)
+    (hrow : row.eventId = g.lastEventId + 1)
+    (hv : ∀ r ∈ g.vocab, r.eventId ≠ g.lastEventId + 1)
+    (hn : ∀ r ∈ g.nodes, r.eventId ≠ g.lastEventId + 1)
+    (he : ∀ r ∈ g.edges, r.eventId ≠ g.lastEventId + 1)
+    (hc : ∀ r ∈ g.claims, r.eventId ≠ g.lastEventId + 1) :
+    ({ g with nodes := row :: g.nodes }).changesAt eid =
+      if eid = g.lastEventId + 1 then [Change.node row] else g.changesAt eid := by
+  unfold GraphState.changesAt
+  by_cases hid : eid = g.lastEventId + 1
+  · subst hid
+    have hvf : g.vocab.filter (fun r => r.eventId == g.lastEventId + 1) = [] :=
+      filter_event_none _ _ _ hv
+    have hnf := filter_event_cons_eq (fun r : NodeRow => r.eventId) row g.nodes
+      (g.lastEventId + 1) hrow hn
+    have hef : g.edges.filter (fun r => r.eventId == g.lastEventId + 1) = [] :=
+      filter_event_none _ _ _ he
+    have hcf : g.claims.filter (fun r => r.eventId == g.lastEventId + 1) = [] :=
+      filter_event_none _ _ _ hc
+    simp [hvf, hnf, hef, hcf]
+  · have hne : row.eventId ≠ eid := by
+      intro heq
+      exact hid (heq.symm.trans hrow)
+    have hnf := filter_event_cons_ne (fun r : NodeRow => r.eventId) row g.nodes eid hne
+    simp [hid, hnf]
+
 end GraphIndexSpec
