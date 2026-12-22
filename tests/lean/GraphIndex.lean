@@ -11683,6 +11683,1118 @@ theorem bumpActiveEdge_to (idx : GraphIndex) (edges : List EdgeRow) (i : Nat)
     have hbeq : (row.dstNodeId == nid) = false := beq_false_of_ne hs
     simp [bumpActiveEdge, hget, hpush, hbeq]
 
+theorem expected_valid_get (edges : List EdgeRow) (expected : List Nat) (off : Nat)
+    (hvalid : ∀ r ∈ expected, r < edges.length) (hoff : off ∈ expected) :
+    ∃ row, listGet? edges off = some row := by
+  have hlt := hvalid off hoff
+  exact ⟨edges[off], List.getElem?_eq_getElem hlt⟩
+
+theorem findKeyOffset_none_of_forall [BEq K] [LawfulBEq K] (keyOf : Nat → Option K)
+    (xs : List Nat) (k : K) (h : ∀ r ∈ xs, keyOf r ≠ some k) :
+    findKeyOffset keyOf xs k = none :=
+  findKeyOffset_none_of_absent keyOf xs k h
+
+theorem dropActiveEdge_slots_of (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (expected : List Nat)
+    (hrep : RepresentsSlots idx.activeEdges (edgeSlotKey edges) expected)
+    (hvalid : ∀ r ∈ expected, r < edges.length) :
+    RepresentsSlots (dropActiveEdge idx edges eid).activeEdges (edgeSlotKey edges)
+      (expected.filter (edgeIdPred edges eid)) := by
+  cases h : idx.activeEdges.offset eid with
+  | none =>
+    have hdrop := dropActiveEdge_absent idx edges eid h
+    have hsame : expected.filter (edgeIdPred edges eid) = expected := by
+      apply List.filter_eq_self.mpr
+      intro off hoff
+      have ⟨row, hget⟩ := expected_valid_get edges expected off hvalid hoff
+      by_cases hid : row.edgeId = eid
+      · have hkey : edgeSlotKey edges off = some eid := by
+          simp [edgeSlotKey, hget, hid]
+        have hoffEq :=
+          represents_key_unique idx.activeEdges (edgeSlotKey edges) expected hrep off eid hoff hkey
+        simp [h] at hoffEq
+      · have hne : (row.edgeId != eid) = true := by
+          simp [hid]
+        simp [edgeIdPred, hget, hne]
+    simpa [hdrop, hsame] using hrep
+  | some off =>
+    have hret := represents_retire_filter idx.activeEdges (edgeSlotKey edges) expected eid hrep
+    have hoffMem : off ∈ expected := by
+      have hfind : findKeyOffset (edgeSlotKey edges) expected eid = some off := by
+        simpa [hrep.lookup] using h
+      exact (findKeyOffset_mem (edgeSlotKey edges) expected eid off hfind).1
+    have hlt : off < edges.length := hvalid off hoffMem
+    have hrow : listGet? edges off = some edges[off] := List.getElem?_eq_getElem hlt
+    have hdrop :
+        (dropActiveEdge idx edges eid).activeEdges =
+          (idx.activeEdges.tombstone eid).compact (edgeSlotKey edges) := by
+      simp [dropActiveEdge, h, hrow]
+    have hfilter :
+        expected.filter (fun r => edgeSlotKey edges r != some eid) =
+          expected.filter (edgeIdPred edges eid) := by
+      apply List.filter_congr
+      intro r hr
+      have ⟨row, hget⟩ := expected_valid_get edges expected r hvalid hr
+      have hopt : (some row.edgeId != some eid) = (row.edgeId != eid) := by
+        cases h1 : row.edgeId == eid
+        · have h2 : (some row.edgeId == some eid) = false := by
+            simp [h1]
+          simp [bne, h1, h2]
+        · have heq : row.edgeId = eid := beq_iff_eq.mp h1
+          simp [bne, heq]
+      simpa [edgeSlotKey, edgeIdPred, hget] using hopt
+    simpa [hdrop, hfilter] using hret
+
+theorem expected_from_mem (edges : List EdgeRow) (expected : List Nat) (nid : NodeId) (off : Nat)
+    (h : off ∈ expected.filter fun r =>
+      match listGet? edges r with
+      | some row => row.srcNodeId == nid
+      | none => false) :
+    off ∈ expected ∧ ∃ row, listGet? edges off = some row ∧ row.srcNodeId = nid := by
+  have hf := List.mem_filter.mp h
+  cases hg : listGet? edges off with
+  | none =>
+    simp [hg] at hf
+  | some row =>
+    simp [hg] at hf
+    exact ⟨hf.1, row, by simp [listGet?], hf.2⟩
+
+theorem expected_to_mem (edges : List EdgeRow) (expected : List Nat) (nid : NodeId) (off : Nat)
+    (h : off ∈ expected.filter fun r =>
+      match listGet? edges r with
+      | some row => row.dstNodeId == nid
+      | none => false) :
+    off ∈ expected ∧ ∃ row, listGet? edges off = some row ∧ row.dstNodeId = nid := by
+  have hf := List.mem_filter.mp h
+  cases hg : listGet? edges off with
+  | none =>
+    simp [hg] at hf
+  | some row =>
+    simp [hg] at hf
+    exact ⟨hf.1, row, by simp [listGet?], hf.2⟩
+
+def expectedFrom (edges : List EdgeRow) (expected : List Nat) (nid : NodeId) : List Nat :=
+  expected.filter fun off =>
+    match listGet? edges off with
+    | some row => row.srcNodeId == nid
+    | none => false
+
+def expectedTo (edges : List EdgeRow) (expected : List Nat) (nid : NodeId) : List Nat :=
+  expected.filter fun off =>
+    match listGet? edges off with
+    | some row => row.dstNodeId == nid
+    | none => false
+
+theorem dropActiveEdge_from_of (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (expected : List Nat) (nid : NodeId)
+    (hrep : RepresentsSlots idx.activeEdges (edgeSlotKey edges) expected)
+    (hvalid : ∀ r ∈ expected, r < edges.length)
+    (hfrom : ∀ n, (mapLookup idx.edgesFrom n).getD [] = expectedFrom edges expected n)
+    (himm : ∀ e1 ∈ edges, ∀ e2 ∈ edges, e1.edgeId = e2.edgeId →
+      e1.srcNodeId = e2.srcNodeId ∧ e1.dstNodeId = e2.dstNodeId) :
+    (mapLookup (dropActiveEdge idx edges eid).edgesFrom nid).getD [] =
+      ((mapLookup idx.edgesFrom nid).getD []).filter (retainEdgeId edges eid) := by
+  cases h : idx.activeEdges.offset eid with
+  | none =>
+    have hdrop := dropActiveEdge_absent idx edges eid h
+    rw [hdrop]
+    symm
+    apply List.filter_eq_self.mpr
+    intro off hoff
+    have hlist : off ∈ expectedFrom edges expected nid := by
+      simpa [hfrom nid] using hoff
+    have ⟨hmem, row, hget, _⟩ := expected_from_mem edges expected nid off hlist
+    by_cases hid : row.edgeId = eid
+    · have hkey : edgeSlotKey edges off = some eid := by
+        simp [edgeSlotKey, hget, hid]
+      have := represents_key_unique idx.activeEdges (edgeSlotKey edges) expected hrep off eid hmem hkey
+      simp [h] at this
+    · simp [retainEdgeId, hget, hid]
+  | some dropped =>
+    have hoffMem : dropped ∈ expected := by
+      have hfind : findKeyOffset (edgeSlotKey edges) expected eid = some dropped := by
+        simpa [hrep.lookup] using h
+      exact (findKeyOffset_mem (edgeSlotKey edges) expected eid dropped hfind).1
+    have hlt : dropped < edges.length := hvalid dropped hoffMem
+    have hrow : listGet? edges dropped = some edges[dropped] := List.getElem?_eq_getElem hlt
+    have hid : (edges[dropped]).edgeId = eid := by
+      have := (findKeyOffset_mem (edgeSlotKey edges) expected eid dropped
+        (by simpa [hrep.lookup] using h)).2
+      simpa [edgeSlotKey, hrow] using this
+    by_cases hsrc : nid = (edges[dropped]).srcNodeId
+    · cases hlook : mapLookup idx.edgesFrom nid with
+      | none =>
+        have hlookSrc : mapLookup idx.edgesFrom (edges[dropped]).srcNodeId = none := by
+          simpa [hsrc] using hlook
+        have hfromDrop : (dropActiveEdge idx edges eid).edgesFrom = idx.edgesFrom := by
+          simp [dropActiveEdge, h, hrow, hlookSrc]
+        have hnone :
+            ((mapLookup idx.edgesFrom nid).getD []).filter (retainEdgeId edges eid) = [] := by
+          simp [hlook]
+        simp [hfromDrop, hlook, hnone]
+      | some xs =>
+        have hlookSrc : mapLookup idx.edgesFrom (edges[dropped]).srcNodeId = some xs := by
+          simpa [hsrc] using hlook
+        have hfromDrop :
+            mapLookup (dropActiveEdge idx edges eid).edgesFrom nid =
+              some (xs.filter (retainEdgeId edges eid)) := by
+          simp [dropActiveEdge, h, hrow, hlookSrc, hsrc, mapLookup_insert_eq]
+        simp [hfromDrop, hlook]
+    · cases hlook : mapLookup idx.edgesFrom nid with
+      | none =>
+        have hsrcNe : (edges[dropped]).srcNodeId ≠ nid := fun heq => hsrc heq.symm
+        have hfromDrop :
+            mapLookup (dropActiveEdge idx edges eid).edgesFrom nid = none := by
+          cases hsrcLook : mapLookup idx.edgesFrom (edges[dropped]).srcNodeId with
+          | none =>
+            simp [dropActiveEdge, h, hrow, hsrcLook, hlook]
+          | some ys =>
+            simp [dropActiveEdge, h, hrow, hsrcLook]
+            rw [mapLookup_insert_ne _ _ _ _ (Ne.symm hsrcNe), hlook]
+        simp [hfromDrop, hlook]
+      | some xs =>
+        have hsrcNe : (edges[dropped]).srcNodeId ≠ nid := fun heq => hsrc heq.symm
+        have hfromDrop :
+            mapLookup (dropActiveEdge idx edges eid).edgesFrom nid = some xs := by
+          cases hsrcLook : mapLookup idx.edgesFrom (edges[dropped]).srcNodeId with
+          | none =>
+            simp [dropActiveEdge, h, hrow, hsrcLook, hlook]
+          | some ys =>
+            simp [dropActiveEdge, h, hrow, hsrcLook]
+            rw [mapLookup_insert_ne _ _ _ _ (Ne.symm hsrcNe), hlook]
+        have hkeep : xs.filter (retainEdgeId edges eid) = xs := by
+          apply List.filter_eq_self.mpr
+          intro off hoff
+          have hlist : off ∈ expectedFrom edges expected nid := by
+            have : off ∈ (mapLookup idx.edgesFrom nid).getD [] := by
+              simpa [hlook] using hoff
+            simpa [hfrom nid] using this
+          have ⟨_, r, hg, hsrcR⟩ := expected_from_mem edges expected nid off hlist
+          by_cases he : r.edgeId = eid
+          · have hends :=
+              endpoints_eq_of_same_edge edges himm off dropped r edges[dropped] hg hrow
+                (by simp [he, hid])
+            exact (hsrc (hsrcR.symm.trans hends.1)).elim
+          · simp [retainEdgeId, hg, he]
+        simp [hfromDrop, hlook, hkeep]
+
+theorem dropActiveEdge_to_of (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (expected : List Nat) (nid : NodeId)
+    (hrep : RepresentsSlots idx.activeEdges (edgeSlotKey edges) expected)
+    (hvalid : ∀ r ∈ expected, r < edges.length)
+    (hto : ∀ n, (mapLookup idx.edgesTo n).getD [] = expectedTo edges expected n)
+    (himm : ∀ e1 ∈ edges, ∀ e2 ∈ edges, e1.edgeId = e2.edgeId →
+      e1.srcNodeId = e2.srcNodeId ∧ e1.dstNodeId = e2.dstNodeId) :
+    (mapLookup (dropActiveEdge idx edges eid).edgesTo nid).getD [] =
+      ((mapLookup idx.edgesTo nid).getD []).filter (retainEdgeId edges eid) := by
+  cases h : idx.activeEdges.offset eid with
+  | none =>
+    have hdrop := dropActiveEdge_absent idx edges eid h
+    rw [hdrop]
+    symm
+    apply List.filter_eq_self.mpr
+    intro off hoff
+    have hlist : off ∈ expectedTo edges expected nid := by
+      simpa [hto nid] using hoff
+    have ⟨hmem, row, hget, _⟩ := expected_to_mem edges expected nid off hlist
+    by_cases hid : row.edgeId = eid
+    · have hkey : edgeSlotKey edges off = some eid := by
+        simp [edgeSlotKey, hget, hid]
+      have := represents_key_unique idx.activeEdges (edgeSlotKey edges) expected hrep off eid hmem hkey
+      simp [h] at this
+    · simp [retainEdgeId, hget, hid]
+  | some dropped =>
+    have hoffMem : dropped ∈ expected := by
+      have hfind : findKeyOffset (edgeSlotKey edges) expected eid = some dropped := by
+        simpa [hrep.lookup] using h
+      exact (findKeyOffset_mem (edgeSlotKey edges) expected eid dropped hfind).1
+    have hlt : dropped < edges.length := hvalid dropped hoffMem
+    have hrow : listGet? edges dropped = some edges[dropped] := List.getElem?_eq_getElem hlt
+    have hid : (edges[dropped]).edgeId = eid := by
+      have := (findKeyOffset_mem (edgeSlotKey edges) expected eid dropped
+        (by simpa [hrep.lookup] using h)).2
+      simpa [edgeSlotKey, hrow] using this
+    by_cases hdst : nid = (edges[dropped]).dstNodeId
+    · cases hlook : mapLookup idx.edgesTo nid with
+      | none =>
+        have hlookDst : mapLookup idx.edgesTo (edges[dropped]).dstNodeId = none := by
+          simpa [hdst] using hlook
+        have htoDrop : (dropActiveEdge idx edges eid).edgesTo = idx.edgesTo := by
+          simp [dropActiveEdge, h, hrow, hlookDst]
+        have hnone :
+            ((mapLookup idx.edgesTo nid).getD []).filter (retainEdgeId edges eid) = [] := by
+          simp [hlook]
+        simp [htoDrop, hlook, hnone]
+      | some xs =>
+        have hlookDst : mapLookup idx.edgesTo (edges[dropped]).dstNodeId = some xs := by
+          simpa [hdst] using hlook
+        have htoDrop :
+            mapLookup (dropActiveEdge idx edges eid).edgesTo nid =
+              some (xs.filter (retainEdgeId edges eid)) := by
+          simp [dropActiveEdge, h, hrow, hlookDst, hdst, mapLookup_insert_eq]
+        simp [htoDrop, hlook]
+    · cases hlook : mapLookup idx.edgesTo nid with
+      | none =>
+        have hdstNe : (edges[dropped]).dstNodeId ≠ nid := fun heq => hdst heq.symm
+        have htoDrop :
+            mapLookup (dropActiveEdge idx edges eid).edgesTo nid = none := by
+          cases hdstLook : mapLookup idx.edgesTo (edges[dropped]).dstNodeId with
+          | none =>
+            simp [dropActiveEdge, h, hrow, hdstLook, hlook]
+          | some ys =>
+            simp [dropActiveEdge, h, hrow, hdstLook]
+            rw [mapLookup_insert_ne _ _ _ _ (Ne.symm hdstNe), hlook]
+        simp [htoDrop, hlook]
+      | some xs =>
+        have hdstNe : (edges[dropped]).dstNodeId ≠ nid := fun heq => hdst heq.symm
+        have htoDrop :
+            mapLookup (dropActiveEdge idx edges eid).edgesTo nid = some xs := by
+          cases hdstLook : mapLookup idx.edgesTo (edges[dropped]).dstNodeId with
+          | none =>
+            simp [dropActiveEdge, h, hrow, hdstLook, hlook]
+          | some ys =>
+            simp [dropActiveEdge, h, hrow, hdstLook]
+            rw [mapLookup_insert_ne _ _ _ _ (Ne.symm hdstNe), hlook]
+        have hkeep : xs.filter (retainEdgeId edges eid) = xs := by
+          apply List.filter_eq_self.mpr
+          intro off hoff
+          have hlist : off ∈ expectedTo edges expected nid := by
+            have : off ∈ (mapLookup idx.edgesTo nid).getD [] := by
+              simpa [hlook] using hoff
+            simpa [hto nid] using this
+          have ⟨_, r, hg, hdstR⟩ := expected_to_mem edges expected nid off hlist
+          by_cases he : r.edgeId = eid
+          · have hends :=
+              endpoints_eq_of_same_edge edges himm off dropped r edges[dropped] hg hrow
+                (by simp [he, hid])
+            exact (hdst (hdstR.symm.trans hends.2)).elim
+          · simp [retainEdgeId, hg, he]
+        simp [htoDrop, hlook, hkeep]
+
+def recordEdgeRow (ev : EventRow) (eid : EdgeId) (src dst : NodeId) (k : Kind) : EdgeRow :=
+  { eventId := ev.eventId, edgeId := eid, srcNodeId := src, dstNodeId := dst, kind := k }
+
+theorem applyChecked_recordEdge_eq (s : RecState) (ev : EventRow) (eid : EdgeId)
+    (src dst : NodeId) (k : Kind) :
+    applyChecked s ev (.recordEdge eid src dst k) =
+      { s with
+        events := s.events ++ [ev]
+        edges := s.edges ++ [recordEdgeRow ev eid src dst k]
+        index :=
+          sealChanges
+            { s with
+              events := s.events ++ [ev]
+              edges := s.edges ++ [recordEdgeRow ev eid src dst k]
+              index :=
+                noteEdge (noteEvent s.index ev)
+                  (s.edges ++ [recordEdgeRow ev eid src dst k]) s.edges.length } } := by
+  unfold applyChecked recordEdgeRow
+  simp
+
+theorem dropActiveEdge_stable (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId) :
+    (dropActiveEdge idx edges eid).kinds = idx.kinds ∧
+      (dropActiveEdge idx edges eid).nodeExists = idx.nodeExists ∧
+        (dropActiveEdge idx edges eid).retiredNodes = idx.retiredNodes ∧
+          (dropActiveEdge idx edges eid).activeNodes = idx.activeNodes ∧
+            (dropActiveEdge idx edges eid).edgeExists = idx.edgeExists ∧
+              (dropActiveEdge idx edges eid).retiredEdges = idx.retiredEdges ∧
+                (dropActiveEdge idx edges eid).claimExists = idx.claimExists ∧
+                  (dropActiveEdge idx edges eid).retiredClaims = idx.retiredClaims ∧
+                    (dropActiveEdge idx edges eid).claimLease = idx.claimLease ∧
+                      (dropActiveEdge idx edges eid).claimHistory = idx.claimHistory ∧
+                        (dropActiveEdge idx edges eid).liveLeases = idx.liveLeases ∧
+                          (dropActiveEdge idx edges eid).leasesByNode = idx.leasesByNode ∧
+                            (dropActiveEdge idx edges eid).changesAt = idx.changesAt := by
+  unfold dropActiveEdge
+  cases h : idx.activeEdges.offset eid with
+  | none =>
+    simp [h]
+  | some off =>
+    cases hrow : listGet? edges off with
+    | none =>
+      simp [h, hrow]
+    | some row =>
+      simp [h, hrow]
+
+theorem bumpActiveEdge_stable (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) :
+    (bumpActiveEdge idx edges i).kinds = idx.kinds ∧
+      (bumpActiveEdge idx edges i).nodeExists = idx.nodeExists ∧
+        (bumpActiveEdge idx edges i).retiredNodes = idx.retiredNodes ∧
+          (bumpActiveEdge idx edges i).activeNodes = idx.activeNodes ∧
+            (bumpActiveEdge idx edges i).edgeExists = idx.edgeExists ∧
+              (bumpActiveEdge idx edges i).retiredEdges = idx.retiredEdges ∧
+                (bumpActiveEdge idx edges i).claimExists = idx.claimExists ∧
+                  (bumpActiveEdge idx edges i).retiredClaims = idx.retiredClaims ∧
+                    (bumpActiveEdge idx edges i).claimLease = idx.claimLease ∧
+                      (bumpActiveEdge idx edges i).claimHistory = idx.claimHistory ∧
+                        (bumpActiveEdge idx edges i).liveLeases = idx.liveLeases ∧
+                          (bumpActiveEdge idx edges i).leasesByNode = idx.leasesByNode ∧
+                            (bumpActiveEdge idx edges i).changesAt = idx.changesAt := by
+  unfold bumpActiveEdge
+  cases h : listGet? edges i with
+  | none =>
+    simp [h]
+  | some row =>
+    simp [h]
+
+theorem nodeActiveIdx_eq (idx : GraphIndex) (s : RecState)
+    (hsets : SetsRepresent idx (toCore s)) (nid : NodeId) :
+    nodeActiveIdx idx nid = nodeActiveIn s.nodes nid := by
+  have h1 := hsets.1 nid
+  have h2 := hsets.2.1 nid
+  simp [nodeActiveIdx, nodeActiveIn_toCore, GraphState.nodeActive, h1, h2]
+
+theorem noteEdge_normal_eq (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) (row : EdgeRow)
+    (hget : listGet? edges i = some row)
+    (hkind : (row.kind == kRetired) = false)
+    (hret : listContains idx.retiredEdges row.edgeId = false)
+    (hsrc : nodeActiveIdx idx row.srcNodeId = true)
+    (hdst : nodeActiveIdx idx row.dstNodeId = true) :
+    noteEdge idx edges i =
+      bumpActiveEdge
+        (dropActiveEdge
+          { idx with
+            edgeExists := setInsert idx.edgeExists row.edgeId
+            edgeFirst :=
+              if mapLookup idx.edgeFirst row.edgeId = none then
+                mapInsert idx.edgeFirst row.edgeId i
+              else idx.edgeFirst }
+          edges row.edgeId)
+        edges i := by
+  have hsrc' :
+      nodeActiveIdx
+          { idx with
+            edgeExists := setInsert idx.edgeExists row.edgeId
+            edgeFirst :=
+              if mapLookup idx.edgeFirst row.edgeId = none then
+                mapInsert idx.edgeFirst row.edgeId i
+              else idx.edgeFirst }
+          row.srcNodeId = true := by
+    simpa [nodeActiveIdx] using hsrc
+  have hdst' :
+      nodeActiveIdx
+          { idx with
+            edgeExists := setInsert idx.edgeExists row.edgeId
+            edgeFirst :=
+              if mapLookup idx.edgeFirst row.edgeId = none then
+                mapInsert idx.edgeFirst row.edgeId i
+              else idx.edgeFirst }
+          row.dstNodeId = true := by
+    simpa [nodeActiveIdx] using hdst
+  have hret' :
+      listContains
+          ({ idx with
+              edgeExists := setInsert idx.edgeExists row.edgeId
+              edgeFirst :=
+                if mapLookup idx.edgeFirst row.edgeId = none then
+                  mapInsert idx.edgeFirst row.edgeId i
+                else idx.edgeFirst }).retiredEdges
+          row.edgeId = false := by
+    simpa using hret
+  have hk : row.kind ≠ kRetired := by
+    intro heq
+    simp [heq] at hkind
+  have hact :
+      (nodeActiveIdx
+          { idx with
+            edgeExists := setInsert idx.edgeExists row.edgeId
+            edgeFirst :=
+              if mapLookup idx.edgeFirst row.edgeId = none then
+                mapInsert idx.edgeFirst row.edgeId i
+              else idx.edgeFirst }
+          row.srcNodeId &&
+        nodeActiveIdx
+          { idx with
+            edgeExists := setInsert idx.edgeExists row.edgeId
+            edgeFirst :=
+              if mapLookup idx.edgeFirst row.edgeId = none then
+                mapInsert idx.edgeFirst row.edgeId i
+              else idx.edgeFirst }
+          row.dstNodeId) = true := by
+    simp [hsrc', hdst']
+  unfold noteEdge
+  simp [hget, hk, hret', hact]
+
+theorem noteEdge_retire_eq (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) (row : EdgeRow)
+    (hget : listGet? edges i = some row) (hkind : row.kind = kRetired) :
+    noteEdge idx edges i =
+      dropActiveEdge
+        { idx with
+          edgeExists := setInsert idx.edgeExists row.edgeId
+          edgeFirst :=
+            if mapLookup idx.edgeFirst row.edgeId = none then
+              mapInsert idx.edgeFirst row.edgeId i
+            else idx.edgeFirst
+          retiredEdges := setInsert idx.retiredEdges row.edgeId }
+        edges row.edgeId := by
+  have hk : (row.kind == kRetired) = true := by
+    simp [hkind]
+  unfold noteEdge
+  simp [hget, hkind]
+
+theorem changesAt_push_edge (g : GraphState) (row : EdgeRow) (eid : EventId)
+    (hrow : row.eventId = g.lastEventId + 1)
+    (hv : ∀ r ∈ g.vocab, r.eventId ≠ g.lastEventId + 1)
+    (hn : ∀ r ∈ g.nodes, r.eventId ≠ g.lastEventId + 1)
+    (he : ∀ r ∈ g.edges, r.eventId ≠ g.lastEventId + 1)
+    (hc : ∀ r ∈ g.claims, r.eventId ≠ g.lastEventId + 1) :
+    ({ g with edges := row :: g.edges }).changesAt eid =
+      if eid = g.lastEventId + 1 then [Change.edge row] else g.changesAt eid := by
+  unfold GraphState.changesAt
+  by_cases hid : eid = g.lastEventId + 1
+  · subst hid
+    have hvf : g.vocab.filter (fun r => r.eventId == g.lastEventId + 1) = [] :=
+      filter_event_none _ _ _ hv
+    have hnf : g.nodes.filter (fun r => r.eventId == g.lastEventId + 1) = [] :=
+      filter_event_none _ _ _ hn
+    have hef := filter_event_cons_eq (fun r : EdgeRow => r.eventId) row g.edges
+      (g.lastEventId + 1) hrow he
+    have hcf : g.claims.filter (fun r => r.eventId == g.lastEventId + 1) = [] :=
+      filter_event_none _ _ _ hc
+    simp [hvf, hnf, hef, hcf]
+  · have hne : row.eventId ≠ eid := by
+      intro heq
+      exact hid (heq.symm.trans hrow)
+    have hef := filter_event_cons_ne (fun r : EdgeRow => r.eventId) row g.edges eid hne
+    simp [hid, hef]
+
+theorem expectedFrom_append (edges : List EdgeRow) (row : EdgeRow) (expected : List Nat)
+    (nid : NodeId) (hvalid : ∀ r ∈ expected, r < edges.length) :
+    expectedFrom (edges ++ [row]) expected nid = expectedFrom edges expected nid := by
+  apply List.filter_congr
+  intro off hoff
+  simp [listGet?_append_lt edges row off (hvalid off hoff)]
+
+theorem expectedTo_append (edges : List EdgeRow) (row : EdgeRow) (expected : List Nat)
+    (nid : NodeId) (hvalid : ∀ r ∈ expected, r < edges.length) :
+    expectedTo (edges ++ [row]) expected nid = expectedTo edges expected nid := by
+  apply List.filter_congr
+  intro off hoff
+  simp [listGet?_append_lt edges row off (hvalid off hoff)]
+
+theorem edgeFromRows_eq_expectedFrom (nodes : List NodeRow) (edges : List EdgeRow) (nid : NodeId) :
+    edgeFromRows nodes edges nid = expectedFrom edges (activeEdgeRows nodes edges) nid :=
+  rfl
+
+theorem edgeToRows_eq_expectedTo (nodes : List NodeRow) (edges : List EdgeRow) (nid : NodeId) :
+    edgeToRows nodes edges nid = expectedTo edges (activeEdgeRows nodes edges) nid :=
+  rfl
+
+theorem endpoints_append_of_guard (s : RecState) (hreach : Reachable (toCore s))
+    (row : EdgeRow)
+    (hends : (toCore s).edgeExists row.edgeId = false ∨
+      (toCore s).edgeEndpoints row.edgeId = some (row.srcNodeId, row.dstNodeId)) :
+    ∀ e1 ∈ s.edges ++ [row], ∀ e2 ∈ s.edges ++ [row], e1.edgeId = e2.edgeId →
+      e1.srcNodeId = e2.srcNodeId ∧ e1.dstNodeId = e2.dstNodeId := by
+  have himm := reachable_edge_endpoints s hreach
+  intro e1 h1 e2 h2 hid
+  have hold : ∀ e ∈ s.edges, e.edgeId = row.edgeId →
+      e.srcNodeId = row.srcNodeId ∧ e.dstNodeId = row.dstNodeId := by
+    intro e he hid'
+    rcases hends with hex | hep
+    · have : (toCore s).edgeExists row.edgeId = true := by
+        have hmem : e ∈ (toCore s).edges := by
+          simpa [toCore] using List.mem_reverse.mpr he
+        simp [GraphState.edgeExists, List.any_eq_true]
+        exact ⟨e, hmem, by simp [hid']⟩
+      simp [hex] at this
+    · cases hf : (toCore s).edges.find? (fun x => x.edgeId == row.edgeId) with
+      | none =>
+        simp [GraphState.edgeEndpoints, hf] at hep
+      | some latest =>
+        have hlatest : latest.srcNodeId = row.srcNodeId ∧ latest.dstNodeId = row.dstNodeId := by
+          simp [GraphState.edgeEndpoints, hf] at hep
+          exact hep
+        have hlatMem : latest ∈ s.edges := by
+          have : latest ∈ (toCore s).edges := (List.find?_eq_some_iff_append.mp hf).1 |> fun _ =>
+            List.mem_of_find?_eq_some hf
+          simpa [toCore] using List.mem_reverse.mp this
+        have hidL : latest.edgeId = row.edgeId := by
+          have := List.find?_some hf
+          simpa using this
+        have heL := himm e he latest hlatMem (by simp [hid', hidL])
+        exact ⟨heL.1.trans hlatest.1, heL.2.trans hlatest.2⟩
+  cases List.mem_append.mp h1 with
+  | inl h1o =>
+    cases List.mem_append.mp h2 with
+    | inl h2o =>
+      exact himm e1 h1o e2 h2o hid
+    | inr h2n =>
+      have he2 : e2 = row := List.mem_singleton.mp h2n
+      rw [he2] at hid ⊢
+      exact hold e1 h1o hid
+  | inr h1n =>
+    have he1 : e1 = row := List.mem_singleton.mp h1n
+    rw [he1] at hid ⊢
+    cases List.mem_append.mp h2 with
+    | inl h2o =>
+      have := hold e2 h2o hid.symm
+      exact ⟨this.1.symm, this.2.symm⟩
+    | inr h2n =>
+      have he2 : e2 = row := List.mem_singleton.mp h2n
+      rw [he2]
+      exact ⟨rfl, rfl⟩
+
+theorem filter_retain_active (nodes : List NodeRow) (edges : List EdgeRow) (eid : EdgeId) :
+    (activeEdgeRows nodes edges).filter (retainEdgeId edges eid) =
+      (activeEdgeRows nodes edges).filter (edgeIdPred edges eid) := by
+  apply filter_retain_eq_pred
+  intro off hoff
+  exact activeEdgeRows_get nodes edges off hoff
+
+theorem edgeExists_cons (g : GraphState) (row : EdgeRow) (eid : EdgeId) :
+    ({ g with edges := row :: g.edges }).edgeExists eid =
+      (row.edgeId == eid || g.edgeExists eid) := by
+  simp [GraphState.edgeExists, List.any_cons]
+
+theorem edgeRetired_cons (g : GraphState) (row : EdgeRow) (eid : EdgeId) :
+    ({ g with edges := row :: g.edges }).edgeRetired eid =
+      ((row.edgeId == eid && row.kind == kRetired) || g.edgeRetired eid) := by
+  simp [GraphState.edgeRetired, List.any_cons]
+
+theorem from_filter_retain_eq_pred (nodes : List NodeRow) (edges : List EdgeRow)
+    (nid : NodeId) (eid : EdgeId) :
+    (edgeFromRows nodes edges nid).filter (retainEdgeId edges eid) =
+      (edgeFromRows nodes edges nid).filter (edgeIdPred edges eid) := by
+  apply filter_retain_eq_pred
+  intro off hoff
+  have ⟨hact, _, _, _⟩ := (edgeFromRows_mem nodes edges nid off).mp hoff
+  exact activeEdgeRows_get nodes edges off hact
+
+theorem to_filter_retain_eq_pred (nodes : List NodeRow) (edges : List EdgeRow)
+    (nid : NodeId) (eid : EdgeId) :
+    (edgeToRows nodes edges nid).filter (retainEdgeId edges eid) =
+      (edgeToRows nodes edges nid).filter (edgeIdPred edges eid) := by
+  apply filter_retain_eq_pred
+  intro off hoff
+  have ⟨hact, _, _, _⟩ := (edgeToRows_mem nodes edges nid off).mp hoff
+  exact activeEdgeRows_get nodes edges off hact
+
+theorem findKeyOffset_pred_none (edges : List EdgeRow) (expected : List Nat) (eid : EdgeId)
+    (hvalid : ∀ r ∈ expected, r < edges.length) :
+    findKeyOffset (edgeSlotKey edges) (expected.filter (edgeIdPred edges eid)) eid = none := by
+  apply findKeyOffset_none_of_absent
+  intro r hr hkey
+  have hmem : r ∈ expected := (List.mem_filter.mp hr).1
+  have hpred : edgeIdPred edges eid r = true := (List.mem_filter.mp hr).2
+  have ⟨row, hget⟩ := expected_valid_get edges expected r hvalid hmem
+  have hid : row.edgeId = eid := by
+    simpa [edgeSlotKey, hget] using hkey
+  have hne : (row.edgeId != eid) = true := by
+    simpa [edgeIdPred, hget] using hpred
+  simp [hid] at hne
+
+theorem dropActiveEdge_offset_none_of (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId)
+    (expected : List Nat)
+    (hrep : RepresentsSlots idx.activeEdges (edgeSlotKey edges) expected)
+    (hvalid : ∀ r ∈ expected, r < edges.length) :
+    (dropActiveEdge idx edges eid).activeEdges.offset eid = none := by
+  have hslots := dropActiveEdge_slots_of idx edges eid expected hrep hvalid
+  have hfind := findKeyOffset_pred_none edges expected eid hvalid
+  simpa [hslots.lookup] using hfind
+
+theorem recordEdge_retire_preserves (s : RecState) (now : Timestamp) (eid : EdgeId)
+    (src dst : NodeId) (eventId : EventId) (g' : GraphState)
+    (hreach : Reachable (toCore s))
+    (hrep : IndexRepresents s)
+    (hstep : step (toCore s) now (.recordEdge eid src dst kRetired) = .ok (eventId, g')) :
+    IndexRepresents (applyChecked s (nextEventRec s now) (.recordEdge eid src dst kRetired)) ∧
+      toCore (applyChecked s (nextEventRec s now) (.recordEdge eid src dst kRetired)) = g' := by
+  let ev := nextEventRec s now
+  let row := recordEdgeRow ev eid src dst kRetired
+  let s' := applyChecked s ev (.recordEdge eid src dst kRetired)
+  have hg := (recordEdge_retire_ok_iff (toCore s) g' now eid src dst eventId).mp hstep
+  have hev : ev = nextEvent (toCore s) now := nextEventRec_eq s now
+  have hrowCore :
+      row =
+        { eventId := (toCore s).lastEventId + 1, edgeId := eid, srcNodeId := src, dstNodeId := dst,
+          kind := kRetired } := by
+    simp [row, recordEdgeRow, ev, nextEventRec, lastEventId_toCore]
+  have hcore : toCore s' = g' := by
+    have hs' := applyChecked_recordEdge_eq s ev eid src dst kRetired
+    simp [s', hs', hg.2.2.2.2.2.2.2, toCore, reverse_append_row, hev, row, recordEdgeRow, ev,
+      nextEvent, hrowCore]
+  let edges' := s.edges ++ [row]
+  let idx0 := noteEvent s.index ev
+  let idx1 : GraphIndex :=
+    { idx0 with
+      edgeExists := setInsert idx0.edgeExists row.edgeId
+      edgeFirst :=
+        if mapLookup idx0.edgeFirst row.edgeId = none then
+          mapInsert idx0.edgeFirst row.edgeId s.edges.length
+        else idx0.edgeFirst
+      retiredEdges := setInsert idx0.retiredEdges row.edgeId }
+  have hget : listGet? edges' s.edges.length = some row := listGet?_append_last s.edges row
+  have hnote : noteEdge idx0 edges' s.edges.length = dropActiveEdge idx1 edges' row.edgeId := by
+    have := noteEdge_retire_eq idx0 edges' s.edges.length row hget (by simp [row, recordEdgeRow])
+    simpa [idx1] using this
+  have hne := noteEvent_stable s.index ev
+  have hvalid : ∀ r ∈ activeEdgeRows s.nodes s.edges, r < edges'.length := by
+    intro r hr
+    have := activeEdgeRows_lt s.nodes s.edges r hr
+    simp [edges']
+    omega
+  have hslots0 :
+      RepresentsSlots idx0.activeEdges (edgeSlotKey edges') (activeEdgeRows s.nodes s.edges) := by
+    have hold := hrep.2.1.2
+    have happ := represents_edge_append s.index.activeEdges s.nodes s.edges row hold
+    simpa [idx0, hne.2.2.2.2.2.2.1, edges'] using happ
+  have hslots1 :
+      RepresentsSlots idx1.activeEdges (edgeSlotKey edges') (activeEdgeRows s.nodes s.edges) := by
+    simpa [idx1] using hslots0
+  have hfrom0 : ∀ nid, (mapLookup idx0.edgesFrom nid).getD [] =
+      expectedFrom edges' (activeEdgeRows s.nodes s.edges) nid := by
+    intro nid
+    have hold := hrep.2.2.2.2.2.1 nid
+    have happ := expectedFrom_append s.edges row (activeEdgeRows s.nodes s.edges) nid
+      (fun r hr => activeEdgeRows_lt s.nodes s.edges r hr)
+    have : expectedFrom edges' (activeEdgeRows s.nodes s.edges) nid =
+        edgeFromRows s.nodes s.edges nid := by
+      simpa [edges', edgeFromRows_eq_expectedFrom] using happ
+    simpa [idx0, hne.2.2.2.2.2.2.2.1, this] using hold
+  have hto0 : ∀ nid, (mapLookup idx0.edgesTo nid).getD [] =
+      expectedTo edges' (activeEdgeRows s.nodes s.edges) nid := by
+    intro nid
+    have hold := hrep.2.2.2.2.2.2 nid
+    have happ := expectedTo_append s.edges row (activeEdgeRows s.nodes s.edges) nid
+      (fun r hr => activeEdgeRows_lt s.nodes s.edges r hr)
+    have : expectedTo edges' (activeEdgeRows s.nodes s.edges) nid =
+        edgeToRows s.nodes s.edges nid := by
+      simpa [edges', edgeToRows_eq_expectedTo] using happ
+    simpa [idx0, hne.2.2.2.2.2.2.2.2.1, this] using hold
+  have hfrom1 : ∀ nid, (mapLookup idx1.edgesFrom nid).getD [] =
+      expectedFrom edges' (activeEdgeRows s.nodes s.edges) nid := by
+    intro nid
+    simpa [idx1] using hfrom0 nid
+  have hto1 : ∀ nid, (mapLookup idx1.edgesTo nid).getD [] =
+      expectedTo edges' (activeEdgeRows s.nodes s.edges) nid := by
+    intro nid
+    simpa [idx1] using hto0 nid
+  have hends : (toCore s).edgeExists row.edgeId = false ∨
+      (toCore s).edgeEndpoints row.edgeId = some (row.srcNodeId, row.dstNodeId) := by
+    right
+    simpa [row, recordEdgeRow] using hg.2.2.2.2.2.1
+  have himm := endpoints_append_of_guard s hreach row hends
+  have hdropSlots :=
+    dropActiveEdge_slots_of idx1 edges' row.edgeId (activeEdgeRows s.nodes s.edges) hslots1 hvalid
+  have hrowsNew : activeEdgeRows s.nodes edges' =
+      (activeEdgeRows s.nodes s.edges).filter (edgeIdPred s.edges row.edgeId) := by
+    have := activeEdgeRows_append_retired s.nodes s.edges row (by simp [row, recordEdgeRow])
+    have hcongr :
+        (activeEdgeRows s.nodes s.edges).filter (fun off =>
+            match listGet? s.edges off with
+            | some r => r.edgeId != row.edgeId
+            | none => false) =
+          (activeEdgeRows s.nodes s.edges).filter (edgeIdPred s.edges row.edgeId) := by
+      apply List.filter_congr
+      intro off _
+      rfl
+    have hpred :
+        (activeEdgeRows s.nodes s.edges).filter (edgeIdPred edges' row.edgeId) =
+          (activeEdgeRows s.nodes s.edges).filter (edgeIdPred s.edges row.edgeId) := by
+      apply List.filter_congr
+      intro off hoff
+      have hlt := activeEdgeRows_lt s.nodes s.edges off hoff
+      simp [edgeIdPred, listGet?_append_lt s.edges row off hlt, edges']
+    simpa [edges', hcongr, hpred] using this
+  let sNote : RecState :=
+    { s with
+      events := s.events ++ [ev]
+      edges := edges'
+      index := noteEdge idx0 edges' s.edges.length }
+  have hseal := sealChanges_stable sNote
+  have hs' : s' = { sNote with index := sealChanges sNote } := by
+    have := applyChecked_recordEdge_eq s ev eid src dst kRetired
+    simp [s', sNote, edges', idx0, row, this]
+  have hkinds : KindsRepresent s'.index (toCore s') := by
+    have hto : (toCore s').vocab = (toCore s).vocab := by
+      simp [hcore, hg.2.2.2.2.2.2.2]
+    have hkd : s'.index.kinds = s.index.kinds := by
+      have hd := dropActiveEdge_stable idx1 edges' row.edgeId
+      rw [hs']
+      simp [sealChanges_kinds_eq]
+      change sNote.index.kinds = s.index.kinds
+      simp [sNote, hnote]
+      rw [hd.1]
+      simp [idx1, idx0, noteEvent_kinds]
+    intro k
+    have hold := hrep.1 k
+    have hex : (toCore s').kindExists k = (toCore s).kindExists k := by
+      simp [GraphState.kindExists, hto]
+    have hret : (toCore s').kindRetired k = (toCore s).kindRetired k := by
+      simp [GraphState.kindRetired, hto]
+    simp [hkd, hex, hret, hold]
+  have hslots : SlotsRepresentIndex s'.index s' := by
+    have hnodes : s'.nodes = s.nodes := by
+      simp [hs', sNote]
+    have hedges : s'.edges = edges' := by
+      simp [hs', sNote]
+    refine ⟨?_, ?_⟩
+    · have hold := hrep.2.1.1
+      have hd := dropActiveEdge_stable idx1 edges' row.edgeId
+      have hact : s'.index.activeNodes = s.index.activeNodes := by
+        rw [hs']
+        simp [sealChanges_activeNodes]
+        change sNote.index.activeNodes = s.index.activeNodes
+        simp [sNote, hnote]
+        rw [hd.2.2.2.1]
+        simp [idx1, idx0, noteEvent_activeNodes]
+      simpa [hnodes, hact] using hold
+    · have hact : s'.index.activeEdges = (dropActiveEdge idx1 edges' row.edgeId).activeEdges := by
+        rw [hs']
+        simp [sealChanges_activeEdges, sNote, hnote]
+      rw [hact, hedges, hnodes, hrowsNew]
+      have hpred :
+          (activeEdgeRows s.nodes s.edges).filter (edgeIdPred edges' row.edgeId) =
+            (activeEdgeRows s.nodes s.edges).filter (edgeIdPred s.edges row.edgeId) := by
+        apply List.filter_congr
+        intro off hoff
+        have hlt := activeEdgeRows_lt s.nodes s.edges off hoff
+        simp [edgeIdPred, listGet?_append_lt s.edges row off hlt, edges']
+      simpa [hpred] using hdropSlots
+  have hsets : SetsRepresent s'.index (toCore s') := by
+    have hnodes : (toCore s').nodes = (toCore s).nodes := by
+      simp [hcore, hg.2.2.2.2.2.2.2]
+    have hedgesC : (toCore s').edges = row :: (toCore s).edges := by
+      simp [hcore, hg.2.2.2.2.2.2.2, hrowCore]
+    have hclaimsC : (toCore s').claims = (toCore s).claims := by
+      simp [hcore, hg.2.2.2.2.2.2.2]
+    have hd := dropActiveEdge_stable idx1 edges' row.edgeId
+    have hold := hrep.2.2.2.1
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro nid
+      have hx : (toCore s').nodeExists nid = (toCore s).nodeExists nid := by
+        simp [GraphState.nodeExists, hnodes]
+      have hf : s'.index.nodeExists = s.index.nodeExists := by
+        rw [hs']
+        simp [sealChanges_nodeExists]
+        change sNote.index.nodeExists = s.index.nodeExists
+        simp [sNote, hnote]
+        rw [hd.2.1]
+        simp [idx1, idx0, noteEvent_nodeExists]
+      rw [hf, hx]
+      exact hold.1 nid
+    · intro nid
+      have hx : (toCore s').nodeRetired nid = (toCore s).nodeRetired nid := by
+        simp [GraphState.nodeRetired, hnodes]
+      have hf : s'.index.retiredNodes = s.index.retiredNodes := by
+        rw [hs']
+        simp [sealChanges_retiredNodes]
+        change sNote.index.retiredNodes = s.index.retiredNodes
+        simp [sNote, hnote]
+        rw [hd.2.2.1]
+        simp [idx1, idx0, noteEvent_retiredNodes]
+      rw [hf, hx]
+      exact hold.2.1 nid
+    · intro e
+      have hx : (toCore s').edgeExists e = (row.edgeId == e || (toCore s).edgeExists e) := by
+        simp [GraphState.edgeExists, hedgesC, List.any_cons]
+      have hf : s'.index.edgeExists = setInsert s.index.edgeExists row.edgeId := by
+        rw [hs']
+        simp [sealChanges_edgeExists]
+        change sNote.index.edgeExists = setInsert s.index.edgeExists row.edgeId
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_edgeExists]
+      have hset := setInsert_contains s.index.edgeExists row.edgeId e
+      rw [hf, hx, hset, hold.2.2.1 e]
+      exact Bool.or_comm _ _
+    · intro e
+      have hx : (toCore s').edgeRetired e =
+          ((row.edgeId == e && row.kind == kRetired) || (toCore s).edgeRetired e) := by
+        simp [GraphState.edgeRetired, hedgesC, List.any_cons]
+      have hf : s'.index.retiredEdges = setInsert s.index.retiredEdges row.edgeId := by
+        rw [hs']
+        simp [sealChanges_retiredEdges]
+        change sNote.index.retiredEdges = setInsert s.index.retiredEdges row.edgeId
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_retiredEdges]
+      have hset := setInsert_contains s.index.retiredEdges row.edgeId e
+      have hk : (row.kind == kRetired) = true := by
+        simp [row, recordEdgeRow]
+      rw [hf, hx, hset, hold.2.2.2.1 e, hk]
+      simp [Bool.or_comm]
+    · intro cid
+      have hx : (toCore s').claimExists cid = (toCore s).claimExists cid := by
+        simp [GraphState.claimExists, hclaimsC]
+      have hf : s'.index.claimExists = s.index.claimExists := by
+        rw [hs']
+        simp [sealChanges_claimExists]
+        change sNote.index.claimExists = s.index.claimExists
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimExists]
+      rw [hf, hx]
+      exact hold.2.2.2.2.1 cid
+    · intro cid
+      have hx : (toCore s').claimRetired cid = (toCore s).claimRetired cid := by
+        simp [GraphState.claimRetired, hclaimsC]
+      have hf : s'.index.retiredClaims = s.index.retiredClaims := by
+        rw [hs']
+        simp [sealChanges_retiredClaims]
+        change sNote.index.retiredClaims = s.index.retiredClaims
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_retiredClaims]
+      rw [hf, hx]
+      exact hold.2.2.2.2.2 cid
+  have hclaims : ClaimsRepresent s'.index s' := by
+    have hd := dropActiveEdge_stable idx1 edges' row.edgeId
+    have hnr : (toCore s').nodeRetired = (toCore s).nodeRetired := by
+      funext nid
+      simp [hcore, hg.2.2.2.2.2.2.2, GraphState.nodeRetired]
+    have hcl : s'.claims = s.claims := by
+      simp [hs', sNote]
+    rcases hrep.2.2.2.2.1 with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro cid
+      have hf : s'.index.claimExists = s.index.claimExists := by
+        rw [hs']
+        simp [sealChanges_claimExists]
+        change sNote.index.claimExists = s.index.claimExists
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimExists]
+      have hx : (toCore s').claimExists cid = (toCore s).claimExists cid := by
+        simp [hcore, hg.2.2.2.2.2.2.2, GraphState.claimExists]
+      rw [hf, hx]
+      exact h1 cid
+    · intro cid
+      have hf : s'.index.retiredClaims = s.index.retiredClaims := by
+        rw [hs']
+        simp [sealChanges_retiredClaims]
+        change sNote.index.retiredClaims = s.index.retiredClaims
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_retiredClaims]
+      have hx : (toCore s').claimRetired cid = (toCore s).claimRetired cid := by
+        simp [hcore, hg.2.2.2.2.2.2.2, GraphState.claimRetired]
+      rw [hf, hx]
+      exact h2 cid
+    · intro cid
+      have hf : s'.index.claimLease = s.index.claimLease := by
+        rw [hs']
+        simp [sealChanges_claimLease]
+        change sNote.index.claimLease = s.index.claimLease
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimLease]
+      have hx : (toCore s').claimLease cid = (toCore s).claimLease cid := by
+        simp [hcore, hg.2.2.2.2.2.2.2, GraphState.claimLease]
+      have hrowEq : claimLeaseRow s'.claims s'.index cid = claimLeaseRow s.claims s.index cid := by
+        simp [claimLeaseRow, hf, hcl]
+      rw [hrowEq, hx]
+      exact h3 cid
+    · intro nid
+      have hf : s'.index.claimHistory = s.index.claimHistory := by
+        rw [hs']
+        simp [sealChanges_claimHistory]
+        change sNote.index.claimHistory = s.index.claimHistory
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimHistory]
+      have hx : claimHistoryOffsets s'.claims nid = claimHistoryOffsets s.claims nid := by
+        simp [hcl]
+      rw [hf, hx]
+      exact h4 nid
+    · have hf : s'.index.liveLeases = s.index.liveLeases := by
+        rw [hs']
+        simp [sealChanges_liveLeases]
+        change sNote.index.liveLeases = s.index.liveLeases
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_liveLeases]
+      simpa [LeasesCanonical, hf, hcl, hnr] using h5
+    · intro cid i hlook
+      have hf : s'.index.claimLease = s.index.claimLease := by
+        rw [hs']
+        simp [sealChanges_claimLease]
+        change sNote.index.claimLease = s.index.claimLease
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_claimLease]
+      have : mapLookup s.index.claimLease cid = some i := by
+        simpa [hf] using hlook
+      simpa [hcl] using h6 cid i this
+    · intro nid
+      have hf : s'.index.leasesByNode = s.index.leasesByNode := by
+        rw [hs']
+        simp [sealChanges_leasesByNode]
+        change sNote.index.leasesByNode = s.index.leasesByNode
+        simp [sNote, hnote]
+        rw [hd.2.2.2.2.2.2.2.2.2.2.2.1]
+        simp [idx1, idx0, noteEvent_leasesByNode]
+      have hx : leaseNodeRows s'.claims (toCore s').nodeRetired nid =
+          leaseNodeRows s.claims (toCore s).nodeRetired nid := by
+        simp [hcl, hnr]
+      rw [hf, hx]
+      exact h7 nid
+  have hfrom : EdgesFromRepresent s'.index s' := by
+    intro nid
+    have hdropF := dropActiveEdge_from_of idx1 edges' row.edgeId (activeEdgeRows s.nodes s.edges) nid
+      hslots1 hvalid hfrom1 himm
+    have hf : (mapLookup s'.index.edgesFrom nid).getD [] =
+        ((mapLookup idx1.edgesFrom nid).getD []).filter (retainEdgeId edges' row.edgeId) := by
+      rw [hs']
+      simp [sealChanges_edgesFrom, sNote, hnote]
+      simpa [idx1] using hdropF
+    have hold : (mapLookup idx1.edgesFrom nid).getD [] = edgeFromRows s.nodes s.edges nid := by
+      have := hfrom1 nid
+      have happ := expectedFrom_append s.edges row (activeEdgeRows s.nodes s.edges) nid
+        (fun r hr => activeEdgeRows_lt s.nodes s.edges r hr)
+      simp [this, happ, edgeFromRows_eq_expectedFrom, edges']
+    have hnew : edgeFromRows s'.nodes s'.edges nid =
+        (edgeFromRows s.nodes s.edges nid).filter (edgeIdPred s.edges row.edgeId) := by
+      have happ := edgeFromRows_append_retired s.nodes s.edges row nid (by simp [row, recordEdgeRow])
+      have hcongr :
+          (edgeFromRows s.nodes s.edges nid).filter (fun off =>
+              match listGet? s.edges off with
+              | some r => r.edgeId != row.edgeId
+              | none => false) =
+            (edgeFromRows s.nodes s.edges nid).filter (edgeIdPred s.edges row.edgeId) := by
+        apply List.filter_congr
+        intro off _
+        rfl
+      have hnodes : s'.nodes = s.nodes := by simp [hs', sNote]
+      have hedges : s'.edges = edges' := by simp [hs', sNote]
+      simpa [hnodes, hedges, edges', hcongr] using happ
+    have hret :
+        (edgeFromRows s.nodes s.edges nid).filter (retainEdgeId edges' row.edgeId) =
+          (edgeFromRows s.nodes s.edges nid).filter (edgeIdPred s.edges row.edgeId) := by
+      have h1 := from_filter_retain_eq_pred s.nodes s.edges nid row.edgeId
+      have h2 :
+          (edgeFromRows s.nodes s.edges nid).filter (retainEdgeId edges' row.edgeId) =
+            (edgeFromRows s.nodes s.edges nid).filter (retainEdgeId s.edges row.edgeId) := by
+        apply List.filter_congr
+        intro off hoff
+        have ⟨hact, _, _, _⟩ := (edgeFromRows_mem s.nodes s.edges nid off).mp hoff
+        have hlt := activeEdgeRows_lt s.nodes s.edges off hact
+        simp [retainEdgeId, listGet?_append_lt s.edges row off hlt, edges']
+      rw [h2, h1]
+    rw [hf, hold, hnew, hret]
+  have hto : EdgesToRepresent s'.index s' := by
+    intro nid
+    have hdropT := dropActiveEdge_to_of idx1 edges' row.edgeId (activeEdgeRows s.nodes s.edges) nid
+      hslots1 hvalid hto1 himm
+    have hf : (mapLookup s'.index.edgesTo nid).getD [] =
+        ((mapLookup idx1.edgesTo nid).getD []).filter (retainEdgeId edges' row.edgeId) := by
+      rw [hs']
+      simp [sealChanges_edgesTo, sNote, hnote]
+      simpa [idx1] using hdropT
+    have hold : (mapLookup idx1.edgesTo nid).getD [] = edgeToRows s.nodes s.edges nid := by
+      have := hto1 nid
+      have happ := expectedTo_append s.edges row (activeEdgeRows s.nodes s.edges) nid
+        (fun r hr => activeEdgeRows_lt s.nodes s.edges r hr)
+      simp [this, happ, edgeToRows_eq_expectedTo, edges']
+    have hnew : edgeToRows s'.nodes s'.edges nid =
+        (edgeToRows s.nodes s.edges nid).filter (edgeIdPred s.edges row.edgeId) := by
+      have happ := edgeToRows_append_retired s.nodes s.edges row nid (by simp [row, recordEdgeRow])
+      have hcongr :
+          (edgeToRows s.nodes s.edges nid).filter (fun off =>
+              match listGet? s.edges off with
+              | some r => r.edgeId != row.edgeId
+              | none => false) =
+            (edgeToRows s.nodes s.edges nid).filter (edgeIdPred s.edges row.edgeId) := by
+        apply List.filter_congr
+        intro off _
+        rfl
+      have hnodes : s'.nodes = s.nodes := by simp [hs', sNote]
+      have hedges : s'.edges = edges' := by simp [hs', sNote]
+      simpa [hnodes, hedges, edges', hcongr] using happ
+    have hret :
+        (edgeToRows s.nodes s.edges nid).filter (retainEdgeId edges' row.edgeId) =
+          (edgeToRows s.nodes s.edges nid).filter (edgeIdPred s.edges row.edgeId) := by
+      have h1 := to_filter_retain_eq_pred s.nodes s.edges nid row.edgeId
+      have h2 :
+          (edgeToRows s.nodes s.edges nid).filter (retainEdgeId edges' row.edgeId) =
+            (edgeToRows s.nodes s.edges nid).filter (retainEdgeId s.edges row.edgeId) := by
+        apply List.filter_congr
+        intro off hoff
+        have ⟨hact, _, _, _⟩ := (edgeToRows_mem s.nodes s.edges nid off).mp hoff
+        have hlt := activeEdgeRows_lt s.nodes s.edges off hact
+        simp [retainEdgeId, listGet?_append_lt s.edges row off hlt, edges']
+      rw [h2, h1]
+    rw [hf, hold, hnew, hret]
+  have hchanges : ChangesRepresent s'.index (toCore s') := by
+    intro eid'
+    have hlast : sNote.events.getLast? = some ev := by
+      simp [sNote, List.getLast?_concat]
+    have hidEv : ev.eventId = (toCore s).lastEventId + 1 := by
+      simp [ev, nextEventRec, lastEventId_toCore]
+    have holdE : ∀ r ∈ s.edges, r.eventId ≠ ev.eventId := by
+      intro r hr
+      rw [hidEv]
+      exact old_rows_event_ne (fun r : EdgeRow => r.eventId) s.edges (toCore s).lastEventId
+        (reachable_edge_event_le s hreach) r hr
+    have hnewE : ∀ r ∈ [row], r.eventId = ev.eventId := by
+      intro r hr
+      simp at hr
+      simp [hr, row, recordEdgeRow]
+    by_cases hid : eid' = ev.eventId
+    · have hsealEq :=
+        sealChanges_eq_core sNote ev hlast s.vocab [] s.nodes [] s.edges [row] s.claims []
+          (by simp [sNote]) (by simp [sNote]) (by simp [sNote, edges']) (by simp [sNote])
+          (by
+            intro r hr
+            rw [hidEv]
+            exact old_rows_event_ne (fun r : VocabRow => r.eventId) s.vocab (toCore s).lastEventId
+              (reachable_vocab_event_le s hreach) r hr)
+          (by intro r hr; cases hr)
+          (by intro r hr; cases hr)
+          (by
+            intro r hr
+            rw [hidEv]
+            exact old_rows_event_ne (fun r : NodeRow => r.eventId) s.nodes (toCore s).lastEventId
+              (reachable_node_event_le s hreach) r hr)
+          (by intro r hr; cases hr)
+          holdE hnewE
+          (by
+            intro r hr
+            rw [hidEv]
+            exact old_rows_event_ne (fun r : ClaimRow => r.eventId) s.claims (toCore s).lastEventId
+              (reachable_claim_event_le s hreach) r hr)
+          (by intro r hr; cases hr)
+      have hsidx : s'.index = sealChanges sNote := by
+        simp [hs']
+      rw [hsidx, hid]
+      have hch : (toCore s').changesAt ev.eventId = (toCore sNote).changesAt ev.eventId := by
+        simp [hs', toCore]
+      rw [hch]
+      simp [hsealEq]
+    · have hnoteCh : (noteEdge idx0 edges' s.edges.length).changesAt = idx0.changesAt := by
+        have hd := dropActiveEdge_stable idx1 edges' row.edgeId
+        simp [hnote, hd.2.2.2.2.2.2.2.2.2.2.2.2, idx1]
+      have holdLook : mapLookup s'.index.changesAt eid' = mapLookup s.index.changesAt eid' := by
+        have h3 : mapLookup (sealChanges sNote).changesAt eid' = mapLookup sNote.index.changesAt eid' :=
+          sealChanges_changes_other sNote ev eid' hlast hid
+        have h1 := noteEvent_changes_other s.index ev eid' hid
+        simp [hs', sNote, h3, hnoteCh, idx0, h1]
+      have holdRep := hrep.2.2.1 eid'
+      have hbound := old_core_event_ne s hreach
+      have hrowId : row.eventId = (toCore s).lastEventId + 1 := by
+        simp [row, recordEdgeRow, hidEv]
+      have hframe :=
+        changesAt_push_edge (toCore s) row eid' hrowId hbound.1 hbound.2.1 hbound.2.2.1 hbound.2.2.2
+      have hneId : eid' ≠ (toCore s).lastEventId + 1 := by
+        intro heq
+        exact hid (by simp [hidEv, heq])
+      have hcoreCh : (toCore s').changesAt eid' = (toCore s).changesAt eid' := by
+        have hf := hframe
+        simp [hneId] at hf
+        have : toCore s' =
+            { toCore s with events := ev :: (toCore s).events, edges := row :: (toCore s).edges } := by
+          have hs'' := applyChecked_recordEdge_eq s ev eid src dst kRetired
+          simp [s', hs'', toCore, reverse_append_row, row]
+        have hch :
+            ({ toCore s with events := ev :: (toCore s).events, edges := row :: (toCore s).edges }).changesAt
+                eid' =
+              ({ toCore s with edges := row :: (toCore s).edges }).changesAt eid' := by
+          simp [GraphState.changesAt]
+        simp [this, hch, hf]
+      simp [holdLook, holdRep, hcoreCh]
+  exact ⟨⟨hkinds, hslots, hchanges, hsets, hclaims, hfrom, hto⟩, hcore⟩
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
