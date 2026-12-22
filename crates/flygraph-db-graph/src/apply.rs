@@ -17,7 +17,7 @@ fn is_seed_kind(k: &str) -> bool {
     k == K_RETIRED || k == K_LEASE
 }
 
-fn next_event(s: &GraphState, now: i64) -> EventRow {
+pub(crate) fn next_event(s: &GraphState, now: i64) -> EventRow {
     EventRow {
         event_id: s.last_event_id() + 1,
         recorded_at: max_ts(s.last_recorded_at(), now),
@@ -161,7 +161,7 @@ fn apply_retire_kind(s: &mut GraphState, ev: &EventRow, kind: &str) {
     });
 }
 
-fn apply_record_node(
+pub(crate) fn apply_record_node(
     s: &mut GraphState,
     ev: &EventRow,
     nid: &str,
@@ -176,22 +176,13 @@ fn apply_record_node(
     });
 }
 
-fn check_node_write(
+pub(crate) fn check_node_write(
     s: &GraphState,
     nid: &str,
     kind: &str,
     value: &Option<String>,
 ) -> Result<(), StoreError> {
-    if !s.kind_active(kind) {
-        return Err(StoreError::InvariantViolation(
-            "INVARIANT: kind unknown or retired".into(),
-        ));
-    }
-    if kind == K_LEASE {
-        return Err(StoreError::InvariantViolation(
-            "INVARIANT: flygraph:lease cannot label a node or an edge".into(),
-        ));
-    }
+    check_record_kind(s, kind)?;
     if s.node_retired(nid) {
         return Err(StoreError::InvariantViolation(
             "INVARIANT: node is permanently retired".into(),
@@ -202,12 +193,40 @@ fn check_node_write(
             "NOT_FOUND: cannot retire unknown node".into(),
         ));
     }
+    check_retire_node_value(kind, value)
+}
+
+fn check_record_kind(s: &GraphState, kind: &str) -> Result<(), StoreError> {
+    if !s.kind_active(kind) {
+        return Err(StoreError::InvariantViolation(
+            "INVARIANT: kind unknown or retired".into(),
+        ));
+    }
+    if kind == K_LEASE {
+        return Err(StoreError::InvariantViolation(
+            "INVARIANT: flygraph:lease cannot label a node or an edge".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_retire_node_value(kind: &str, value: &Option<String>) -> Result<(), StoreError> {
     if kind == K_RETIRED && value.is_some() {
         return Err(StoreError::InvariantViolation(
             "INVARIANT: node retirement value must be None".into(),
         ));
     }
     Ok(())
+}
+
+#[cfg(feature = "compiled-replay-experiment")]
+pub(crate) fn check_record_after_acquire(
+    s: &GraphState,
+    kind: &str,
+    value: &Option<String>,
+) -> Result<(), StoreError> {
+    check_record_kind(s, kind)?;
+    check_retire_node_value(kind, value)
 }
 
 fn apply_record_edge(
@@ -282,7 +301,7 @@ fn check_edge_endpoints(
     Ok(())
 }
 
-fn apply_acquire_claim(
+pub(crate) fn apply_acquire_claim(
     s: &mut GraphState,
     ev: &EventRow,
     nid: &str,
@@ -300,7 +319,7 @@ fn apply_acquire_claim(
     });
 }
 
-fn check_acquire(
+pub(crate) fn check_acquire(
     s: &GraphState,
     ev: &EventRow,
     nid: &str,
@@ -335,7 +354,7 @@ fn check_acquire(
     Ok(())
 }
 
-fn check_retire_claim(s: &GraphState, cid: &str) -> Result<(), StoreError> {
+pub(crate) fn check_retire_claim(s: &GraphState, cid: &str) -> Result<(), StoreError> {
     if s.claim_lease(cid).is_none() {
         return Err(StoreError::NotFound("NOT_FOUND: unknown claim_id".into()));
     }
@@ -347,7 +366,7 @@ fn check_retire_claim(s: &GraphState, cid: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn apply_retire_claim(s: &mut GraphState, ev: &EventRow, cid: &str) {
+pub(crate) fn apply_retire_claim(s: &mut GraphState, ev: &EventRow, cid: &str) {
     let Some(old) = s.claim_lease(cid).cloned() else {
         return;
     };
