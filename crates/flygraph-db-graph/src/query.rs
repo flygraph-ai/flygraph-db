@@ -276,10 +276,7 @@ impl GraphState {
 
     fn event_row(&self, eid: u64) -> Option<&EventRow> {
         let idx = eid.checked_sub(1)? as usize;
-        match self.events.get(idx) {
-            Some(event) if event.event_id == eid => Some(event),
-            _ => self.events.iter().find(|event| event.event_id == eid),
-        }
+        self.events.get(idx).filter(|event| event.event_id == eid)
     }
 
     pub fn recorded_at(&self, eid: u64) -> i64 {

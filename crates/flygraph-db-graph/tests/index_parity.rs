@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flygraph_db::{EventId as LogEventId, EventLog};
 use flygraph_db_graph::{
-    ClaimRow, EdgeRow, EventId, GraphStore, NodeRow, WriteOp, encode_graph_op, encode_graph_state,
+    ClaimRow, EdgeRow, EventId, GraphReader, GraphStore, NodeRow, StoreError, WriteOp,
+    encode_graph_op, encode_graph_state,
 };
 use oracle::graph::{
     ClaimRow as OracleClaim, EdgeRow as OracleEdge, EventRow as OracleEvent,
@@ -470,18 +471,7 @@ fn malformed_payload_is_skipped_on_replay() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn gapped_event_ids(skip: u64) -> [u64; 4] {
-    let mut ids = [1u64, 2, 3, 4];
-    for id in ids.iter_mut().skip(1) {
-        if *id >= skip {
-            *id += 1;
-        }
-    }
-    ids
-}
-
-fn gapped_snapshot(skip: u64) -> OracleState {
-    let ids = gapped_event_ids(skip);
+fn snapshot_with_event_ids(ids: [u64; 4]) -> OracleState {
     let times = [0i64, 40, 50, 90];
     let mut events = Vec::new();
     for i in (0..4).rev() {
@@ -530,43 +520,120 @@ fn gapped_snapshot(skip: u64) -> OracleState {
     }
 }
 
-fn load_gapped_store(skip: u64) -> (PathBuf, GraphStore) {
-    let dir = temp_dir("index-gap");
+fn gapped_event_ids(skip: u64) -> [u64; 4] {
+    let mut ids = [1u64, 2, 3, 4];
+    for id in ids.iter_mut().skip(1) {
+        if *id >= skip {
+            *id += 1;
+        }
+    }
+    ids
+}
+
+fn plant_snapshot(dir: &std::path::Path, state: &OracleState) {
+    let mut log = EventLog::open_existing(dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let payload = oracle_encode_state(state);
+    log.write_snapshot(LogEventId(log.last_seq()), &payload)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+fn plant_and_open(tag: &str, state: &OracleState) -> (PathBuf, Result<GraphStore, StoreError>) {
+    let dir = temp_dir(tag);
     {
         let _store = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
     }
-    {
-        let mut log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-        let payload = oracle_encode_state(&gapped_snapshot(skip));
-        log.write_snapshot(LogEventId(log.last_seq()), &payload)
-            .unwrap_or_else(|e| panic!("{e:?}"));
-    }
-    let store = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-    (dir, store)
+    plant_snapshot(&dir, state);
+    let opened = GraphStore::open_existing(&dir);
+    (dir, opened)
 }
 
-fn assert_gapped_times(store: &mut GraphStore, skip: u64) {
-    let ids = gapped_event_ids(skip);
+fn assert_snapshot_rejected(tag: &str, ids: [u64; 4]) {
+    let (dir, opened) = plant_and_open(tag, &snapshot_with_event_ids(ids));
+    assert!(matches!(opened, Err(StoreError::Storage(_))));
+    let reader = GraphReader::open_dir(&dir);
+    assert!(matches!(reader, Err(StoreError::Storage(_))));
+    let log = EventLog::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(log.last_seq(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn assert_valid_history(store: &mut GraphStore) {
     let times = [0i64, 40, 50, 90];
-    for i in 0..4 {
-        assert_eq!(store.graph_state().recorded_at(ids[i]), times[i]);
+    for (i, time) in times.iter().enumerate() {
+        assert_eq!(store.graph_state().recorded_at((i as u64) + 1), *time);
     }
     let nodes = store.node_history("n1").unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(nodes.len(), 1);
-    assert_eq!(nodes[0].event_id.0, ids[2] as i64);
+    assert_eq!(nodes[0].event_id.0, 3);
     assert_eq!(nodes[0].recorded_at, 50);
     let claims = store
         .claim_history("n1")
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(claims.len(), 1);
-    assert_eq!(claims[0].event_id.0, ids[3] as i64);
+    assert_eq!(claims[0].event_id.0, 4);
     assert_eq!(claims[0].recorded_at, 90);
 }
 
 #[test]
-fn gapped_snapshot_keeps_recorded_at_and_history_times() {
-    let (dir, mut store) = load_gapped_store(2);
-    assert_gapped_times(&mut store, 2);
+fn gapped_snapshot_is_rejected_on_open() {
+    assert_snapshot_rejected("index-gap", gapped_event_ids(2));
+}
+
+#[test]
+fn repeated_snapshot_event_ids_are_rejected_on_open() {
+    assert_snapshot_rejected("index-repeat", [1, 2, 2, 4]);
+}
+
+#[test]
+fn out_of_order_snapshot_event_ids_are_rejected_on_open() {
+    assert_snapshot_rejected("index-order", [1, 3, 2, 4]);
+}
+
+#[test]
+fn wrong_first_snapshot_event_id_is_rejected_on_open() {
+    assert_snapshot_rejected("index-first", [2, 3, 4, 5]);
+}
+
+#[test]
+fn consecutive_snapshot_opens_with_recorded_at_and_history_times() {
+    let (dir, opened) = plant_and_open("index-ok", &snapshot_with_event_ids([1, 2, 3, 4]));
+    let mut store = opened.unwrap_or_else(|e| panic!("{e:?}"));
+    assert_valid_history(&mut store);
+    let reader = GraphReader::open_dir(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(reader.graph_state().recorded_at(4), 90);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graphstore_snapshot_reopens_after_skipped_payload() {
+    let dir = temp_dir("index-skip-snap");
+    let mut store = GraphStore::open(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    store
+        .add_kind(40, "person")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    store
+        .append_raw(45, &[0xff, 0x00])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    store
+        .record_node(50, "n1", "person", Some("ann"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    store
+        .acquire_claim(90, "n1", "ann", 1_000, "c1")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    store.write_snapshot().unwrap_or_else(|e| panic!("{e:?}"));
+    drop(store);
+    let mut reopened = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_valid_history(&mut reopened);
+    reopened
+        .record_node(100, "n2", "person", Some("bob"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    reopened
+        .write_snapshot()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    drop(reopened);
+    let again = GraphStore::open_existing(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(again.graph_state().recorded_at(5), 100);
+    assert_eq!(again.graph_state().last_event_id(), 5);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -621,9 +688,65 @@ proptest! {
     }
 
     #[test]
-    fn gapped_snapshot_event_ids_keep_history_times(skip in 2u64..5) {
-        let (dir, mut store) = load_gapped_store(skip);
-        assert_gapped_times(&mut store, skip);
+    fn gapped_snapshot_event_ids_are_rejected(skip in 2u64..5) {
+        assert_snapshot_rejected("index-gap-prop", gapped_event_ids(skip));
+    }
+
+    #[test]
+    fn repeated_snapshot_event_ids_are_rejected(dup in 1u64..4) {
+        let mut ids = [1u64, 2, 3, 4];
+        ids[dup as usize] = ids[(dup as usize) - 1];
+        assert_snapshot_rejected("index-repeat-prop", ids);
+    }
+
+    #[test]
+    fn out_of_order_snapshot_event_ids_are_rejected(left in 0usize..3) {
+        let mut ids = [1u64, 2, 3, 4];
+        ids.swap(left, left + 1);
+        assert_snapshot_rejected("index-order-prop", ids);
+    }
+
+    #[test]
+    fn wrong_first_snapshot_event_id_is_rejected(first in 0u64..6) {
+        prop_assume!(first != 1);
+        assert_snapshot_rejected("index-first-prop", [first, first + 1, first + 2, first + 3]);
+    }
+
+    #[test]
+    fn consecutive_snapshot_event_ids_open(
+        ops in proptest::collection::vec((1i64..40, arb_op()), 0..8)
+    ) {
+        let dir = temp_dir("index-ok-prop");
+        let mut store = GraphStore::open(&dir).unwrap();
+        store.add_kind(1, "person").unwrap();
+        store.add_kind(2, "link").unwrap();
+        for (i, (now, op)) in ops.iter().enumerate() {
+            apply_store(&mut store, 10 + i as i64 + *now, op);
+        }
+        let before_events: Vec<(u64, i64)> = store
+            .graph_state()
+            .events()
+            .iter()
+            .map(|event| (event.event_id, event.recorded_at))
+            .collect();
+        let before_nodes = store.node_history("n1").unwrap();
+        let before_claims = store.claim_history("n1").unwrap();
+        store.write_snapshot().unwrap();
+        drop(store);
+        let mut reopened = GraphStore::open_existing(&dir).unwrap();
+        let after_events: Vec<(u64, i64)> = reopened
+            .graph_state()
+            .events()
+            .iter()
+            .map(|event| (event.event_id, event.recorded_at))
+            .collect();
+        assert_eq!(after_events, before_events);
+        for (i, (eid, recorded_at)) in after_events.iter().enumerate() {
+            assert_eq!(*eid, (i as u64) + 1);
+            assert_eq!(reopened.graph_state().recorded_at(*eid), *recorded_at);
+        }
+        assert_eq!(reopened.node_history("n1").unwrap(), before_nodes);
+        assert_eq!(reopened.claim_history("n1").unwrap(), before_claims);
         let _ = fs::remove_dir_all(&dir);
     }
 }
