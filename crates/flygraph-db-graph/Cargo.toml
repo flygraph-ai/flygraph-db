@@ -11,6 +11,7 @@ flygraph-db = { path = "../.." }
 [dev-dependencies]
 proptest = "1.12.0"
 flygraph-core = "1.1.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [[bench]]
 name = "arena"
