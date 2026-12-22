@@ -15484,6 +15484,64 @@ theorem mapLookup_remove_none [BEq K] [LawfulBEq K] (m : List (K × V)) (k : K) 
       simp [mapRemove, ih]
     · simp [mapRemove, mapLookup, beq_false_of_ne h, ih]
 
+def tombstoneKeys [BEq K] (slots : LiveSlots K) (keys : List K) : LiveSlots K :=
+  keys.foldl (fun acc key => acc.tombstone key) slots
+
+theorem represents_tombstoneKeys [BEq K] [LawfulBEq K] (slots : LiveSlots K)
+    (keyOf : Nat → Option K) (expected : List Nat) (keys : List K)
+    (hrep : RepresentsSlots slots keyOf expected) :
+    RepresentsSlots (tombstoneKeys slots keys) keyOf
+      (expected.filter fun r =>
+        match keyOf r with
+        | some key => !(keys.contains key)
+        | none => true) := by
+  induction keys generalizing slots expected with
+  | nil =>
+    have hfold : tombstoneKeys slots [] = slots := rfl
+    have hfilter :
+        (expected.filter fun r =>
+            match keyOf r with
+            | some key => !(List.contains ([] : List K) key)
+            | none => true) = expected := by
+      apply List.filter_eq_self.mpr
+      intro r _
+      cases keyOf r <;> simp
+    rw [hfold, hfilter]
+    exact hrep
+  | cons key rest ih =>
+    have htomb := represents_tombstone slots keyOf expected key hrep
+    have hfold : tombstoneKeys slots (key :: rest) =
+        tombstoneKeys (slots.tombstone key) rest := by
+      simp [tombstoneKeys]
+    rw [hfold]
+    have hih := ih (slots.tombstone key)
+      (expected.filter fun r => keyOf r != some key) htomb
+    have hfilter :
+        ((expected.filter fun r => keyOf r != some key).filter fun r =>
+            match keyOf r with
+            | some k => !(rest.contains k)
+            | none => true) =
+          expected.filter fun r =>
+            match keyOf r with
+            | some k => !((key :: rest).contains k)
+            | none => true := by
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro r _
+      cases hk : keyOf r with
+      | none =>
+        simp [hk]
+      | some k =>
+        simp [hk, List.contains_cons]
+        by_cases heq : k = key
+        · subst heq
+          simp
+        · have hbne : (some k != some key) = true := by
+            simp [heq]
+          simp [hbne, heq]
+    rw [hfilter] at hih
+    exact hih
+
 theorem edgeToRows_append_node_retired (nodes : List NodeRow) (edges : List EdgeRow)
     (row : NodeRow) (nid : NodeId) (hkind : row.kind = kRetired) :
     edgeToRows (nodes ++ [row]) edges nid =
