@@ -2209,4 +2209,254 @@ theorem compact_preserves_liveRev [BEq K] (s : LiveSlots K) (keyOf : Nat → Opt
     simp [LiveSlots.liveRev, liveRevOf, hrows, LiveSlots.compact, hskip, LiveSlots.reindex,
       liveRowsOf_replicate_true]
 
+theorem live_same_key_same_slot [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) (i j : Nat) (k : K)
+    (hi : i < s.rows.length) (hj : j < s.rows.length)
+    (hli : slotLive s i = true) (hlj : slotLive s j = true)
+    (hki : keyOf ((listGet? s.rows i).getD 0) = some k)
+    (hkj : keyOf ((listGet? s.rows j).getD 0) = some k) :
+    i = j := by
+  rcases hwf.liveMapped i hi hli with ⟨ki, hlooki, hkeyi⟩
+  rcases hwf.liveMapped j hj hlj with ⟨kj, hlookj, hkeyj⟩
+  have hki' : ki = k := Option.some.inj (hkeyi.symm.trans hki)
+  have hkj' : kj = k := Option.some.inj (hkeyj.symm.trans hkj)
+  subst hki'
+  subst hkj'
+  exact Option.some.inj (hlooki.symm.trans hlookj)
+
+theorem liveRowsOf_drop_succ_true (rows : List Nat) (live : List Bool) (off : Nat)
+    (hlen : rows.length = live.length) (hoff : off < rows.length)
+    (hlive : (listGet? live off).getD false = true) :
+    liveRowsOf (rows.drop off) (live.drop off) =
+      (listGet? rows off).getD 0 :: liveRowsOf (rows.drop (off + 1)) (live.drop (off + 1)) := by
+  induction rows generalizing live off with
+  | nil =>
+    cases hoff
+  | cons r rs ih =>
+    cases live with
+    | nil =>
+      simp at hlen
+    | cons b bs =>
+      cases off with
+      | zero =>
+        have hb : b = true := by
+          simpa [listGet?] using hlive
+        subst hb
+        simp [liveRowsOf_cons_true, listGet?]
+      | succ n =>
+        have hlen' : rs.length = bs.length := Nat.succ.inj hlen
+        have hn : n < rs.length := Nat.lt_of_succ_lt_succ hoff
+        have hlive' : (listGet? bs n).getD false = true := by
+          simpa [listGet?] using hlive
+        have ih' := ih bs n hlen' hn hlive'
+        simpa [List.drop_succ_cons, listGet?] using ih'
+
+theorem liveRowsOf_drop_succ_false (rows : List Nat) (live : List Bool) (off : Nat)
+    (hlen : rows.length = live.length) (hoff : off < rows.length)
+    (hlive : (listGet? live off).getD false = false) :
+    liveRowsOf (rows.drop off) (live.drop off) =
+      liveRowsOf (rows.drop (off + 1)) (live.drop (off + 1)) := by
+  induction rows generalizing live off with
+  | nil =>
+    cases hoff
+  | cons r rs ih =>
+    cases live with
+    | nil =>
+      simp at hlen
+    | cons b bs =>
+      cases off with
+      | zero =>
+        have hb : b = false := by
+          simpa [listGet?] using hlive
+        subst hb
+        simp [liveRowsOf_cons_false]
+      | succ n =>
+        have hlen' : rs.length = bs.length := Nat.succ.inj hlen
+        have hn : n < rs.length := Nat.lt_of_succ_lt_succ hoff
+        have hlive' : (listGet? bs n).getD false = false := by
+          simpa [listGet?] using hlive
+        simpa [List.drop_succ_cons] using ih bs n hlen' hn hlive'
+
+theorem keys_live_suffix_nodup [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) (off : Nat) :
+    (keysOfRows keyOf (liveRowsOf (s.rows.drop off) (s.live.drop off))).Nodup := by
+  induction hrem : s.rows.length - off generalizing off with
+  | zero =>
+    have : s.rows.length ≤ off := Nat.le_of_sub_eq_zero hrem
+    have hrows : s.rows.drop off = [] := List.drop_eq_nil_of_le this
+    have hlive : s.live.drop off = [] := by
+      apply List.drop_eq_nil_of_le
+      simpa [hwf.lenEq] using this
+    simp [hrows, hlive, liveRowsOf, zipLive, keysOfRows]
+  | succ n ih =>
+    have hoff : off < s.rows.length := by
+      have : 0 < s.rows.length - off := by
+        simp [hrem]
+      exact Nat.lt_of_sub_pos this
+    have hliveOff : off < s.live.length := by
+      simpa [hwf.lenEq] using hoff
+    cases hflag : (listGet? s.live off).getD false with
+    | false =>
+      have hdrop := liveRowsOf_drop_succ_false s.rows s.live off hwf.lenEq hoff hflag
+      have hnext : s.rows.length - (off + 1) = n := by
+        have : off + 1 ≤ s.rows.length := Nat.succ_le_of_lt hoff
+        omega
+      simpa [hdrop] using ih (off + 1) hnext
+    | true =>
+      have hdrop := liveRowsOf_drop_succ_true s.rows s.live off hwf.lenEq hoff hflag
+      have hrow : listGet? s.rows off = some s.rows[off] := List.getElem?_eq_getElem hoff
+      have hget : (listGet? s.rows off).getD 0 = s.rows[off] := by
+        simp [hrow]
+      have hliveSlot : slotLive s off = true := hflag
+      rcases hwf.liveMapped off hoff hliveSlot with ⟨k, _, hkey⟩
+      have hkey' : keyOf s.rows[off] = some k := by
+        simpa [hget] using hkey
+      have hnext : s.rows.length - (off + 1) = n := by
+        have : off + 1 ≤ s.rows.length := Nat.succ_le_of_lt hoff
+        omega
+      have htail := ih (off + 1) hnext
+      have hnin : k ∉ keysOfRows keyOf (liveRowsOf (s.rows.drop (off + 1)) (s.live.drop (off + 1))) := by
+        intro hm
+        rcases mem_keysOfRows keyOf _ k hm with ⟨r, hr, hkr⟩
+        have hlenDrop : (s.rows.drop (off + 1)).length = (s.live.drop (off + 1)).length := by
+          simp [hwf.lenEq]
+        rcases live_index_of_mem_liveRows (s.rows.drop (off + 1)) (s.live.drop (off + 1)) r
+            hlenDrop hr with ⟨j, hj, hgetj, hlivej⟩
+        have hidx : off + 1 + j < s.rows.length := by
+          have : j < s.rows.length - (off + 1) := by
+            simpa [List.length_drop] using hj
+          omega
+        have hrowj : listGet? s.rows (off + 1 + j) = some r := by
+          have : listGet? (s.rows.drop (off + 1)) j = some r := hgetj
+          simpa [listGet?, List.getElem?_drop] using this
+        have hliveIdx : slotLive s (off + 1 + j) = true := by
+          have : (listGet? (s.live.drop (off + 1)) j).getD false = true := hlivej
+          simpa [slotLive, listGet?, List.getElem?_drop] using this
+        have hkeyj : keyOf ((listGet? s.rows (off + 1 + j)).getD 0) = some k := by
+          simpa [hrowj] using hkr
+        have hkeyOff : keyOf ((listGet? s.rows off).getD 0) = some k := by
+          simpa [hget] using hkey'
+        have := live_same_key_same_slot s keyOf hwf off (off + 1 + j) k hoff hidx
+          hliveSlot hliveIdx hkeyOff hkeyj
+        omega
+      have hkeys :
+          keysOfRows keyOf (liveRowsOf (s.rows.drop off) (s.live.drop off)) =
+            k :: keysOfRows keyOf (liveRowsOf (s.rows.drop (off + 1)) (s.live.drop (off + 1))) := by
+        simp [hdrop, keysOfRows, hget, hkey']
+      rw [hkeys]
+      exact List.nodup_cons.mpr ⟨hnin, htail⟩
+
+theorem keysOfRows_live_nodup [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) :
+    (keysOfRows keyOf (liveRowsOf s.rows s.live)).Nodup := by
+  simpa using keys_live_suffix_nodup s keyOf hwf 0
+
+theorem compact_preserves_wf [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) :
+    LiveSlotsWF (s.compact keyOf) keyOf := by
+  by_cases hskip : s.rows.length ≤ 2 * s.pos.length + 8
+  · simpa [compact_threshold_skip s keyOf hskip] using hwf
+  · have hre := compact_fire_reindex s keyOf hskip
+    rw [hre]
+    exact reindex_preserves_wf _ keyOf (keysOfRows_live_allSome s keyOf hwf)
+      (keysOfRows_live_nodup s keyOf hwf)
+
+theorem offset_eq_live_row [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) (key : K) (row : Nat)
+    (h : s.offset key = some row) :
+    ∃ i, i < s.rows.length ∧ slotLive s i = true ∧ listGet? s.rows i = some row ∧
+      keyOf row = some key := by
+  unfold LiveSlots.offset at h
+  cases hlook : mapLookup s.pos key with
+  | none =>
+    simp [hlook] at h
+  | some i =>
+    simp [hlook] at h
+    have hs := hwf.posSound key i hlook
+    refine ⟨i, hs.1, hs.2.1, h, ?_⟩
+    have hget : listGet? s.rows i = some row := h
+    have : (listGet? s.rows i).getD 0 = row := by
+      simp [hget]
+    simpa [this] using hs.2.2
+
+theorem offset_none_of_no_live [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) (key : K)
+    (h : mapLookup s.pos key = none) :
+    s.offset key = none := by
+  simp [LiveSlots.offset, h]
+
+theorem live_row_offset [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (hwf : LiveSlotsWF s keyOf) (key : K) (i : Nat)
+    (hi : i < s.rows.length) (hlive : slotLive s i = true)
+    (hkey : keyOf ((listGet? s.rows i).getD 0) = some key) :
+    s.offset key = listGet? s.rows i := by
+  rcases hwf.liveMapped i hi hlive with ⟨k, hlook, hkey'⟩
+  have : k = key := Option.some.inj (hkey'.symm.trans hkey)
+  subst this
+  simp [LiveSlots.offset, hlook]
+
+theorem compact_preserves_offset [BEq K] [LawfulBEq K] (s : LiveSlots K) (keyOf : Nat → Option K)
+    (key : K) (hwf : LiveSlotsWF s keyOf) :
+    (s.compact keyOf).offset key = s.offset key := by
+  by_cases hskip : s.rows.length ≤ 2 * s.pos.length + 8
+  · exact compact_skip_offset s keyOf key hskip
+  · have hwf' := compact_preserves_wf s keyOf hwf
+    have hfire := compact_fire_rows s keyOf hskip
+    cases hlook : mapLookup s.pos key with
+    | none =>
+      cases hL : mapLookup (s.compact keyOf).pos key with
+      | none =>
+        simp [LiveSlots.offset, hlook, hL]
+      | some j =>
+        have hs := hwf'.posSound key j hL
+        have hj : j < (liveRowsOf s.rows s.live).length := by
+          simpa [hfire] using hs.1
+        have hmem : (liveRowsOf s.rows s.live)[j] ∈ liveRowsOf s.rows s.live :=
+          List.getElem_mem hj
+        rcases live_index_of_mem_liveRows s.rows s.live _ hwf.lenEq hmem with
+          ⟨i, hi, hrow, hlive⟩
+        have hkeyi : keyOf ((listGet? s.rows i).getD 0) = some key := by
+          have hget : listGet? (liveRowsOf s.rows s.live) j =
+              some (liveRowsOf s.rows s.live)[j] :=
+            List.getElem?_eq_getElem hj
+          have hcj : (listGet? (s.compact keyOf).rows j).getD 0 =
+              (liveRowsOf s.rows s.live)[j] := by
+            simp [hfire, hget]
+          have hkeyj : keyOf ((listGet? (s.compact keyOf).rows j).getD 0) = some key := hs.2.2
+          have hsame : (liveRowsOf s.rows s.live)[j] = (listGet? s.rows i).getD 0 := by
+            simp [hrow]
+          rw [← hsame, ← hcj]
+          exact hkeyj
+        have hoff := live_row_offset s keyOf hwf key i hi hlive hkeyi
+        have hnone : s.offset key = none := offset_none_of_no_live s keyOf hwf key hlook
+        simp [hnone] at hoff
+        cases hrow.symm.trans hoff.symm
+    | some i =>
+      have hs := hwf.posSound key i hlook
+      have hrow : listGet? s.rows i = some s.rows[i] := List.getElem?_eq_getElem hs.1
+      have hmem : s.rows[i] ∈ liveRowsOf s.rows s.live :=
+        liveRowsOf_mem_index s.rows s.live i hwf.lenEq hs.1 hs.2.1
+      have hsome := keysOfRows_live_allSome s keyOf hwf
+      have hnd := keysOfRows_live_nodup s keyOf hwf
+      rcases List.mem_iff_getElem.mp hmem with ⟨j, hj, hget⟩
+      have hkj : keyOf (liveRowsOf s.rows s.live)[j] = some key := by
+        have : (liveRowsOf s.rows s.live)[j] = s.rows[i] := hget
+        have : keyOf s.rows[i] = some key := by
+          have : (listGet? s.rows i).getD 0 = s.rows[i] := by simp [hrow]
+          simpa [this] using hs.2.2
+        simpa [hget] using this
+      have hidx := lookup_buildPos_index keyOf (liveRowsOf s.rows s.live) 0 j key hsome hnd hj hkj
+      have hpos : mapLookup (s.compact keyOf).pos key = some j := by
+        have hre := compact_fire_reindex s keyOf hskip
+        simpa [hre, LiveSlots.reindex] using hidx
+      have hcoff : listGet? (s.compact keyOf).rows j = some s.rows[i] := by
+        have hjc : j < (s.compact keyOf).rows.length := by
+          simpa [hfire] using hj
+        have : listGet? (s.compact keyOf).rows j = some ((s.compact keyOf).rows[j]'hjc) :=
+          List.getElem?_eq_getElem hjc
+        have heq : (s.compact keyOf).rows[j]'hjc = s.rows[i] := by
+          simpa [hfire] using hget
+        simp [this, heq]
+      simp [LiveSlots.offset, hlook, hrow, hpos, hcoff]
+
 end GraphIndexSpec
