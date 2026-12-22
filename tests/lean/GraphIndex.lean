@@ -4227,10 +4227,73 @@ def SlotsRepresentIndex (idx : GraphIndex) (s : RecState) : Prop :=
     RepresentsSlots idx.activeEdges (edgeSlotKey s.edges) idx.activeEdges.rows ∧
       RepresentsSlots idx.liveLeases (leaseSlotKey s.claims) idx.liveLeases.rows
 
+def SetsRepresent (idx : GraphIndex) (s : GraphState) : Prop :=
+  (∀ nid, listContains idx.nodeExists nid = s.nodeExists nid) ∧
+    (∀ nid, listContains idx.retiredNodes nid = s.nodeRetired nid) ∧
+      (∀ eid, listContains idx.edgeExists eid = s.edgeExists eid) ∧
+        (∀ eid, listContains idx.retiredEdges eid = s.edgeRetired eid) ∧
+          (∀ cid, listContains idx.claimExists cid = s.claimExists cid) ∧
+            (∀ cid, listContains idx.retiredClaims cid = s.claimRetired cid)
+
 def IndexRepresents (s : RecState) : Prop :=
   KindsRepresent s.index (toCore s) ∧
     SlotsRepresentIndex s.index s ∧
-      ChangesRepresent s.index (toCore s)
+      ChangesRepresent s.index (toCore s) ∧
+        SetsRepresent s.index (toCore s) ∧
+          EdgeFromSound s.index s.edges ∧
+            EdgeToSound s.index s.edges
+
+theorem setInsert_contains [BEq K] [LawfulBEq K] (acc : List K) (a k : K) :
+    listContains (setInsert acc a) k = (listContains acc k || a == k) := by
+  unfold setInsert listContains
+  by_cases hin : acc.contains a = true
+  · have hmem : a ∈ acc := by
+      simpa [List.contains_eq_mem] using hin
+    simp [hin, hmem]
+    intro hk
+    subst hk
+    exact hmem
+  · have hin' : acc.contains a = false := by
+      cases hb : acc.contains a <;> simp_all
+    have hmem : a ∉ acc := by
+      simpa [List.contains_eq_mem] using hin'
+    simp [hin', hmem, List.mem_cons]
+    by_cases hk : k = a
+    · subst hk
+      simp
+    · have hbeq : (a == k) = false := beq_false_of_ne (Ne.symm hk)
+      simp [hk, hbeq]
+
+theorem setFold_contains [BEq K] [LawfulBEq K] {α : Type} (keyOf : α → K)
+    (rows : List α) (acc : List K) (k : K) :
+    listContains (rows.foldl (fun acc row => setInsert acc (keyOf row)) acc) k =
+      (listContains acc k || rows.any fun row => keyOf row == k) := by
+  induction rows generalizing acc with
+  | nil =>
+    simp [listContains]
+  | cons row rest ih =>
+    simp [List.foldl_cons, List.any_cons]
+    rw [ih, setInsert_contains]
+    simp [listContains, Bool.or_assoc, Bool.or_comm, Bool.or_left_comm]
+
+theorem retiredFold_contains [BEq K] [LawfulBEq K] {α : Type} (keyOf : α → K) (isRet : α → Bool)
+    (rows : List α) (acc : List K) (k : K) :
+    listContains
+        (rows.foldl (fun acc row => if isRet row then setInsert acc (keyOf row) else acc) acc) k =
+      (listContains acc k || rows.any fun row => keyOf row == k && isRet row) := by
+  induction rows generalizing acc with
+  | nil =>
+    simp [listContains]
+  | cons row rest ih =>
+    simp [List.foldl_cons, List.any_cons]
+    cases hret : isRet row with
+    | false =>
+      rw [ih]
+      simp [hret, listContains]
+    | true =>
+      simp [hret]
+      rw [ih, setInsert_contains]
+      simp [listContains, Bool.or_assoc, Bool.or_comm, Bool.or_left_comm]
 
 def rebuildKindsFrom (kinds : List (Kind × Bool)) (vocab : List VocabRow) : List (Kind × Bool) :=
   vocab.foldl
@@ -4578,6 +4641,158 @@ theorem rebuild_changes_represent (s : RecState) (h : Reachable (toCore s)) :
           simpa [toCore, List.mem_reverse] using he
         exact (hev hev').elim
     simp [hnone, hrows]
+
+theorem any_reverse_eq {α : Type} (xs : List α) (f : α → Bool) :
+    xs.reverse.any f = xs.any f :=
+  List.any_reverse
+
+theorem rebuild_sets_represent (s : RecState) :
+    SetsRepresent (rebuildIndex s) (toCore s) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro nid
+    have hfold := setFold_contains (fun row : NodeRow => row.nodeId) s.nodes [] nid
+    simp [rebuildIndex, toCore, GraphState.nodeExists, listContains] at hfold ⊢
+    exact hfold
+  · intro nid
+    have hfold := retiredFold_contains (fun row : NodeRow => row.nodeId)
+      (fun row => row.kind == kRetired) s.nodes [] nid
+    simp [rebuildIndex, toCore, GraphState.nodeRetired, listContains] at hfold ⊢
+    exact hfold
+  · intro eid
+    have hfold := setFold_contains (fun row : EdgeRow => row.edgeId) s.edges [] eid
+    simp [rebuildIndex, toCore, GraphState.edgeExists, listContains] at hfold ⊢
+    exact hfold
+  · intro eid
+    have hfold := retiredFold_contains (fun row : EdgeRow => row.edgeId)
+      (fun row => row.kind == kRetired) s.edges [] eid
+    simp [rebuildIndex, toCore, GraphState.edgeRetired, listContains] at hfold ⊢
+    exact hfold
+  · intro cid
+    have hfold := setFold_contains (fun row : ClaimRow => row.claimId) s.claims [] cid
+    simp [rebuildIndex, toCore, GraphState.claimExists, listContains] at hfold ⊢
+    exact hfold
+  · intro cid
+    have hfold := retiredFold_contains (fun row : ClaimRow => row.claimId)
+      (fun row => row.kind == kRetired) s.claims [] cid
+    simp [rebuildIndex, toCore, GraphState.claimRetired, listContains] at hfold ⊢
+    exact hfold
+
+theorem pushListMap_lookup_self [BEq K] [LawfulBEq K] (m : List (K × List Nat)) (k : K) (v : Nat) :
+    mapLookup (pushListMap m k v) k = some ((mapLookup m k).getD [] ++ [v]) := by
+  unfold pushListMap
+  cases h : mapLookup m k with
+  | none =>
+    simp [h, mapLookup_insert_eq]
+  | some xs =>
+    simp [h, mapLookup_insert_eq]
+
+theorem pushListMap_lookup_ne [BEq K] [LawfulBEq K] (m : List (K × List Nat)) (k k' : K) (v : Nat)
+    (h : k' ≠ k) :
+    mapLookup (pushListMap m k v) k' = mapLookup m k' := by
+  unfold pushListMap
+  cases hl : mapLookup m k with
+  | none =>
+    simp [hl, mapLookup_insert_ne _ _ _ _ h]
+  | some xs =>
+    simp [hl, mapLookup_insert_ne _ _ _ _ h]
+
+theorem takeWhileEvent_all {α : Type} (eidOf : α → EventId) (e : EventId) (xs : List α)
+    (h : ∀ x ∈ xs, eidOf x = e) :
+    takeWhileEvent e eidOf xs = xs := by
+  induction xs with
+  | nil =>
+    simp [takeWhileEvent]
+  | cons x rest ih =>
+    have hx : eidOf x = e := h x (by simp)
+    have hbeq : (eidOf x == e) = true := by simp [hx]
+    simp [takeWhileEvent, hbeq]
+    exact ih (fun y hy => h y (List.mem_cons_of_mem x hy))
+
+theorem takeWhileEvent_none {α : Type} (eidOf : α → EventId) (e : EventId) (xs : List α)
+    (h : ∀ x ∈ xs, eidOf x ≠ e) :
+    takeWhileEvent e eidOf xs = [] := by
+  induction xs with
+  | nil =>
+    simp [takeWhileEvent]
+  | cons x rest ih =>
+    have hx : eidOf x ≠ e := h x (by simp)
+    have hbeq : (eidOf x == e) = false := beq_false_of_ne hx
+    simp [takeWhileEvent, hbeq]
+
+theorem takeWhileEvent_append_all {α : Type} (eidOf : α → EventId) (e : EventId)
+    (pref rest : List α) (h : ∀ x ∈ pref, eidOf x = e) :
+    takeWhileEvent e eidOf (pref ++ rest) =
+      pref ++ takeWhileEvent e eidOf rest := by
+  induction pref with
+  | nil =>
+    simp
+  | cons x xs ih =>
+    have hx : eidOf x = e := h x (by simp)
+    have hbeq : (eidOf x == e) = true := by simp [hx]
+    simp [takeWhileEvent, hbeq]
+    exact ih (fun y hy => h y (List.mem_cons_of_mem x hy))
+
+theorem takeWhileEvent_append_new {α : Type} (eidOf : α → EventId) (e : EventId)
+    (old new : List α)
+    (hold : ∀ x ∈ old, eidOf x ≠ e)
+    (hnew : ∀ x ∈ new, eidOf x = e) :
+    takeWhileEvent e eidOf (old ++ new).reverse = new.reverse := by
+  have hrevNew : ∀ x ∈ new.reverse, eidOf x = e := by
+    intro x hx
+    exact hnew x (List.mem_reverse.mp hx)
+  have hrevOld : ∀ x ∈ old.reverse, eidOf x ≠ e := by
+    intro x hx
+    exact hold x (List.mem_reverse.mp hx)
+  rw [List.reverse_append, takeWhileEvent_append_all eidOf e new.reverse old.reverse hrevNew,
+    takeWhileEvent_none eidOf e old.reverse hrevOld]
+  simp
+
+theorem filter_append_new {α : Type} (eidOf : α → EventId) (e : EventId)
+    (old new : List α)
+    (hold : ∀ x ∈ old, eidOf x ≠ e)
+    (hnew : ∀ x ∈ new, eidOf x = e) :
+    (old ++ new).filter (fun x => eidOf x == e) = new := by
+  have holdF : ∀ xs : List α, (∀ x ∈ xs, eidOf x ≠ e) → xs.filter (fun x => eidOf x == e) = [] := by
+    intro xs hxs
+    induction xs with
+    | nil =>
+      simp
+    | cons x rest ih =>
+      have hx : eidOf x ≠ e := hxs x (by simp)
+      rw [List.filter_cons, beq_false_of_ne hx]
+      exact ih (fun y hy => hxs y (List.mem_cons_of_mem x hy))
+  have hnewF : ∀ xs : List α, (∀ x ∈ xs, eidOf x = e) → xs.filter (fun x => eidOf x == e) = xs := by
+    intro xs hxs
+    induction xs with
+    | nil =>
+      simp
+    | cons x rest ih =>
+      have hx : eidOf x = e := hxs x (by simp)
+      have hbeq : (eidOf x == e) = true := by simp [hx]
+      rw [List.filter_cons, hbeq]
+      simp [ih (fun y hy => hxs y (List.mem_cons_of_mem x hy))]
+  rw [List.filter_append, holdF old hold, hnewF new hnew]
+  simp
+
+theorem rebuild_represents (s : RecState) (h : Reachable (toCore s)) :
+    KindsRepresent (rebuildIndex s) (toCore s) ∧
+      SlotsRepresentIndex (rebuildIndex s) s ∧
+        ChangesRepresent (rebuildIndex s) (toCore s) ∧
+          SetsRepresent (rebuildIndex s) (toCore s) := by
+  refine ⟨rebuild_kinds_represent s, ?_, rebuild_changes_represent s h, rebuild_sets_represent s⟩
+  exact ⟨rebuild_activeNodes_represents s, rebuild_activeEdges_represents s,
+    rebuild_liveLeases_represents s h⟩
+
+theorem genesis_represents (t0 : Timestamp) :
+    KindsRepresent (rebuildIndex (genesisRec t0)) (GraphState.init t0) ∧
+      SlotsRepresentIndex (rebuildIndex (genesisRec t0)) (genesisRec t0) ∧
+        ChangesRepresent (rebuildIndex (genesisRec t0)) (GraphState.init t0) ∧
+          SetsRepresent (rebuildIndex (genesisRec t0)) (GraphState.init t0) := by
+  have hreach : Reachable (toCore (genesisRec t0)) := by
+    rw [genesis_toCore]
+    exact Reachable.init t0
+  have h := rebuild_represents (genesisRec t0) hreach
+  simpa [genesis_toCore] using h
 
 theorem rebuild_activeEdges_rows (s : RecState) :
     (rebuildIndex s).activeEdges.liveRows = (rebuildIndex s).activeEdges.rows := by
