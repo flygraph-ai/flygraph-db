@@ -21599,6 +21599,311 @@ theorem indexedTrace_remaining_queries (t0 : Timestamp) (ops : List (Timestamp �
   · intro after limit
     exact eventsAfterQ_eq_core s hr.1 after limit
 
+theorem dropActiveEdge_nodeIdsOldest (idx : GraphIndex) (edges : List EdgeRow) (eid : EdgeId) :
+    (dropActiveEdge idx edges eid).nodeIdsOldest = idx.nodeIdsOldest := by
+  unfold dropActiveEdge
+  cases idx.activeEdges.offset eid with
+  | none =>
+    rfl
+  | some off =>
+    cases hg : listGet? edges off with
+    | none =>
+      simp [hg]
+    | some row =>
+      simp [hg]
+
+theorem dropEdgesTouching_nodeIdsOldest (idx : GraphIndex) (edges : List EdgeRow) (nid : NodeId) :
+    (dropEdgesTouching idx edges nid).nodeIdsOldest = idx.nodeIdsOldest := by
+  unfold dropEdgesTouching
+  induction touchingEdgeIds idx edges nid generalizing idx with
+  | nil =>
+    rfl
+  | cons eid rest ih =>
+    have := ih (dropActiveEdge idx edges eid)
+    simpa [dropActiveEdge_nodeIdsOldest] using this
+
+theorem retireNodeIndex_nodeIdsOldest (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (nid : NodeId) :
+    (retireNodeIndex idx nodes edges claims nid).nodeIdsOldest = idx.nodeIdsOldest := by
+  simp [retireNodeIndex, dropLeasesForNode, dropEdgesTouching_nodeIdsOldest]
+
+theorem noteNode_nodeIdsOldest (idx : GraphIndex) (nodes : List NodeRow) (edges : List EdgeRow)
+    (claims : List ClaimRow) (i : Nat) (row : NodeRow)
+    (hget : listGet? nodes i = some row) :
+    (noteNode idx nodes edges claims i).nodeIdsOldest =
+      if listContains idx.nodeExists row.nodeId then idx.nodeIdsOldest
+      else idx.nodeIdsOldest ++ [row.nodeId] := by
+  unfold noteNode
+  simp [hget]
+  by_cases hr : row.kind = kRetired
+  · simp [hr, retireNodeIndex_nodeIdsOldest]
+  · have hr' : (row.kind == kRetired) = false := beq_false_of_ne hr
+    by_cases hret : listContains idx.retiredNodes row.nodeId = true
+    · simp [hr, hr', hret]
+    · have hret' : listContains idx.retiredNodes row.nodeId = false := by
+        cases hb : listContains idx.retiredNodes row.nodeId <;> simp_all
+      simp [hr, hr', hret', bumpActiveNode, hget]
+
+theorem noteVocab_nodeIdsOldest (idx : GraphIndex) (row : VocabRow) :
+    (noteVocab idx row).nodeIdsOldest = idx.nodeIdsOldest := by
+  unfold noteVocab
+  cases row.action <;> rfl
+
+theorem noteEdge_nodeIdsOldest (idx : GraphIndex) (edges : List EdgeRow) (i : Nat) :
+    (noteEdge idx edges i).nodeIdsOldest = idx.nodeIdsOldest := by
+  unfold noteEdge
+  cases hget : listGet? edges i with
+  | none =>
+    rfl
+  | some row =>
+    simp [hget]
+    by_cases hr : row.kind = kRetired
+    · simp [hr, dropActiveEdge_nodeIdsOldest]
+    · simp [hr]
+      by_cases hret : listContains idx.retiredEdges row.edgeId = true
+      · simp [hret]
+      · simp [hret]
+        by_cases hact :
+            nodeActiveIdx
+                  { idx with
+                    edgeExists := setInsert idx.edgeExists row.edgeId
+                    edgeFirst :=
+                      if mapLookup idx.edgeFirst row.edgeId = none then
+                        mapInsert idx.edgeFirst row.edgeId i
+                      else
+                        idx.edgeFirst }
+                  row.srcNodeId = true ∧
+              nodeActiveIdx
+                  { idx with
+                    edgeExists := setInsert idx.edgeExists row.edgeId
+                    edgeFirst :=
+                      if mapLookup idx.edgeFirst row.edgeId = none then
+                        mapInsert idx.edgeFirst row.edgeId i
+                      else
+                        idx.edgeFirst }
+                  row.dstNodeId = true
+        · simp [hact, bumpActiveEdge, dropActiveEdge_nodeIdsOldest, hget]
+        · simp [hact]
+
+theorem noteClaim_nodeIdsOldest (idx : GraphIndex) (claims : List ClaimRow) (i : Nat) :
+    (noteClaim idx claims i).nodeIdsOldest = idx.nodeIdsOldest := by
+  unfold noteClaim
+  cases hget : listGet? claims i with
+  | none =>
+    rfl
+  | some row =>
+    simp [hget]
+    by_cases hr : row.kind = kRetired
+    · simp [hr, dropLiveLease]
+    · simp [hr]
+      by_cases hl :
+          leaseLiveIdx
+              { idx with
+                claimExists := setInsert idx.claimExists row.claimId
+                claimHistory := pushListMap idx.claimHistory row.nodeId i
+                claimLease :=
+                  if row.kind = kLease then mapInsert idx.claimLease row.claimId i
+                  else idx.claimLease }
+              row = true
+      · simp [hl]
+      · simp [hl]
+
+theorem noteEvent_nodeIdsOldest (idx : GraphIndex) (ev : EventRow) :
+    (noteEvent idx ev).nodeIdsOldest = idx.nodeIdsOldest := by
+  unfold noteEvent
+  cases mapLookup idx.changesAt ev.eventId <;> rfl
+
+theorem sealChanges_nodeIdsOldest (s : RecState) :
+    (sealChanges s).nodeIdsOldest = s.index.nodeIdsOldest := by
+  unfold sealChanges
+  cases s.events.getLast? <;> rfl
+
+theorem fold_firstSeen_contains (nodes : List NodeRow) (acc : List NodeId) (nid : NodeId) :
+    listContains
+        (nodes.foldl (fun acc row => if listContains acc row.nodeId then acc else acc ++ [row.nodeId])
+          acc)
+        nid =
+      (listContains acc nid || nodes.any fun r => r.nodeId == nid) := by
+  induction nodes generalizing acc with
+  | nil =>
+    simp
+  | cons row rest ih =>
+    simp [List.foldl_cons, List.any_cons]
+    by_cases hin : listContains acc row.nodeId = true
+    · simp [hin, ih]
+      by_cases heq : row.nodeId = nid
+      · subst heq
+        simp [hin]
+      · have hbeq : (row.nodeId == nid) = false := beq_false_of_ne heq
+        simp [hbeq]
+    · have hin' : listContains acc row.nodeId = false := by
+        cases hb : listContains acc row.nodeId <;> simp_all
+      simp [hin', ih]
+      by_cases heq : row.nodeId = nid
+      · subst heq
+        simp [listContains, hin']
+      · have hbeq : (row.nodeId == nid) = false := beq_false_of_ne heq
+        have hmem : listContains (acc ++ [row.nodeId]) nid = listContains acc nid := by
+          simp [listContains, List.contains_append, heq, Ne.symm heq]
+        simp [hmem, hbeq]
+
+theorem mem_firstSeenIds (nodes : List NodeRow) (nid : NodeId) :
+    listContains (firstSeenIds nodes) nid = nodes.any fun r => r.nodeId == nid := by
+  simpa [firstSeenIds, listContains] using fold_firstSeen_contains nodes [] nid
+
+theorem firstSeenIds_append (nodes : List NodeRow) (row : NodeRow) :
+    firstSeenIds (nodes ++ [row]) =
+      if listContains (firstSeenIds nodes) row.nodeId then firstSeenIds nodes
+      else firstSeenIds nodes ++ [row.nodeId] := by
+  unfold firstSeenIds
+  rw [List.foldl_append]
+  simp [List.foldl_cons]
+
+theorem nodeExists_eq_firstSeen (s : RecState) (hrep : IndexRepresents s) (nid : NodeId) :
+    listContains s.index.nodeExists nid = listContains (firstSeenIds s.nodes) nid := by
+  have h := nodeExistsQ_eq_core s hrep nid
+  have hcore : (toCore s).nodeExists nid = s.nodes.any fun r => r.nodeId == nid := by
+    simp [toCore, GraphState.nodeExists, List.any_reverse]
+  rw [mem_firstSeenIds]
+  simpa [nodeExistsQ, hcore] using h
+
+theorem noteNode_preserves_nodeIdsOldest (idx : GraphIndex) (nodes : List NodeRow)
+    (edges : List EdgeRow) (claims : List ClaimRow) (row : NodeRow)
+    (hids : NodeIdsOldestRepresent idx nodes)
+    (hex : listContains idx.nodeExists row.nodeId =
+      listContains (firstSeenIds nodes) row.nodeId) :
+    NodeIdsOldestRepresent (noteNode idx (nodes ++ [row]) edges claims nodes.length)
+      (nodes ++ [row]) := by
+  have hget : listGet? (nodes ++ [row]) nodes.length = some row :=
+    listGet?_append_last nodes row
+  have hnote := noteNode_nodeIdsOldest idx (nodes ++ [row]) edges claims nodes.length row hget
+  unfold NodeIdsOldestRepresent
+  rw [hnote, hids, firstSeenIds_append, hex]
+
+theorem nodeIdsOldest_congr (idx idx' : GraphIndex) (nodes nodes' : List NodeRow)
+    (hidx : idx'.nodeIdsOldest = idx.nodeIdsOldest) (hnodes : nodes' = nodes)
+    (hrep : NodeIdsOldestRepresent idx nodes) :
+    NodeIdsOldestRepresent idx' nodes' := by
+  simpa [NodeIdsOldestRepresent, hidx, hnodes] using hrep
+
+theorem applyChecked_preserves_nodeIdsOldest (s : RecState) (now : Timestamp) (op : WriteOp)
+    (hrep : IndexRepresents s) (hids : NodeIdsOldestRepresent s.index s.nodes) :
+    NodeIdsOldestRepresent (applyChecked s (nextEventRec s now) op).index
+      (applyChecked s (nextEventRec s now) op).nodes := by
+  let ev := nextEventRec s now
+  have hnote : NodeIdsOldestRepresent (noteEvent s.index ev) s.nodes :=
+    nodeIdsOldest_congr s.index (noteEvent s.index ev) s.nodes s.nodes
+      (noteEvent_nodeIdsOldest s.index ev) rfl hids
+  cases op with
+  | addKind k =>
+    have happ :
+        (applyChecked s ev (.addKind k)).index.nodeIdsOldest = s.index.nodeIdsOldest ∧
+          (applyChecked s ev (.addKind k)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_nodeIdsOldest, noteVocab_nodeIdsOldest, sealChanges_nodeIdsOldest]
+    exact nodeIdsOldest_congr s.index _ s.nodes _ happ.1 happ.2 hids
+  | retireKind k =>
+    have happ :
+        (applyChecked s ev (.retireKind k)).index.nodeIdsOldest = s.index.nodeIdsOldest ∧
+          (applyChecked s ev (.retireKind k)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_nodeIdsOldest, noteVocab_nodeIdsOldest, sealChanges_nodeIdsOldest]
+    exact nodeIdsOldest_congr s.index _ s.nodes _ happ.1 happ.2 hids
+  | recordNode nid k val =>
+    let row : NodeRow := { eventId := ev.eventId, nodeId := nid, kind := k, value := val }
+    have hnodes : (s.nodes ++ [row]).length - 1 = s.nodes.length := by
+      simp
+    have hex : listContains (noteEvent s.index ev).nodeExists row.nodeId =
+        listContains (firstSeenIds s.nodes) row.nodeId := by
+      rw [noteEvent_nodeExists]
+      exact nodeExists_eq_firstSeen s hrep row.nodeId
+    have hpres :=
+      noteNode_preserves_nodeIdsOldest (noteEvent s.index ev) s.nodes s.edges s.claims row hnote hex
+    have happ :
+        (applyChecked s ev (.recordNode nid k val)).index.nodeIdsOldest =
+            (noteNode (noteEvent s.index ev) (s.nodes ++ [row]) s.edges s.claims s.nodes.length).nodeIdsOldest ∧
+          (applyChecked s ev (.recordNode nid k val)).nodes = s.nodes ++ [row] := by
+      unfold applyChecked
+      simp [row, hnodes, sealChanges_nodeIdsOldest]
+    exact nodeIdsOldest_congr _ _ _ _ happ.1 happ.2 hpres
+  | recordEdge eid src dst k =>
+    have happ :
+        (applyChecked s ev (.recordEdge eid src dst k)).index.nodeIdsOldest =
+            s.index.nodeIdsOldest ∧
+          (applyChecked s ev (.recordEdge eid src dst k)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_nodeIdsOldest, noteEdge_nodeIdsOldest, sealChanges_nodeIdsOldest]
+    exact nodeIdsOldest_congr s.index _ s.nodes _ happ.1 happ.2 hids
+  | acquireClaim nid holder exp cid =>
+    have happ :
+        (applyChecked s ev (.acquireClaim nid holder exp cid)).index.nodeIdsOldest =
+            s.index.nodeIdsOldest ∧
+          (applyChecked s ev (.acquireClaim nid holder exp cid)).nodes = s.nodes := by
+      unfold applyChecked
+      simp [noteEvent_nodeIdsOldest, noteClaim_nodeIdsOldest, sealChanges_nodeIdsOldest]
+    exact nodeIdsOldest_congr s.index _ s.nodes _ happ.1 happ.2 hids
+  | retireClaim cid =>
+    cases hQ : claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } cid with
+    | none =>
+      have happ :
+          (applyChecked s ev (.retireClaim cid)).index.nodeIdsOldest = s.index.nodeIdsOldest ∧
+            (applyChecked s ev (.retireClaim cid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_nodeIdsOldest]
+      exact nodeIdsOldest_congr s.index _ s.nodes _ happ.1 happ.2 hids
+    | some old =>
+      have happ :
+          (applyChecked s ev (.retireClaim cid)).index.nodeIdsOldest = s.index.nodeIdsOldest ∧
+            (applyChecked s ev (.retireClaim cid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_nodeIdsOldest, noteClaim_nodeIdsOldest, sealChanges_nodeIdsOldest]
+      exact nodeIdsOldest_congr s.index _ s.nodes _ happ.1 happ.2 hids
+  | transferClaim oldCid newHolder newExp newCid =>
+    cases hQ : claimLeaseQ { s with events := s.events ++ [ev], index := noteEvent s.index ev } oldCid with
+    | none =>
+      have happ :
+          (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.nodeIdsOldest =
+              s.index.nodeIdsOldest ∧
+            (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_nodeIdsOldest]
+      exact nodeIdsOldest_congr s.index _ s.nodes _ happ.1 happ.2 hids
+    | some old =>
+      have happ :
+          (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).index.nodeIdsOldest =
+              s.index.nodeIdsOldest ∧
+            (applyChecked s ev (.transferClaim oldCid newHolder newExp newCid)).nodes = s.nodes := by
+        unfold applyChecked
+        simp [hQ, noteEvent_nodeIdsOldest, noteClaim_nodeIdsOldest, sealChanges_nodeIdsOldest]
+      exact nodeIdsOldest_congr s.index _ s.nodes _ happ.1 happ.2 hids
+
+theorem indexedTrace_nodeIdsOldest (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s) :
+    NodeIdsOldestRepresent s.index s.nodes := by
+  induction h with
+  | genesis =>
+    exact genesis_nodeIdsOldest_represent t0
+  | step ops s now op eid g' hs hstep ih =>
+    have hr := indexedTrace_represents t0 ops s hs
+    exact applyChecked_preserves_nodeIdsOldest s now op hr.1 ih
+
+theorem indexedTrace_unclaimed_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : IndexedTrace t0 ops s)
+    (allOf noneOf : List Kind) (now : Timestamp) (limit : Nat) :
+    unclaimedNodesQ s allOf noneOf now limit =
+      (toCore s).unclaimedNodes allOf noneOf now limit := by
+  have hr := indexedTrace_represents t0 ops s h
+  exact unclaimedNodesQ_eq_core s hr.2 hr.1 (indexedTrace_carriedKinds t0 ops s h)
+    (indexedTrace_nodeIdsOldest t0 ops s h) allOf noneOf now limit
+
+theorem checkTrace_unclaimed_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
+    (s : RecState) (h : CheckTrace t0 ops s)
+    (allOf noneOf : List Kind) (now : Timestamp) (limit : Nat) :
+    unclaimedNodesQ s allOf noneOf now limit =
+      (toCore s).unclaimedNodes allOf noneOf now limit :=
+  indexedTrace_unclaimed_queries t0 ops s (checkTrace_to_indexed t0 ops s h)
+    allOf noneOf now limit
+
 theorem checkTrace_remaining_queries (t0 : Timestamp) (ops : List (Timestamp × WriteOp))
     (s : RecState) (h : CheckTrace t0 ops s) :
     (∀ now, activeClaimsQ s now = (toCore s).activeClaims now) ∧
