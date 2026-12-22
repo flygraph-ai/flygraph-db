@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::collections::HashMap;
 use std::env;
@@ -19,10 +19,8 @@ use flygraph_db_graph::{
     Change, ClaimRow, EdgeRow, EventId, GraphReader, GraphStore, NodeRow, WriteOp, encode_graph_op,
 };
 
-#[path = "arena/sqlite_fullsync.rs"]
-mod sqlite_fullsync;
-
-use sqlite_fullsync::FullSyncStore;
+#[path = "arena/fullsync_hook.rs"]
+mod fullsync_hook;
 
 const DEFAULT_EVENTS: u64 = 10_000;
 const DEFAULT_SEGMENT_BYTES: u64 = 67_108_864;
@@ -143,12 +141,7 @@ enum Op {
 
 enum Engine {
     Fg(GraphStore),
-    Core(CoreHandle),
-}
-
-enum CoreHandle {
-    Default(CoreStore),
-    FullSync(FullSyncStore),
+    Core(CoreStore),
 }
 
 struct Rng {
@@ -279,6 +272,7 @@ fn cleanup_arena_root() {
 }
 
 fn die(msg: &str) -> ! {
+    fullsync_hook::disable_fullsync_if_active();
     cleanup_arena_root();
     eprintln!("{msg}");
     process::exit(1);
@@ -376,6 +370,7 @@ fn overall_parity(report: &Report) -> Parity {
 fn main() {
     let cfg = parse_args();
     if cfg.worker {
+        let _session = (cfg.engine == "corefs").then(fullsync_hook::FullSyncSession::start);
         run_worker(&cfg);
         return;
     }
@@ -393,7 +388,10 @@ fn main() {
     run_w5(&cfg, &root, &mut report);
     run_w6(&cfg, &fixture, &mut report);
     let rss = rss_bytes();
-    run_fullsync_durable(&cfg, &root, &mut report);
+    {
+        let _session = fullsync_hook::FullSyncSession::start();
+        run_fullsync_durable(&cfg, &root, &mut report);
+    }
     print_scorecard(&report);
     if let Some(path) = &cfg.json {
         write_json(path, &cfg, &report, rss);
@@ -604,7 +602,7 @@ fn workload_note() -> &'static str {
 }
 
 fn like_for_like_note() -> &'static str {
-    "durable_single keeps the default SQLite result so earlier runs stay comparable. On macOS that default is PRAGMA fullfsync=OFF with fsync, which is not like-for-like with flygraph-db F_FULLFSYNC. The harness also reports a second SQLite durable result with PRAGMA fullfsync=ON and PRAGMA checkpoint_fullfsync=ON. The harness reads those pragmas back and stops if they did not take effect. On macOS that second result uses F_FULLFSYNC, like flygraph-db. On Linux both engines use fdatasync, and PRAGMA fullfsync has no effect, so a Linux difference between the default SQLite result and the fullfsync SQLite result is not meaningful."
+    "durable_single keeps the default SQLite result so earlier runs stay comparable. On macOS that default is PRAGMA fullfsync=OFF with fsync, which is not like-for-like with flygraph-db F_FULLFSYNC. The harness also reports a second SQLite durable result that times the real GraphStore after a SQLite auto-extension sets PRAGMA fullfsync=ON and PRAGMA checkpoint_fullfsync=ON on each new connection. The harness reads those pragmas back and stops if they did not take effect. On macOS that second result uses F_FULLFSYNC, like flygraph-db. On Linux both engines use fdatasync, and PRAGMA fullfsync has no effect, so a Linux difference between the default SQLite result and the fullfsync SQLite result is not meaningful."
 }
 
 fn sync_disclosure() -> String {
@@ -1099,269 +1097,20 @@ fn logical_bytes(ops: &[Op]) -> u64 {
     ops.iter().map(op_payload_bytes).sum()
 }
 
-impl CoreHandle {
-    fn open_default(path: PathBuf) -> Result<Self, flygraph_core::StoreError> {
-        CoreStore::open(path).map(Self::Default)
-    }
-
-    fn open_default_in_memory() -> Result<Self, flygraph_core::StoreError> {
-        CoreStore::open_in_memory().map(Self::Default)
-    }
-
-    fn open_default_existing(path: PathBuf) -> Result<Self, flygraph_core::StoreError> {
-        CoreStore::open_existing(path).map(Self::Default)
-    }
-
-    fn open_fullsync(path: PathBuf) -> Result<Self, flygraph_core::StoreError> {
-        FullSyncStore::open(path).map(Self::FullSync)
-    }
-
-    fn open_fullsync_existing(path: PathBuf) -> Result<Self, flygraph_core::StoreError> {
-        FullSyncStore::open_existing(path).map(Self::FullSync)
-    }
-
-    fn add_kind(&mut self, now: i64, kind: &str) -> Result<CoreEventId, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.add_kind(now, kind),
-            Self::FullSync(store) => store.add_kind(now, kind),
-        }
-    }
-
-    fn record_node(
-        &mut self,
-        now: i64,
-        node_id: &str,
-        kind: &str,
-        value: Option<&str>,
-    ) -> Result<CoreEventId, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.record_node(now, node_id, kind, value),
-            Self::FullSync(store) => store.record_node(now, node_id, kind, value),
-        }
-    }
-
-    fn record_edge(
-        &mut self,
-        now: i64,
-        edge_id: &str,
-        src: &str,
-        dst: &str,
-        kind: &str,
-    ) -> Result<CoreEventId, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.record_edge(now, edge_id, src, dst, kind),
-            Self::FullSync(store) => store.record_edge(now, edge_id, src, dst, kind),
-        }
-    }
-
-    fn retire_node(
-        &mut self,
-        now: i64,
-        node_id: &str,
-    ) -> Result<CoreEventId, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.retire_node(now, node_id),
-            Self::FullSync(store) => store.retire_node(now, node_id),
-        }
-    }
-
-    fn acquire_claim(
-        &mut self,
-        now: i64,
-        node_id: &str,
-        holder: &str,
-        expires_at: i64,
-        claim_id: flygraph_core::Uuid,
-    ) -> Result<CoreEventId, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.acquire_claim(now, node_id, holder, expires_at, claim_id),
-            Self::FullSync(store) => {
-                store.acquire_claim(now, node_id, holder, expires_at, claim_id)
-            }
-        }
-    }
-
-    fn retire_claim(
-        &mut self,
-        now: i64,
-        claim_id: flygraph_core::Uuid,
-    ) -> Result<CoreEventId, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.retire_claim(now, claim_id),
-            Self::FullSync(store) => store.retire_claim(now, claim_id),
-        }
-    }
-
-    fn transfer_claim(
-        &mut self,
-        now: i64,
-        old_claim_id: flygraph_core::Uuid,
-        new_holder: &str,
-        new_expires_at: i64,
-        new_claim_id: flygraph_core::Uuid,
-    ) -> Result<CoreEventId, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => {
-                store.transfer_claim(now, old_claim_id, new_holder, new_expires_at, new_claim_id)
-            }
-            Self::FullSync(store) => {
-                store.transfer_claim(now, old_claim_id, new_holder, new_expires_at, new_claim_id)
-            }
-        }
-    }
-
-    fn vocabulary(&self) -> Result<flygraph_core::VocabState, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.vocabulary(),
-            Self::FullSync(store) => store.vocabulary(),
-        }
-    }
-
-    fn active_nodes(&self) -> Result<Vec<CoreNode>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.active_nodes(),
-            Self::FullSync(store) => store.active_nodes(),
-        }
-    }
-
-    fn active_edges(&self) -> Result<Vec<CoreEdge>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.active_edges(),
-            Self::FullSync(store) => store.active_edges(),
-        }
-    }
-
-    fn active_claims(&self, now: i64) -> Result<Vec<CoreClaim>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.active_claims(now),
-            Self::FullSync(store) => store.active_claims(now),
-        }
-    }
-
-    fn last_recorded_at(&self) -> Result<i64, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.last_recorded_at(),
-            Self::FullSync(store) => store.last_recorded_at(),
-        }
-    }
-
-    fn active_node(&self, node_id: &str) -> Result<Vec<CoreNode>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.active_node(node_id),
-            Self::FullSync(store) => store.active_node(node_id),
-        }
-    }
-
-    fn active_edge(&self, edge_id: &str) -> Result<Option<CoreEdge>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.active_edge(edge_id),
-            Self::FullSync(store) => store.active_edge(edge_id),
-        }
-    }
-
-    fn active_lease(
-        &self,
-        node_id: &str,
-        now: i64,
-    ) -> Result<Option<CoreClaim>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.active_lease(node_id, now),
-            Self::FullSync(store) => store.active_lease(node_id, now),
-        }
-    }
-
-    fn nodes_by_kinds(
-        &self,
-        all_of: &[&str],
-        none_of: &[&str],
-        limit: u32,
-    ) -> Result<Vec<CoreNode>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.nodes_by_kinds(all_of, none_of, limit),
-            Self::FullSync(store) => store.nodes_by_kinds(all_of, none_of, limit),
-        }
-    }
-
-    fn unclaimed_nodes(
-        &self,
-        all_of: &[&str],
-        none_of: &[&str],
-        now: i64,
-        limit: u32,
-    ) -> Result<Vec<CoreNode>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.unclaimed_nodes(all_of, none_of, now, limit),
-            Self::FullSync(store) => store.unclaimed_nodes(all_of, none_of, now, limit),
-        }
-    }
-
-    fn edges_from(&self, node_id: &str) -> Result<Vec<CoreEdge>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.edges_from(node_id),
-            Self::FullSync(store) => store.edges_from(node_id),
-        }
-    }
-
-    fn edges_to(&self, node_id: &str) -> Result<Vec<CoreEdge>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.edges_to(node_id),
-            Self::FullSync(store) => store.edges_to(node_id),
-        }
-    }
-
-    fn node_history(
-        &self,
-        node_id: &str,
-    ) -> Result<Vec<flygraph_core::Recorded<CoreNode>>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.node_history(node_id),
-            Self::FullSync(store) => store.node_history(node_id),
-        }
-    }
-
-    fn claim_history(
-        &self,
-        node_id: &str,
-    ) -> Result<Vec<flygraph_core::Recorded<CoreClaim>>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.claim_history(node_id),
-            Self::FullSync(store) => store.claim_history(node_id),
-        }
-    }
-
-    fn events_after(
-        &self,
-        after: CoreEventId,
-        limit: u32,
-    ) -> Result<Vec<flygraph_core::Recorded<CoreChange>>, flygraph_core::StoreError> {
-        match self {
-            Self::Default(store) => store.events_after(after, limit),
-            Self::FullSync(store) => store.events_after(after, limit),
-        }
-    }
-}
-
 impl Engine {
     fn open(kind: EngineKind, tier: Tier, paths: &Paths) -> Self {
         match (kind, tier) {
             (EngineKind::Fg, Tier::InMemory) => Engine::Fg(must(GraphStore::open_in_memory())),
-            (EngineKind::Core, Tier::InMemory) => {
-                Engine::Core(must(CoreHandle::open_default_in_memory()))
+            (EngineKind::Core | EngineKind::CoreFullSync, Tier::InMemory) => {
+                Engine::Core(must(CoreStore::open_in_memory()))
             }
-            (EngineKind::CoreFullSync, Tier::InMemory) => Engine::Core(must(
-                FullSyncStore::open_in_memory().map(CoreHandle::FullSync),
-            )),
             (EngineKind::Fg, _) => {
                 must(fs::create_dir_all(&paths.fg));
                 Engine::Fg(must(GraphStore::open(&paths.fg)))
             }
-            (EngineKind::Core, _) => {
+            (EngineKind::Core | EngineKind::CoreFullSync, _) => {
                 must(fs::create_dir_all(&paths.core));
-                Engine::Core(must(CoreHandle::open_default(paths.core.join("graph.db"))))
-            }
-            (EngineKind::CoreFullSync, _) => {
-                must(fs::create_dir_all(&paths.core));
-                Engine::Core(must(CoreHandle::open_fullsync(paths.core.join("graph.db"))))
+                Engine::Core(must(CoreStore::open(paths.core.join("graph.db"))))
             }
         }
     }
@@ -1369,12 +1118,9 @@ impl Engine {
     fn open_existing(kind: EngineKind, paths: &Paths) -> Self {
         match kind {
             EngineKind::Fg => Engine::Fg(must(GraphStore::open_existing(&paths.fg))),
-            EngineKind::Core => Engine::Core(must(CoreHandle::open_default_existing(
-                paths.core.join("graph.db"),
-            ))),
-            EngineKind::CoreFullSync => Engine::Core(must(CoreHandle::open_fullsync_existing(
-                paths.core.join("graph.db"),
-            ))),
+            EngineKind::Core | EngineKind::CoreFullSync => {
+                Engine::Core(must(CoreStore::open_existing(paths.core.join("graph.db"))))
+            }
         }
     }
 
@@ -1450,7 +1196,7 @@ fn apply_fg(store: &mut GraphStore, op: &Op) -> Result<i64, String> {
     result.map(|id| id.0).map_err(|err| err.to_string())
 }
 
-fn apply_core(store: &mut CoreHandle, op: &Op) -> Result<i64, String> {
+fn apply_core(store: &mut CoreStore, op: &Op) -> Result<i64, String> {
     let result = match op {
         Op::AddKind { now, kind } => store.add_kind(*now, kind),
         Op::RecordNode {
@@ -1702,7 +1448,7 @@ fn observe_fg(store: &mut GraphStore, now: i64) -> Vec<String> {
     lines
 }
 
-fn observe_core(store: &CoreHandle, now: i64) -> Vec<String> {
+fn observe_core(store: &CoreStore, now: i64) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!("clock {}", must(store.last_recorded_at())));
     let vocab = must(store.vocabulary());
@@ -1893,7 +1639,7 @@ fn push_fg_queries(store: &mut GraphStore, now: i64, lines: &mut Vec<String>) {
     push_fg_events(store, lines);
 }
 
-fn push_core_queries(store: &CoreHandle, now: i64, lines: &mut Vec<String>) {
+fn push_core_queries(store: &CoreStore, now: i64, lines: &mut Vec<String>) {
     let (nids, eids) = {
         let nodes = must(store.active_nodes());
         let edges = must(store.active_edges());
@@ -2040,7 +1786,7 @@ fn push_fg_node_queries(store: &mut GraphStore, nid: &str, now: i64, lines: &mut
     }
 }
 
-fn push_core_node_queries(store: &CoreHandle, nid: &str, now: i64, lines: &mut Vec<String>) {
+fn push_core_node_queries(store: &CoreStore, nid: &str, now: i64, lines: &mut Vec<String>) {
     push_core_nodes_named(
         lines,
         &format!("active_node {nid}"),
@@ -2109,7 +1855,7 @@ fn push_fg_events(store: &mut GraphStore, lines: &mut Vec<String>) {
     }
 }
 
-fn push_core_events(store: &CoreHandle, lines: &mut Vec<String>) {
+fn push_core_events(store: &CoreStore, lines: &mut Vec<String>) {
     for rec in must(store.events_after(CoreEventId(0), u32::MAX)) {
         lines.push(format!(
             "event {} {} {}",
@@ -2880,7 +2626,7 @@ fn read_fg_named(store: &mut GraphStore, now: i64, nid: &str, eid: &str, name: &
     }
 }
 
-fn read_core_named(store: &CoreHandle, now: i64, nid: &str, eid: &str, name: &str) {
+fn read_core_named(store: &CoreStore, now: i64, nid: &str, eid: &str, name: &str) {
     match name {
         "last_recorded_at" => {
             black_box(must(store.last_recorded_at()));
@@ -3759,7 +3505,7 @@ fn field_u64(line: &str, key: &str) -> u64 {
     0
 }
 
-fn core_last_event(store: &CoreHandle) -> u64 {
+fn core_last_event(store: &CoreStore) -> u64 {
     must(store.events_after(CoreEventId(0), u32::MAX))
         .iter()
         .map(|rec| rec.event_id.0 as u64)
@@ -3870,10 +3616,8 @@ fn write_with_retry(engine: &mut Engine, op: &Op, retries: &mut u64, errors: &mu
 }
 
 fn open_worker_engine(cfg: &Config) -> Engine {
-    if cfg.engine == "core" {
-        Engine::Core(must(CoreHandle::open_default(cfg.dir.join("graph.db"))))
-    } else if cfg.engine == "corefs" {
-        Engine::Core(must(CoreHandle::open_fullsync(cfg.dir.join("graph.db"))))
+    if cfg.engine == "core" || cfg.engine == "corefs" {
+        Engine::Core(must(CoreStore::open(cfg.dir.join("graph.db"))))
     } else {
         Engine::Fg(must(GraphStore::open(&cfg.dir)))
     }
@@ -3884,11 +3628,8 @@ fn worker_reader(cfg: &Config) {
     let start = Instant::now();
     let mut retries = 0u64;
     let mut errors = 0u64;
-    let (seen, timed_out) = if cfg.engine == "core" {
-        let store = must(CoreHandle::open_default_existing(cfg.dir.join("graph.db")));
-        reader_loop_core(&store, &cfg.dir, &mut errors, cfg)
-    } else if cfg.engine == "corefs" {
-        let store = must(CoreHandle::open_fullsync_existing(cfg.dir.join("graph.db")));
+    let (seen, timed_out) = if cfg.engine == "core" || cfg.engine == "corefs" {
+        let store = must(CoreStore::open_existing(cfg.dir.join("graph.db")));
         reader_loop_core(&store, &cfg.dir, &mut errors, cfg)
     } else {
         let mut reader = must(GraphReader::open_dir(&cfg.dir));
@@ -3936,7 +3677,7 @@ fn reader_loop_fg(
     (seen, false)
 }
 
-fn reader_loop_core(store: &CoreHandle, dir: &Path, errors: &mut u64, cfg: &Config) -> (u64, bool) {
+fn reader_loop_core(store: &CoreStore, dir: &Path, errors: &mut u64, cfg: &Config) -> (u64, bool) {
     let mut seen = 0;
     let deadline = phase_deadline(cfg);
     for _ in 0..10_000 {

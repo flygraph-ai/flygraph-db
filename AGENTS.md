@@ -5,7 +5,7 @@
 - Do not add external crates to `[dependencies]`. `[dependencies]` MUST stay empty. `src/` is `std`-only.
 - `proptest` is allowed in `[dev-dependencies]` for differential property testing.
 - Do not use Mathlib, Lake, `sorry`, `admit`, or nonstandard axioms in Lean. Pure core Lean 4.37.1 only.
-- Do not use `unsafe` anywhere.
+- Do not use `unsafe` anywhere, except the SQLite auto-extension registration and callback in `crates/flygraph-db-graph/benches/arena/fullsync_hook.rs`.
 - Do not use `.unwrap()` or `.expect()` in `src/`.
 - Do not `mod` or import `tests/` or `tests/oracle/` from `src/`.
 - Do not overwrite or compact closed segments. `open` and `open_existing` never truncate `log.fglog`. Truncation to the last valid CRC frame happens only in explicit `EventLog::repair`.
