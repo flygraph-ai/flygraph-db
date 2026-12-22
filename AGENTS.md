@@ -32,6 +32,14 @@ lean --root tests/lean -o tests/lean/FlygraphCore.olean tests/lean/FlygraphCore.
 LEAN_PATH=tests/lean lean --root tests/lean -o tests/lean/GraphBridge.olean tests/lean/GraphBridge.lean
 LEAN_PATH=tests/lean lean --root tests/lean tests/lean/GraphTrace.lean
 LEAN_PATH=tests/lean lean --root tests/lean -o tests/lean/CompiledReplay.olean tests/lean/CompiledReplay.lean
+cp tests/lean/revised/R*.lean /tmp/flygraph-lean/
+for f in /tmp/flygraph-lean/R*.lean; do
+  m=$(basename "$f" .lean)
+  [ "$m" = Reader ] && continue
+  status=0
+  out=$(LEAN_PATH=/tmp/flygraph-lean lean --root /tmp/flygraph-lean -o "/tmp/flygraph-lean/$m.olean" "$f" 2>&1) || status=$?
+  if [ -n "$out" ] || [ "$status" -ne 0 ]; then printf '%s\n' "$out"; exit 1; fi
+done
 ```
 Lean compiles `tests/lean/EventLog.lean` to `.olean`, then `Index.lean`, `Segments.lean`, `Snapshot.lean`, `Reader.lean`, and `Trace.lean` with `LEAN_PATH`. Component 6 adds the vendored `FlygraphCore.lean` (SHA-256 pinned), `GraphBridge.lean`, and `GraphTrace.lean` on the same modular chain. The compiled-replay experiment adds `CompiledReplay.lean` on that chain. The upcoming `crates/flygraph-db-graph` workspace member will depend only on the public `EventLog` / `EventLogReader` facade. All commands must exit 0 with no output. Zero comments across the repository except the vendored core spec.
 Default `cargo test` and CI stay lightweight. Heavy benches run locally, not in default test or CI.
