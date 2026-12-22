@@ -20917,4 +20917,108 @@ theorem nodeHistoryOffsets_filterMap (nodes : List NodeRow) (nid : NodeId) :
   rw [filterMap_zip_offsets nodes _ hxs]
   exact zipIdx_filter_map_fst_nodes nodes (fun r => r.nodeId == nid)
 
+theorem events_mem_toCore (s : RecState) (e : EventRow) :
+    e ∈ s.events ↔ e ∈ (toCore s).events := by
+  simp [toCore]
+
+theorem recordedAtQ_eq_core (s : RecState) (hreach : Reachable (toCore s)) (eid : EventId) :
+    recordedAtQ s eid = (toCore s).recordedAt eid := by
+  have hm := (reachable_wellFormed (toCore s) hreach).monotonicClock
+  cases hf : s.events.find? fun e => e.eventId == eid with
+  | none =>
+    have hnone : (toCore s).events.find? (fun e => e.eventId == eid) = none := by
+      apply List.find?_eq_none.mpr
+      intro e he
+      have he' : e ∈ s.events := (events_mem_toCore s e).mpr he
+      exact (List.find?_eq_none.mp hf) e he'
+    simp [recordedAtQ, GraphState.recordedAt, hf, hnone]
+  | some e =>
+    have hchar := List.find?_eq_some_iff_append.mp hf
+    have hpred : (e.eventId == eid) = true := hchar.1
+    have hmem : e ∈ s.events := by
+      have ⟨as, bs, heq, _⟩ := hchar.2
+      simp [heq]
+    have hid : e.eventId = eid := by
+      simpa using hpred
+    have hmemC : e ∈ (toCore s).events := (events_mem_toCore s e).mp hmem
+    have hcore := recordedAt_of_event (toCore s) hm e hmemC
+    simp [recordedAtQ, hf]
+    rw [← hid]
+    exact hcore.symm
+
+theorem filterMap_history_rows {α : Type} (xs : List Nat) (rows : List α)
+    (recorded : EventId → Timestamp) (eventOf : α → EventId)
+    (hget : ∀ i ∈ xs, (listGet? rows i).isSome) :
+    (xs.reverse.filterMap fun i =>
+        match listGet? rows i with
+        | some r => some (recorded (eventOf r), r)
+        | none => none) =
+      (xs.reverse.filterMap fun i => listGet? rows i).map
+        fun r => (recorded (eventOf r), r) := by
+  induction xs with
+  | nil =>
+    simp
+  | cons i rest ih =>
+    have hi : (listGet? rows i).isSome := hget i List.mem_cons_self
+    have hrest : ∀ j ∈ rest, (listGet? rows j).isSome :=
+      fun j hj => hget j (List.mem_cons_of_mem i hj)
+    cases hg : listGet? rows i with
+    | none =>
+      simp [hg] at hi
+    | some r =>
+      simp [List.reverse_cons, List.filterMap_append, hg, ih hrest]
+
+theorem nodeHistoryOffsets_bound (nodes : List NodeRow) (nid : NodeId) (i : Nat)
+    (hi : i ∈ nodeHistoryOffsets nodes nid) :
+    (listGet? nodes i).isSome := by
+  have hzip := nodeHistoryOffsets_zip nodes nid
+  have : i ∈ (nodes.zipIdx.filter fun p => p.1.nodeId == nid).map (·.2) := by
+    simpa [hzip] using hi
+  have ⟨p, hp, hid⟩ := List.mem_map.mp this
+  have hget := zipIdx_get_node nodes p (List.mem_filter.mp hp).1
+  simp [← hid, hget]
+
+theorem nodeHistoryQ_eq_core (s : RecState) (hreach : Reachable (toCore s))
+    (hhist : NodeHistoryRepresent s.index s.nodes) (nid : NodeId) :
+    nodeHistoryQ s nid = (toCore s).nodeHistory nid := by
+  have hlist := hhist nid
+  have hbound : ∀ i ∈ nodeHistoryOffsets s.nodes nid, (listGet? s.nodes i).isSome :=
+    fun i hi => nodeHistoryOffsets_bound s.nodes nid i hi
+  have hrows := nodeHistoryOffsets_filterMap s.nodes nid
+  have hrec : ∀ eid, recordedAtQ s eid = (toCore s).recordedAt eid :=
+    fun eid => recordedAtQ_eq_core s hreach eid
+  have hcore : (toCore s).nodeHistory nid =
+      (s.nodes.reverse.filter fun r => r.nodeId == nid).map
+        fun r => ((toCore s).recordedAt r.eventId, r) := by
+    simp [GraphState.nodeHistory, toCore]
+  have hmap :
+      ((nodeHistoryOffsets s.nodes nid).reverse.filterMap fun i =>
+          match listGet? s.nodes i with
+          | some r => some (recordedAtQ s r.eventId, r)
+          | none => none) =
+        ((nodeHistoryOffsets s.nodes nid).reverse.filterMap fun i => listGet? s.nodes i).map
+          fun r => (recordedAtQ s r.eventId, r) := by
+    generalize hxs : nodeHistoryOffsets s.nodes nid = xs
+    have hbound' : ∀ i ∈ xs, (listGet? s.nodes i).isSome := by
+      intro i hi
+      exact hbound i (by simpa [hxs] using hi)
+    clear hbound hxs
+    induction xs with
+    | nil =>
+      simp
+    | cons i rest ih =>
+      have hi := hbound' i List.mem_cons_self
+      have hrest : ∀ j ∈ rest, (listGet? s.nodes j).isSome :=
+        fun j hj => hbound' j (List.mem_cons_of_mem i hj)
+      cases hg : listGet? s.nodes i with
+      | none =>
+        simp [hg] at hi
+      | some r =>
+        simp [List.reverse_cons, List.filterMap_append, hg, ih hrest]
+  unfold nodeHistoryQ
+  rw [hlist, hmap, hcore, List.filterMap_reverse, hrows, List.filter_reverse]
+  apply List.map_congr_left
+  intro r hr
+  simp [hrec]
+
 end GraphIndexSpec
