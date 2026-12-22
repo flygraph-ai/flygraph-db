@@ -4395,13 +4395,21 @@ def LeasesCanonical (idx : GraphIndex) (claims : List ClaimRow) (nr : NodeId →
   RepresentsSlots idx.liveLeases (leaseSlotKey claims) (liveLeaseRows claims nr) ∧
     (∀ r ∈ idx.liveLeases.rows, r < claims.length)
 
+def leaseNodeRows (claims : List ClaimRow) (nr : NodeId → Bool) (nid : NodeId) : List Nat :=
+  (liveLeaseRows claims nr).filter fun r =>
+    match listGet? claims r with
+    | some row => row.nodeId == nid
+    | none => false
+
 def ClaimsRepresent (idx : GraphIndex) (s : RecState) : Prop :=
   (∀ cid, listContains idx.claimExists cid = (toCore s).claimExists cid) ∧
     (∀ cid, listContains idx.retiredClaims cid = (toCore s).claimRetired cid) ∧
       (∀ cid, claimLeaseRow s.claims idx cid = (toCore s).claimLease cid) ∧
         (∀ nid, (mapLookup idx.claimHistory nid).getD [] = claimHistoryOffsets s.claims nid) ∧
           LeasesCanonical idx s.claims (toCore s).nodeRetired ∧
-            (∀ cid i, mapLookup idx.claimLease cid = some i → i < s.claims.length)
+            (∀ cid i, mapLookup idx.claimLease cid = some i → i < s.claims.length) ∧
+              (∀ nid, (mapLookup idx.leasesByNode nid).getD [] =
+                leaseNodeRows s.claims (toCore s).nodeRetired nid)
 
 def IndexRepresents (s : RecState) : Prop :=
   KindsRepresent s.index (toCore s) ∧
@@ -6643,6 +6651,21 @@ theorem sealChanges_liveLeases (s : RecState) :
   unfold sealChanges
   cases s.events.getLast? <;> rfl
 
+theorem noteEvent_leasesByNode (idx : GraphIndex) (ev : EventRow) :
+    (noteEvent idx ev).leasesByNode = idx.leasesByNode := by
+  unfold noteEvent
+  cases mapLookup idx.changesAt ev.eventId <;> rfl
+
+theorem sealChanges_leasesByNode (s : RecState) :
+    (sealChanges s).leasesByNode = s.index.leasesByNode := by
+  unfold sealChanges
+  cases s.events.getLast? <;> rfl
+
+theorem addKind_leasesByNode (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.addKind k)).index.leasesByNode = s.index.leasesByNode := by
+  rw [applyChecked_addKind_eq]
+  simp [sealChanges_leasesByNode, noteVocab, addKindRow, noteEvent_leasesByNode]
+
 theorem addKind_liveLeases (s : RecState) (ev : EventRow) (k : Kind) :
     (applyChecked s ev (.addKind k)).index.liveLeases = s.index.liveLeases := by
   rw [applyChecked_addKind_eq]
@@ -6975,14 +6998,15 @@ theorem addKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
           s'.index.retiredClaims = s.index.retiredClaims ∧
             s'.index.claimLease = s.index.claimLease ∧
               s'.index.claimHistory = s.index.claimHistory ∧
-                s'.index.liveLeases = s.index.liveLeases := by
+                s'.index.liveLeases = s.index.liveLeases ∧
+                  s'.index.leasesByNode = s.index.leasesByNode := by
       simp [addKind_claimExists, addKind_retiredClaims, addKind_claimLease, addKind_claimHistory,
-        addKind_liveLeases, s', ev]
+        addKind_liveLeases, addKind_leasesByNode, s', ev]
     have hclaims' : s'.claims = s.claims := addKind_claims s ev k
     have hnodes' : (toCore s').nodes = (toCore s).nodes := by simp [hto']
     have hclaimsCore : (toCore s').claims = (toCore s).claims := by simp [hto']
-    rcases hc with ⟨h1, h2, h3, h4, h5, h6⟩
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    rcases hc with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro cid
       simpa [hidx, hclaimsCore, GraphState.claimExists] using h1 cid
     · intro cid
@@ -7000,6 +7024,11 @@ theorem addKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
     · intro cid i hlook
       have := h6 cid i (by simpa [hidx] using hlook)
       simpa [hclaims'] using this
+    · intro nid
+      have hnr : (toCore s').nodeRetired = (toCore s).nodeRetired := by
+        funext n
+        simp [GraphState.nodeRetired, hnodes']
+      simpa [hidx, hclaims', hnr] using h7 nid
   have hfrom : EdgeFromSound s'.index s'.edges := by
     simpa [EdgeFromSound, addKind_edgesFrom, addKind_activeEdges, addKind_edges, s', ev] using
       hrep.2.2.2.2.2.1
@@ -7110,6 +7139,11 @@ theorem retireKind_liveLeases (s : RecState) (ev : EventRow) (k : Kind) :
     (applyChecked s ev (.retireKind k)).index.liveLeases = s.index.liveLeases := by
   rw [applyChecked_retireKind_eq]
   simp [sealChanges_liveLeases, noteVocab, retireKindRow, noteEvent_liveLeases]
+
+theorem retireKind_leasesByNode (s : RecState) (ev : EventRow) (k : Kind) :
+    (applyChecked s ev (.retireKind k)).index.leasesByNode = s.index.leasesByNode := by
+  rw [applyChecked_retireKind_eq]
+  simp [sealChanges_leasesByNode, noteVocab, retireKindRow, noteEvent_leasesByNode]
 
 theorem retireKind_claimLease (s : RecState) (ev : EventRow) (k : Kind) :
     (applyChecked s ev (.retireKind k)).index.claimLease = s.index.claimLease := by
@@ -7403,14 +7437,15 @@ theorem retireKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
           s'.index.retiredClaims = s.index.retiredClaims ∧
             s'.index.claimLease = s.index.claimLease ∧
               s'.index.claimHistory = s.index.claimHistory ∧
-                s'.index.liveLeases = s.index.liveLeases := by
+                s'.index.liveLeases = s.index.liveLeases ∧
+                  s'.index.leasesByNode = s.index.leasesByNode := by
       simp [retireKind_claimExists, retireKind_retiredClaims, retireKind_claimLease,
-        retireKind_claimHistory, retireKind_liveLeases, s', ev]
+        retireKind_claimHistory, retireKind_liveLeases, retireKind_leasesByNode, s', ev]
     have hclaims' : s'.claims = s.claims := retireKind_claims s ev k
     have hnodes' : (toCore s').nodes = (toCore s).nodes := by simp [hto']
     have hclaimsCore : (toCore s').claims = (toCore s).claims := by simp [hto']
-    rcases hc with ⟨h1, h2, h3, h4, h5, h6⟩
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    rcases hc with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro cid
       simpa [hidx, hclaimsCore, GraphState.claimExists] using h1 cid
     · intro cid
@@ -7428,6 +7463,11 @@ theorem retireKind_preserves (s : RecState) (now : Timestamp) (k : Kind)
     · intro cid i hlook
       have := h6 cid i (by simpa [hidx] using hlook)
       simpa [hclaims'] using this
+    · intro nid
+      have hnr : (toCore s').nodeRetired = (toCore s).nodeRetired := by
+        funext n
+        simp [GraphState.nodeRetired, hnodes']
+      simpa [hidx, hclaims', hnr] using h7 nid
   have hfrom : EdgeFromSound s'.index s'.edges := by
     simpa [EdgeFromSound, retireKind_edgesFrom, retireKind_activeEdges, retireKind_edges, s', ev] using
       hrep.2.2.2.2.2.1
@@ -7866,7 +7906,7 @@ theorem noteClaim_lease_claims (idx : GraphIndex) (s : RecState) (row : ClaimRow
     (hnode : (toCore s).nodeRetired row.nodeId = false) :
     ClaimsRepresent (noteClaim idx (s.claims ++ [row]) s.claims.length)
       { s with claims := s.claims ++ [row] } := by
-  rcases hrep with ⟨h1, h2, h3, h4, h5, hbound⟩
+  rcases hrep with ⟨h1, h2, h3, h4, h5, hbound, hleases⟩
   have hfields := noteClaim_lease_fields idx s.claims row hkind
   have hto : toCore { s with claims := s.claims ++ [row] } =
       { toCore s with claims := row :: (toCore s).claims } :=
@@ -7883,7 +7923,7 @@ theorem noteClaim_lease_claims (idx : GraphIndex) (s : RecState) (row : ClaimRow
     hsets.2.1
   have hcan := noteClaim_lease_canonical idx s.claims row (toCore s).nodeRetired h5 hkind
     hretC hretN (claim_fresh_of_not_exists s row.claimId hfresh) hnode
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro cid
     have hex := h1 cid
     have hset := setInsert_contains idx.claimExists row.claimId cid
@@ -7949,13 +7989,114 @@ theorem noteClaim_lease_claims (idx : GraphIndex) (s : RecState) (row : ClaimRow
     have hpres := noteClaim_lease_bound idx s.claims row hkind hbound cid i (by
       simpa [hfields'] using hlook)
     simpa using hpres
+  · intro nid
+    have hcr : claimRetiredIn s.claims row.claimId = false := by
+      have := claim_fresh_of_not_exists s row.claimId hfresh
+      simp only [claimRetiredIn, List.any_eq_false]
+      intro c hc
+      simp [this c hc]
+    have hlive : leaseLiveIdx
+        { idx with
+          claimExists := setInsert idx.claimExists row.claimId
+          claimHistory := pushListMap idx.claimHistory row.nodeId s.claims.length
+          claimLease := mapInsert idx.claimLease row.claimId s.claims.length }
+        row = true := by
+      have hretC' : listContains idx.retiredClaims row.claimId = false := by
+        have := h2 row.claimId
+        simpa [claimRetiredIn_toCore, hcr] using this
+      have hretN' : listContains idx.retiredNodes row.nodeId = false := by
+        simpa [hsets.2.1] using hnode
+      simp [leaseLiveIdx, hkind, hretC', hretN']
+    have hget : listGet? (s.claims ++ [row]) s.claims.length = some row := by simp [listGet?]
+    have hne : (row.kind == kRetired) = false := by
+      have : (kLease == kRetired) = false := by decide
+      simp [hkind, this]
+    have hby : (noteClaim idx (s.claims ++ [row]) s.claims.length).leasesByNode =
+        pushListMap idx.leasesByNode row.nodeId s.claims.length := by
+      unfold noteClaim
+      rw [hget]
+      simp [hkind]
+      have hneKR : ¬ kLease = kRetired := by decide
+      simp [hneKR]
+      have hlive' : leaseLiveIdx
+          { idx with
+            claimExists := setInsert idx.claimExists row.claimId
+            claimHistory := pushListMap idx.claimHistory row.nodeId s.claims.length
+            claimLease := mapInsert idx.claimLease row.claimId s.claims.length }
+          row = true := by
+        have hretC' : listContains idx.retiredClaims row.claimId = false := by
+          have := h2 row.claimId
+          simpa [claimRetiredIn_toCore, hcr] using this
+        have hretN' : listContains idx.retiredNodes row.nodeId = false := by
+          simpa [hsets.2.1] using hnode
+        unfold leaseLiveIdx
+        simp [hkind, hretC', hretN']
+      rw [hlive']
+      rfl
+    have hrows := liveLeaseRows_append_lease s.claims row (toCore s).nodeRetired hkind hcr hnode
+    have hcanon :
+        leaseNodeRows (s.claims ++ [row]) (toCore s).nodeRetired nid =
+          if row.nodeId == nid then leaseNodeRows s.claims (toCore s).nodeRetired nid ++ [s.claims.length]
+          else leaseNodeRows s.claims (toCore s).nodeRetired nid := by
+      unfold leaseNodeRows
+      rw [hrows, List.filter_append]
+      by_cases hn : row.nodeId = nid
+      · have hkeep : ∀ r ∈ liveLeaseRows s.claims (toCore s).nodeRetired,
+            (match listGet? (s.claims ++ [row]) r with
+              | some got => got.nodeId == nid
+              | none => false) =
+            (match listGet? s.claims r with
+              | some got => got.nodeId == nid
+              | none => false) := by
+          intro r hr
+          have hlt : r < s.claims.length := by
+            simp [liveLeaseRows] at hr
+            exact hr.1
+          simp [listGet?_append_lt s.claims row r hlt]
+        rw [List.filter_congr hkeep]
+        simp [hn, listGet?, hkind]
+      · have hkeep : ∀ r ∈ liveLeaseRows s.claims (toCore s).nodeRetired,
+            (match listGet? (s.claims ++ [row]) r with
+              | some got => got.nodeId == nid
+              | none => false) =
+            (match listGet? s.claims r with
+              | some got => got.nodeId == nid
+              | none => false) := by
+          intro r hr
+          have hlt : r < s.claims.length := by
+            simp [liveLeaseRows] at hr
+            exact hr.1
+          simp [listGet?_append_lt s.claims row r hlt]
+        rw [List.filter_congr hkeep]
+        simp [hn, listGet?]
+    have hgoal :
+        (mapLookup (noteClaim idx (s.claims ++ [row]) s.claims.length).leasesByNode nid).getD [] =
+          leaseNodeRows (s.claims ++ [row]) (toCore s).nodeRetired nid := by
+      rw [hby, hcanon]
+      by_cases hn : row.nodeId = nid
+      · have hpush := pushListMap_lookup_self idx.leasesByNode row.nodeId s.claims.length
+        have hold : (mapLookup idx.leasesByNode row.nodeId).getD [] =
+            leaseNodeRows s.claims (toCore s).nodeRetired row.nodeId := hleases row.nodeId
+        subst hn
+        simp [hpush, hold]
+      · have hneN : nid ≠ row.nodeId := Ne.symm hn
+        have hpush := pushListMap_lookup_ne idx.leasesByNode row.nodeId nid s.claims.length hneN
+        have hbeq : (row.nodeId == nid) = false := beq_false_of_ne (Ne.symm hneN)
+        simp [hpush, hleases nid, hbeq]
+    change (mapLookup (noteClaim idx (s.claims ++ [row]) s.claims.length).leasesByNode nid).getD [] =
+      leaseNodeRows (s.claims ++ [row])
+        (toCore { s with claims := s.claims ++ [row] }).nodeRetired nid
+    rw [hnr]
+    exact hgoal
 
 theorem noteClaim_retired_claims (idx : GraphIndex) (s : RecState) (row : ClaimRow)
     (hrep : ClaimsRepresent idx s)
-    (hkind : row.kind = kRetired) :
+    (hkind : row.kind = kRetired)
+    (hnodeOfClaim : ∀ r c, listGet? s.claims r = some c → c.kind = kLease →
+      c.claimId = row.claimId → c.nodeId = row.nodeId) :
     ClaimsRepresent (noteClaim idx (s.claims ++ [row]) s.claims.length)
       { s with claims := s.claims ++ [row] } := by
-  rcases hrep with ⟨h1, h2, h3, h4, h5, hbound⟩
+  rcases hrep with ⟨h1, h2, h3, h4, h5, hbound, hleases⟩
   have hfields := noteClaim_retired_fields idx s.claims row hkind
   have hto : toCore { s with claims := s.claims ++ [row] } =
       { toCore s with claims := row :: (toCore s).claims } :=
@@ -7965,7 +8106,7 @@ theorem noteClaim_retired_claims (idx : GraphIndex) (s : RecState) (row : ClaimR
     funext nid
     simp [hto, GraphState.nodeRetired]
   have hcan := noteClaim_retired_canonical idx s.claims row (toCore s).nodeRetired h5 hkind
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro cid
     have hex := h1 cid
     have hset := setInsert_contains idx.claimExists row.claimId cid
@@ -8006,6 +8147,129 @@ theorem noteClaim_retired_claims (idx : GraphIndex) (s : RecState) (row : ClaimR
     have hpres := noteClaim_retired_bound idx s.claims row hkind hbound cid i (by
       simpa [hfields'] using hlook)
     simpa using hpres
+  · intro nid
+    have hget : listGet? (s.claims ++ [row]) s.claims.length = some row := by simp [listGet?]
+    have hk : (row.kind == kRetired) = true := by simp [hkind]
+    have hl : (row.kind == kLease) = false := by
+      have : (kRetired == kLease) = false := by decide
+      simp [hkind, this]
+    have hby : (noteClaim idx (s.claims ++ [row]) s.claims.length).leasesByNode =
+        (dropLiveLease
+          { idx with
+            claimExists := setInsert idx.claimExists row.claimId
+            claimHistory := pushListMap idx.claimHistory row.nodeId s.claims.length
+            retiredClaims := setInsert idx.retiredClaims row.claimId }
+          (s.claims ++ [row]) row.claimId row.nodeId).leasesByNode := by
+      unfold noteClaim
+      simp [hget, hk, hl]
+    have hrows := liveLeaseRows_append_retired s.claims row (toCore s).nodeRetired hkind
+    have hkeep : ∀ r ∈ liveLeaseRows s.claims (toCore s).nodeRetired,
+        r < s.claims.length := by
+      intro r hr
+      simp [liveLeaseRows] at hr
+      exact hr.1
+    have hnodeOf : ∀ r, r < s.claims.length →
+        listGet? (s.claims ++ [row]) r = listGet? s.claims r :=
+      fun r hr => listGet?_append_lt s.claims row r hr
+    have hother : row.nodeId ≠ nid →
+        leaseNodeRows (s.claims ++ [row]) (toCore s).nodeRetired nid =
+          leaseNodeRows s.claims (toCore s).nodeRetired nid := by
+      intro hne
+      unfold leaseNodeRows
+      rw [hrows]
+      have hcongr : ∀ r ∈ (liveLeaseRows s.claims (toCore s).nodeRetired).filter
+            (fun r => leaseSlotKey s.claims r != some row.claimId),
+          (match listGet? (s.claims ++ [row]) r with
+            | some got => got.nodeId == nid
+            | none => false) =
+          (match listGet? s.claims r with
+            | some got => got.nodeId == nid
+            | none => false) := by
+        intro r hr
+        have hr' : r ∈ liveLeaseRows s.claims (toCore s).nodeRetired := (List.mem_filter.mp hr).1
+        simp [hnodeOf r (hkeep r hr')]
+      rw [List.filter_congr hcongr, List.filter_filter]
+      apply List.filter_congr
+      intro r hr
+      by_cases hnid : (match listGet? s.claims r with
+          | some got => got.nodeId == nid
+          | none => false) = true
+      · have hlt := hkeep r hr
+        have hg : listGet? s.claims r = some s.claims[r] := List.getElem?_eq_getElem hlt
+        simp [hg] at hnid
+        have hlive : leaseRowLive s.claims (toCore s).nodeRetired r = true := by
+          have := (List.mem_filter.mp hr).2
+          simpa using this
+        simp [leaseRowLive, hg] at hlive
+        have hlease : (s.claims[r]'hlt).kind = kLease := by
+          rcases hlive with ⟨⟨hkindLease, _⟩, _⟩
+          simpa [hg] using hkindLease
+        have hkey : (leaseSlotKey s.claims r != some row.claimId) = true := by
+          simp [leaseSlotKey, hg]
+          intro hcid
+          have hnodeEq := hnodeOfClaim r (s.claims[r]'hlt) hg hlease hcid
+          exact hne (hnodeEq.symm.trans hnid)
+        simp [hg, hnid, hkey]
+      · simp [hnid]
+    have hsame : row.nodeId = nid →
+        leaseNodeRows (s.claims ++ [row]) (toCore s).nodeRetired nid =
+          (leaseNodeRows s.claims (toCore s).nodeRetired nid).filter
+            (retainClaimId (s.claims ++ [row]) row.claimId) := by
+      intro heq
+      unfold leaseNodeRows
+      rw [hrows, List.filter_filter, List.filter_filter]
+      apply List.filter_congr
+      intro r hr
+      have hlt := hkeep r hr
+      have hg : listGet? s.claims r = some s.claims[r] := List.getElem?_eq_getElem hlt
+      have hget' := hnodeOf r hlt
+      simp [retainClaimId, hget', hg, leaseSlotKey]
+      by_cases hcid : s.claims[r].claimId = row.claimId
+      · simp [hcid]
+      · have hb : (s.claims[r].claimId != row.claimId) = true := by simp [hcid]
+        have hkne : (some s.claims[r].claimId != some row.claimId) = true := by simp [hcid]
+        by_cases hnid : s.claims[r].nodeId = nid
+        · simp [hb, hkne, hnid, heq]
+        · simp [hb, hkne, hnid]
+    change (mapLookup (noteClaim idx (s.claims ++ [row]) s.claims.length).leasesByNode nid).getD [] =
+      leaseNodeRows (s.claims ++ [row])
+        (toCore { s with claims := s.claims ++ [row] }).nodeRetired nid
+    rw [hnr, hby]
+    unfold dropLiveLease
+    cases hl : mapLookup idx.leasesByNode row.nodeId with
+    | none =>
+      have hempty : leaseNodeRows s.claims (toCore s).nodeRetired row.nodeId = [] := by
+        simpa [hl] using (hleases row.nodeId).symm
+      by_cases hn : row.nodeId = nid
+      · have hempty' : leaseNodeRows (s.claims ++ [row]) (toCore s).nodeRetired nid = [] := by
+          rw [hsame hn, ← hn, hempty]
+          simp
+        subst hn
+        simpa [hl, hempty] 
+      · have hne : row.nodeId ≠ nid := hn
+        simp [hl]
+        simpa [hother hne] using hleases nid
+    | some xs =>
+      have hxs : xs = leaseNodeRows s.claims (toCore s).nodeRetired row.nodeId := by
+        simpa [hl] using hleases row.nodeId
+      by_cases hn : row.nodeId = nid
+      · have hmap := mapLookup_insert_eq idx.leasesByNode nid
+          (xs.filter (retainClaimId (s.claims ++ [row]) row.claimId))
+        have hmap' : mapLookup
+            (mapInsert idx.leasesByNode row.nodeId
+              (xs.filter (retainClaimId (s.claims ++ [row]) row.claimId))) nid =
+            some (xs.filter (retainClaimId (s.claims ++ [row]) row.claimId)) := by
+          rw [← hn]
+          exact mapLookup_insert_eq _ _ _
+        have hlist := hsame hn
+        subst hn
+        rw [hmap']
+        simp [hlist, hxs]
+      · have hne : nid ≠ row.nodeId := Ne.symm hn
+        have hmap := mapLookup_insert_ne idx.leasesByNode row.nodeId nid
+          (xs.filter (retainClaimId (s.claims ++ [row]) row.claimId)) hne
+        have := hother hn
+        simpa [hmap, this] using hleases nid
 
 theorem zipIdx_snd_lt {α : Type} (xs : List α) (p : α × Nat) (hp : p ∈ xs.zipIdx) :
     p.2 < xs.length := by
