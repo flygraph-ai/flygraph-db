@@ -14075,4 +14075,172 @@ theorem activeNodeRows_append_normal (nodes : List NodeRow) (row : NodeRow)
     simp [hlast]
   simp [hpref, hlastF]
 
+theorem represents_tombstone [BEq K] [LawfulBEq K] (slots : LiveSlots K)
+    (keyOf : Nat → Option K) (expected : List Nat) (key : K)
+    (hrep : RepresentsSlots slots keyOf expected) :
+    RepresentsSlots (slots.tombstone key) keyOf
+      (expected.filter fun r => keyOf r != some key) := by
+  have hwf := tombstone_preserves_wf slots keyOf key hrep.wf
+  cases ho : slots.offset key with
+  | none =>
+    have hlook := offset_none_mapLookup slots keyOf key hrep.wf ho
+    have htomb : slots.tombstone key = slots := tombstone_absent slots key hlook
+    have heq : (expected.filter fun r => keyOf r != some key) = expected := by
+      apply List.filter_eq_self.mpr
+      intro r hr
+      have hr' : r ∈ slots.liveRows := by simpa [hrep.liveRows] using hr
+      by_cases hk : keyOf r = some key
+      · have := live_key_unique slots keyOf hrep.wf key r hr' hk
+        simp [ho] at this
+      · exact bne_iff_ne.mpr hk
+    refine ⟨by simpa [htomb] using hrep.wf, ?_, ?_⟩
+    · simp [htomb, hrep.liveRows, heq]
+    · intro k
+      simpa [htomb, heq] using hrep.lookup k
+  | some row =>
+    have hlook : ∃ i, mapLookup slots.pos key = some i := by
+      cases hl : mapLookup slots.pos key with
+      | none =>
+        simp [LiveSlots.offset, hl] at ho
+      | some i =>
+        exact ⟨i, rfl⟩
+    rcases hlook with ⟨i, hi⟩
+    have hfilter := tombstone_liveRows_filter slots keyOf key i hrep.wf hi
+    have hrow : (listGet? slots.rows i).getD 0 = row := by
+      have : listGet? slots.rows i = some row := by
+        simpa [LiveSlots.offset, hi] using ho
+      simp [this]
+    have hliveT : (slots.tombstone key).liveRows = expected.filter fun r => r != row := by
+      have := hfilter
+      simp [hrep.liveRows, hrow] at this
+      exact this
+    have hkey : keyOf row = some key := by
+      rcases offset_eq_live_row slots keyOf hrep.wf key row ho with ⟨_, _, _, _, hk⟩
+      exact hk
+    have huniq : ∀ r ∈ expected, keyOf r = some key → r = row := by
+      intro r hr hkr
+      have := represents_key_unique slots keyOf expected hrep r key hr hkr
+      exact Option.some.inj (this.symm.trans ho)
+    have heq : (expected.filter fun r => keyOf r != some key) =
+        expected.filter fun r => r != row := by
+      apply List.filter_congr
+      intro r hr
+      have hr' : r ∈ slots.liveRows := by simpa [hrep.liveRows] using hr
+      by_cases hk : keyOf r = some key
+      · have := live_key_unique slots keyOf hrep.wf key r hr' hk
+        have hrowEq : row = r := by simpa [ho] using this
+        simp [hrowEq, hk]
+      · have hrowNe : r ≠ row := by
+          intro e
+          subst e
+          exact hk (offset_key slots keyOf hrep.wf key r ho)
+        rw [bne_iff_ne.mpr hk, bne_iff_ne.mpr hrowNe]
+    refine ⟨hwf, by simpa [heq] using hliveT, ?_⟩
+    intro k
+    by_cases hk : k = key
+    · subst hk
+      have hnone : (slots.tombstone k).offset k = none := by
+        simp [LiveSlots.offset, LiveSlots.tombstone, hi, mapLookup_remove_eq _ _ hrep.wf.keysNodup]
+      have hfind := findKeyOffset_filter_self keyOf expected row k hkey huniq
+      simp [hnone, heq, hfind]
+    · have hoff := tombstone_offset_ne slots key k hk
+      have hfind := findKeyOffset_filter_other keyOf expected row key k hkey hk
+      simp [hoff, heq, hfind, hrep.lookup]
+
+theorem nodeSlotKey_append_lt (nodes : List NodeRow) (row : NodeRow) (i : Nat)
+    (h : i < nodes.length) :
+    nodeSlotKey (nodes ++ [row]) i = nodeSlotKey nodes i := by
+  simp [nodeSlotKey, listGet?_append_lt nodes row i h]
+
+theorem activeNodeRows_lt (nodes : List NodeRow) (off : Nat)
+    (h : off ∈ activeNodeRows nodes) : off < nodes.length :=
+  ((activeNodeRows_mem nodes off).mp h).1
+
+theorem represents_node_append (slots : LiveSlots (NodeId × Kind)) (nodes : List NodeRow)
+    (row : NodeRow)
+    (hrep : RepresentsSlots slots (nodeSlotKey nodes) (activeNodeRows nodes)) :
+    RepresentsSlots slots (nodeSlotKey (nodes ++ [row])) (activeNodeRows nodes) := by
+  have hkeyLive : ∀ i, i < slots.rows.length → slotLive slots i = true →
+      nodeSlotKey (nodes ++ [row]) ((listGet? slots.rows i).getD 0) =
+        nodeSlotKey nodes ((listGet? slots.rows i).getD 0) := by
+    intro i hi hlive
+    have hget : listGet? slots.rows i = some slots.rows[i] := List.getElem?_eq_getElem hi
+    rcases hrep.wf.liveMapped i hi hlive with ⟨k, _, hk⟩
+    have hkey : nodeSlotKey nodes slots.rows[i] = some k := by
+      simpa [hget] using hk
+    have hlt : slots.rows[i] < nodes.length := by
+      cases hg : listGet? nodes slots.rows[i] with
+      | none =>
+        simp [nodeSlotKey, hg] at hkey
+      | some _ =>
+        exact (List.getElem?_eq_some_iff.mp hg).1
+    simpa [hget] using nodeSlotKey_append_lt nodes row slots.rows[i] hlt
+  refine ⟨?_, hrep.liveRows, ?_⟩
+  · rcases hrep.wf with ⟨hlen, hkeys, hvals, hsound, hmapped⟩
+    refine ⟨hlen, hkeys, hvals, ?_, ?_⟩
+    · intro k i hlook
+      have hs := hsound k i hlook
+      refine ⟨hs.1, hs.2.1, ?_⟩
+      have hkeq := hkeyLive i hs.1 hs.2.1
+      simpa [hkeq] using hs.2.2
+    · intro i hi hlive
+      rcases hmapped i hi hlive with ⟨k, hlook, hk⟩
+      refine ⟨k, hlook, ?_⟩
+      have hkeq := hkeyLive i hi hlive
+      simpa [hkeq] using hk
+  · intro k
+    have hold := hrep.lookup k
+    have hfind :=
+      findKeyOffset_congr (nodeSlotKey (nodes ++ [row])) (nodeSlotKey nodes)
+        (activeNodeRows nodes) k
+        (fun r hr => nodeSlotKey_append_lt nodes row r (activeNodeRows_lt nodes r hr))
+    simpa [hfind] using hold
+
+theorem bumpActiveNode_slots (idx : GraphIndex) (nodes : List NodeRow) (i : Nat)
+    (expected : List Nat) (row : NodeRow)
+    (hrep : RepresentsSlots idx.activeNodes (nodeSlotKey nodes) expected)
+    (hget : listGet? nodes i = some row) :
+    RepresentsSlots (bumpActiveNode idx nodes i).activeNodes (nodeSlotKey nodes)
+      ((expected.filter fun r => nodeSlotKey nodes r != some (row.nodeId, row.kind)) ++ [i]) := by
+  have htomb :=
+    represents_tombstone idx.activeNodes (nodeSlotKey nodes) expected (row.nodeId, row.kind) hrep
+  have hfresh : (idx.activeNodes.tombstone (row.nodeId, row.kind)).offset (row.nodeId, row.kind) =
+      none := by
+    cases hl : mapLookup idx.activeNodes.pos (row.nodeId, row.kind) with
+    | none =>
+      have htombEq := tombstone_absent idx.activeNodes (row.nodeId, row.kind) hl
+      simp [htombEq, LiveSlots.offset, hl]
+    | some p =>
+      simp [LiveSlots.offset, LiveSlots.tombstone, hl,
+        mapLookup_remove_eq _ _ hrep.wf.keysNodup]
+  have hkey : nodeSlotKey nodes i = some (row.nodeId, row.kind) := by
+    simp [nodeSlotKey, hget]
+  have hins :=
+    represents_insert (idx.activeNodes.tombstone (row.nodeId, row.kind)) (nodeSlotKey nodes)
+      (expected.filter fun r => nodeSlotKey nodes r != some (row.nodeId, row.kind))
+      (row.nodeId, row.kind) i htomb hfresh hkey
+  simpa [bumpActiveNode, hget] using hins
+
+def nodeKeyPred (nodes : List NodeRow) (nid : NodeId) (k : Kind) (off : Nat) : Bool :=
+  match listGet? nodes off with
+  | some r => !(r.nodeId == nid && r.kind == k)
+  | none => false
+
+theorem nodeSlotKey_ne_pred (nodes : List NodeRow) (nid : NodeId) (k : Kind) (off : Nat)
+    (h : ∃ row, listGet? nodes off = some row) :
+    (nodeSlotKey nodes off != some (nid, k)) = nodeKeyPred nodes nid k off := by
+  rcases h with ⟨row, hget⟩
+  simp [nodeSlotKey, nodeKeyPred, hget]
+  by_cases hid : row.nodeId = nid
+  · by_cases hk : row.kind = k
+    · simp [hid, hk]
+    · have hne : (row.kind == k) = false := beq_false_of_ne hk
+      have hopt : (some (nid, row.kind) == some (nid, k)) = false := by
+        simp [hk]
+      simp [hid, hne, bne, hopt]
+  · have hne : (row.nodeId == nid) = false := beq_false_of_ne hid
+    have hopt : (some (row.nodeId, row.kind) == some (nid, k)) = false := by
+      simp [hid]
+    simp [hne, bne, hopt]
+
 end GraphIndexSpec
