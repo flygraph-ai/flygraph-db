@@ -19764,11 +19764,15 @@ theorem represented_lookup_eq_rebuild (s : RecState) (hreach : Reachable (toCore
         (∀ eid, edgeExistsQ s eid = edgeExistsQ (rebuiltState s) eid) ∧
           (∀ cid, claimLeaseQ s cid = claimLeaseQ (rebuiltState s) cid) ∧
             activeNodesQ s = activeNodesQ (rebuiltState s) ∧
-              activeEdgesQ s = activeEdgesQ (rebuiltState s) := by
+              activeEdgesQ s = activeEdgesQ (rebuiltState s) ∧
+                (∀ nid, edgesFromQ s nid = edgesFromQ (rebuiltState s) nid) ∧
+                  (∀ nid, edgesToQ s nid = edgesToQ (rebuiltState s) nid) ∧
+                    (∀ nid now, nodeHasActiveClaimQ s nid now =
+                      nodeHasActiveClaimQ (rebuiltState s) nid now) := by
   have hreb := rebuild_index_represents s hreach
   have hreach' : Reachable (toCore (rebuiltState s)) := by
     simpa [rebuiltState_toCore] using hreach
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro k
     rw [kindExistsQ_eq_core s hrep k, kindExistsQ_eq_core (rebuiltState s) hreb k,
       rebuiltState_toCore]
@@ -19785,6 +19789,15 @@ theorem represented_lookup_eq_rebuild (s : RecState) (hreach : Reachable (toCore
       rebuiltState_toCore]
   · rw [activeEdgesQ_eq_core s hreach hrep, activeEdgesQ_eq_core (rebuiltState s) hreach' hreb,
       rebuiltState_toCore]
+  · intro nid
+    rw [edgesFromQ_eq_core s hreach hrep nid, edgesFromQ_eq_core (rebuiltState s) hreach' hreb nid,
+      rebuiltState_toCore]
+  · intro nid
+    rw [edgesToQ_eq_core s hreach hrep nid, edgesToQ_eq_core (rebuiltState s) hreach' hreb nid,
+      rebuiltState_toCore]
+  · intro nid now
+    rw [nodeHasActiveClaimQ_eq_core s nid now hrep,
+      nodeHasActiveClaimQ_eq_core (rebuiltState s) nid now hreb, rebuiltState_toCore]
 
 def runChecked : RecState → List (Timestamp × WriteOp) → RecState
   | s, [] => s
