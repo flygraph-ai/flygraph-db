@@ -13780,6 +13780,68 @@ theorem rebuild_edgesTo_represent (s : RecState) :
       simpa [hrowsFold] using Eq.symm hrev
     simp [edgeToRows, hfilter]
 
+theorem claimHistoryFold_lookup (claims : List ClaimRow) (xs : List (ClaimRow × Nat))
+    (acc : List (NodeId × List Nat)) (nid : NodeId) :
+    (mapLookup (xs.foldl (fun acc p => pushListMap acc p.1.nodeId p.2) acc) nid).getD [] =
+      (mapLookup acc nid).getD [] ++
+        (xs.filter fun p => p.1.nodeId == nid).map (·.2) := by
+  induction xs generalizing acc with
+  | nil =>
+    simp
+  | cons p rest ih =>
+    have hstep :
+        (p :: rest).foldl (fun acc p => pushListMap acc p.1.nodeId p.2) acc =
+          rest.foldl (fun acc p => pushListMap acc p.1.nodeId p.2)
+            (pushListMap acc p.1.nodeId p.2) :=
+      rfl
+    rw [hstep, ih]
+    by_cases hn : p.1.nodeId = nid
+    · have hpush := pushListMap_lookup_self acc nid p.2
+      simp [hn, hpush]
+    · have hne : nid ≠ p.1.nodeId := Ne.symm hn
+      have hpush := pushListMap_lookup_ne acc p.1.nodeId nid p.2 hne
+      have hbeq : (p.1.nodeId == nid) = false := beq_false_of_ne hn
+      simp [hpush, hbeq]
+
+theorem filterMap_node_eq_filter_map (xs : List (ClaimRow × Nat)) (nid : NodeId) :
+    (xs.filterMap fun p => if p.1.nodeId == nid then some p.2 else none) =
+      (xs.filter fun p => p.1.nodeId == nid).map (·.2) := by
+  induction xs with
+  | nil =>
+    simp
+  | cons p rest ih =>
+    have hfun :
+        (fun p : ClaimRow × Nat => if p.1.nodeId == nid then some p.2 else none) =
+          (fun p => if p.1.nodeId = nid then some p.2 else none) := by
+      funext q
+      by_cases hq : q.1.nodeId = nid <;> simp [hq]
+    by_cases hn : p.1.nodeId = nid
+    · have hbeq : (p.1.nodeId == nid) = true := by simp [hn]
+      rw [List.filterMap_cons, List.filter_cons, hbeq]
+      simp
+      rw [← hfun]
+      exact ih
+    · have hbeq : (p.1.nodeId == nid) = false := beq_false_of_ne hn
+      rw [List.filterMap_cons, List.filter_cons, hbeq]
+      simp
+      rw [← hfun]
+      exact ih
+
+theorem claimHistoryOffsets_zip (claims : List ClaimRow) (nid : NodeId) :
+    claimHistoryOffsets claims nid =
+      (claims.zipIdx.filter fun p => p.1.nodeId == nid).map (·.2) := by
+  simpa [claimHistoryOffsets] using filterMap_node_eq_filter_map claims.zipIdx nid
+
+theorem rebuild_claimHistory_eq (s : RecState) (nid : NodeId) :
+    (mapLookup (rebuildIndex s).claimHistory nid).getD [] = claimHistoryOffsets s.claims nid := by
+  have hmap : (rebuildIndex s).claimHistory =
+      s.claims.zipIdx.foldl (fun acc p => pushListMap acc p.1.nodeId p.2) [] := by
+    simp [rebuildIndex]
+  rw [hmap]
+  rw [claimHistoryFold_lookup s.claims s.claims.zipIdx [] nid]
+  rw [claimHistoryOffsets_zip]
+  simp [mapLookup]
+
 theorem old_slots_invariant_breaks :
     ∃ (slots : LiveSlots Nat) (key : Nat),
       slots.liveRows = slots.rows ∧
