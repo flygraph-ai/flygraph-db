@@ -6736,20 +6736,14 @@ theorem claimHistoryOffsets_append (claims : List ClaimRow) (row : ClaimRow) (ni
 
 theorem noteClaim_lease_fields (idx : GraphIndex) (claims : List ClaimRow) (row : ClaimRow)
     (hkind : row.kind = kLease) :
-    let claims' := claims ++ [row]
-    let idx' := noteClaim idx claims' claims.length
-    idx'.claimExists = setInsert idx.claimExists row.claimId ∧
-      idx'.claimHistory = pushListMap idx.claimHistory row.nodeId claims.length ∧
-        idx'.claimLease = mapInsert idx.claimLease row.claimId claims.length ∧
-          idx'.retiredClaims =
-            (if leaseLiveIdx
-                { idx with
-                  claimExists := setInsert idx.claimExists row.claimId
-                  claimHistory := pushListMap idx.claimHistory row.nodeId claims.length
-                  claimLease := mapInsert idx.claimLease row.claimId claims.length }
-                row then
-              idx.retiredClaims
-            else idx.retiredClaims) := by
+    (noteClaim idx (claims ++ [row]) claims.length).claimExists =
+        setInsert idx.claimExists row.claimId ∧
+      (noteClaim idx (claims ++ [row]) claims.length).claimHistory =
+        pushListMap idx.claimHistory row.nodeId claims.length ∧
+        (noteClaim idx (claims ++ [row]) claims.length).claimLease =
+          mapInsert idx.claimLease row.claimId claims.length ∧
+          (noteClaim idx (claims ++ [row]) claims.length).retiredClaims =
+            idx.retiredClaims := by
   have hget : listGet? (claims ++ [row]) claims.length = some row := by
     simp [listGet?, List.getElem?_append]
   have hk : (row.kind == kRetired) = false := by
