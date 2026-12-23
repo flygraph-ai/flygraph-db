@@ -261,8 +261,18 @@ fn sources_match_cache(dir: &Path, lean_dir: &Path) -> bool {
     })
 }
 
-fn compile_lean_trace(dir: &Path, lean_dir: &Path) -> PathBuf {
+fn invalidate_lean_cache(dir: &Path) {
+    let _ = fs::remove_file(dir.join("r8-trace"));
+    let _ = fs::remove_file(stamp_path(dir));
+}
+
+fn begin_lean_rebuild(dir: &Path, lean_dir: &Path) {
+    invalidate_lean_cache(dir);
     copy_lean_sources(dir, lean_dir);
+}
+
+fn compile_lean_trace(dir: &Path, lean_dir: &Path) -> PathBuf {
+    begin_lean_rebuild(dir, lean_dir);
     for name in lean_sources() {
         compile_one(dir, name, true, true);
     }
@@ -757,6 +767,28 @@ fn lean_cache_freshness_uses_content_and_version() {
     write_cache_fixture(&cache, &lean_dir, "def x := 1\n", b"", &version);
     assert!(!lean_bin_fresh(&cache, &bin, &lean_dir));
     write_cache_fixture(&cache, &lean_dir, "def x := 1\n", b"binary", "other-lean");
+    assert!(!lean_bin_fresh(&cache, &bin, &lean_dir));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failed_lean_rebuild_leaves_cache_stale() {
+    let root = std::env::temp_dir().join(format!(
+        "flygraph-revised-cache-rebuild-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let cache = root.join("cache");
+    let lean_dir = root.join("lean");
+    let version = lean_version();
+    write_cache_fixture(&cache, &lean_dir, "def x := 1\n", b"binary", &version);
+    let bin = cache.join("r8-trace");
+    assert!(lean_bin_fresh(&cache, &bin, &lean_dir));
+    fs::write(lean_dir.join("revised/R8Trace.lean"), "def x := 2\n")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    begin_lean_rebuild(&cache, &lean_dir);
+    assert!(!bin.exists());
+    assert!(!stamp_path(&cache).exists());
     assert!(!lean_bin_fresh(&cache, &bin, &lean_dir));
     let _ = fs::remove_dir_all(&root);
 }
