@@ -232,6 +232,35 @@ fn compile_one(dir: &Path, name: &str, olean: bool, cfile: bool) {
     );
 }
 
+fn lean_version() -> String {
+    let output = Command::new("lean")
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn stamp_path(dir: &Path) -> PathBuf {
+    dir.join("lean-version.txt")
+}
+
+fn write_lean_stamp(dir: &Path) {
+    fs::write(stamp_path(dir), lean_version()).unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+fn sources_match_cache(dir: &Path, lean_dir: &Path) -> bool {
+    lean_sources().iter().all(|name| {
+        let current = fs::read(lean_dir.join(name)).ok();
+        let cached = fs::read(dir.join(lean_file_name(name))).ok();
+        current.is_some() && current == cached
+    })
+}
+
 fn compile_lean_trace(dir: &Path, lean_dir: &Path) -> PathBuf {
     copy_lean_sources(dir, lean_dir);
     for name in lean_sources() {
@@ -261,22 +290,21 @@ fn compile_lean_trace(dir: &Path, lean_dir: &Path) -> PathBuf {
         "{}",
         String::from_utf8_lossy(&linked.stderr)
     );
+    write_lean_stamp(dir);
     bin
 }
 
-fn lean_bin_fresh(bin: &Path, lean_dir: &Path) -> bool {
+fn lean_bin_fresh(dir: &Path, bin: &Path, lean_dir: &Path) -> bool {
     let Ok(bin_meta) = fs::metadata(bin) else {
         return false;
     };
-    let Ok(bin_time) = bin_meta.modified() else {
+    if bin_meta.len() == 0 {
+        return false;
+    }
+    let Ok(stamp) = fs::read_to_string(stamp_path(dir)) else {
         return false;
     };
-    lean_sources().iter().all(|name| {
-        fs::metadata(lean_dir.join(name))
-            .and_then(|meta| meta.modified())
-            .map(|stamp| stamp <= bin_time)
-            .unwrap_or(false)
-    })
+    stamp == lean_version() && sources_match_cache(dir, lean_dir)
 }
 
 fn lean_trace_bin() -> &'static PathBuf {
@@ -294,7 +322,7 @@ fn lean_trace_bin() -> &'static PathBuf {
             .unwrap_or_else(|e| panic!("{e:?}"));
         lock.lock().unwrap_or_else(|e| panic!("{e:?}"));
         let bin = dir.join("r8-trace");
-        let built = if lean_bin_fresh(&bin, &lean_dir) {
+        let built = if lean_bin_fresh(&dir, &bin, &lean_dir) {
             bin
         } else {
             compile_lean_trace(&dir, &lean_dir)
@@ -690,6 +718,47 @@ fn oracle_trace_empty_and_missing_label_values() {
     assert!(none_lines.iter().any(|line| line.ends_with(" none")));
     assert!(empty_lines.iter().any(|line| line.ends_with(" some:-")));
     assert_ne!(none_lines, empty_lines);
+}
+
+fn write_cache_fixture(dir: &Path, lean_dir: &Path, source: &str, bin: &[u8], stamp: &str) {
+    fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e:?}"));
+    fs::create_dir_all(lean_dir.join("revised")).unwrap_or_else(|e| panic!("{e:?}"));
+    for name in lean_sources() {
+        fs::write(lean_dir.join(name), source).unwrap_or_else(|e| panic!("{e:?}"));
+        fs::write(dir.join(lean_file_name(name)), source).unwrap_or_else(|e| panic!("{e:?}"));
+    }
+    fs::write(dir.join("r8-trace"), bin).unwrap_or_else(|e| panic!("{e:?}"));
+    fs::write(stamp_path(dir), stamp).unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+#[test]
+fn lean_cache_freshness_uses_content_and_version() {
+    let root = std::env::temp_dir().join(format!(
+        "flygraph-revised-cache-freshness-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let cache = root.join("cache");
+    let lean_dir = root.join("lean");
+    let version = lean_version();
+    write_cache_fixture(&cache, &lean_dir, "def x := 1\n", b"binary", &version);
+    let bin = cache.join("r8-trace");
+    assert!(lean_bin_fresh(&cache, &bin, &lean_dir));
+    fs::write(lean_dir.join("revised/R8Trace.lean"), "def x := 2\n")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let older = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+    fs::File::options()
+        .write(true)
+        .open(lean_dir.join("revised/R8Trace.lean"))
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .set_modified(older)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!lean_bin_fresh(&cache, &bin, &lean_dir));
+    write_cache_fixture(&cache, &lean_dir, "def x := 1\n", b"", &version);
+    assert!(!lean_bin_fresh(&cache, &bin, &lean_dir));
+    write_cache_fixture(&cache, &lean_dir, "def x := 1\n", b"binary", "other-lean");
+    assert!(!lean_bin_fresh(&cache, &bin, &lean_dir));
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
