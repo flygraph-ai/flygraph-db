@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
 
+mod lean_runner;
 mod oracle;
 
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::path::Path;
 
+use lean_runner::{
+    assert_match, begin_lean_rebuild, lean_bin_fresh, lean_file_name, lean_input, lean_sources,
+    lean_version, oracle_lines, run_lean, run_lean_raw, stamp_path,
+};
 use oracle::{
-    ClaimStatus, Fault, Kind, LogEvent, Op, Outcome, Record, RejectReason, encode_record,
-    hex_payload, replay,
+    ClaimStatus, Fault, Kind, LogEvent, Op, Outcome, Record, RejectReason, encode_record, replay,
 };
 
 fn kind(name: &str) -> Kind {
@@ -162,229 +163,6 @@ fn all_ops_log() -> Vec<LogEvent> {
         label_node(15, 14, 4, "person", Some("")),
     ]);
     log
-}
-
-fn lean_sources() -> [&'static str; 12] {
-    [
-        "EventLog.lean",
-        "Index.lean",
-        "Segments.lean",
-        "Snapshot.lean",
-        "Reader.lean",
-        "FlygraphCore.lean",
-        "GraphBridge.lean",
-        "revised/R1Rules.lean",
-        "revised/R2Facts.lean",
-        "revised/R3Codec.lean",
-        "revised/R4Replay.lean",
-        "revised/R8Trace.lean",
-    ]
-}
-
-fn lean_file_name(name: &str) -> &str {
-    Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name)
-}
-
-fn copy_lean_sources(dir: &Path, lean_dir: &Path) {
-    for name in lean_sources() {
-        let src = fs::read_to_string(lean_dir.join(name)).unwrap_or_else(|e| panic!("{e:?}"));
-        fs::write(dir.join(lean_file_name(name)), src).unwrap_or_else(|e| panic!("{e:?}"));
-    }
-}
-
-fn compile_one(dir: &Path, name: &str, olean: bool, cfile: bool) {
-    let file = lean_file_name(name);
-    let stem = file.trim_end_matches(".lean");
-    let mut cmd = Command::new("lean");
-    if file != "EventLog.lean" && file != "FlygraphCore.lean" {
-        cmd.env("LEAN_PATH", dir);
-    }
-    cmd.arg("--root").arg(dir);
-    if olean {
-        cmd.arg("-o").arg(dir.join(format!("{stem}.olean")));
-    }
-    if cfile {
-        cmd.arg("-c").arg(dir.join(format!("{stem}.c")));
-    }
-    cmd.arg(dir.join(file));
-    let output = cmd.output().unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn lean_version() -> String {
-    let output = Command::new("lean")
-        .arg("--version")
-        .output()
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn stamp_path(dir: &Path) -> PathBuf {
-    dir.join("lean-version.txt")
-}
-
-fn write_lean_stamp(dir: &Path) {
-    fs::write(stamp_path(dir), lean_version()).unwrap_or_else(|e| panic!("{e:?}"));
-}
-
-fn sources_match_cache(dir: &Path, lean_dir: &Path) -> bool {
-    lean_sources().iter().all(|name| {
-        let current = fs::read(lean_dir.join(name)).ok();
-        let cached = fs::read(dir.join(lean_file_name(name))).ok();
-        current.is_some() && current == cached
-    })
-}
-
-fn invalidate_lean_cache(dir: &Path) {
-    let _ = fs::remove_file(dir.join("r8-trace"));
-    let _ = fs::remove_file(stamp_path(dir));
-}
-
-fn begin_lean_rebuild(dir: &Path, lean_dir: &Path) {
-    invalidate_lean_cache(dir);
-    copy_lean_sources(dir, lean_dir);
-}
-
-fn compile_lean_trace(dir: &Path, lean_dir: &Path) -> PathBuf {
-    begin_lean_rebuild(dir, lean_dir);
-    for name in lean_sources() {
-        compile_one(dir, name, true, true);
-    }
-    let bin = dir.join("r8-trace");
-    let linked = Command::new("leanc")
-        .arg("-O2")
-        .arg("-o")
-        .arg(&bin)
-        .arg(dir.join("EventLog.c"))
-        .arg(dir.join("Index.c"))
-        .arg(dir.join("Segments.c"))
-        .arg(dir.join("Snapshot.c"))
-        .arg(dir.join("Reader.c"))
-        .arg(dir.join("FlygraphCore.c"))
-        .arg(dir.join("GraphBridge.c"))
-        .arg(dir.join("R1Rules.c"))
-        .arg(dir.join("R2Facts.c"))
-        .arg(dir.join("R3Codec.c"))
-        .arg(dir.join("R4Replay.c"))
-        .arg(dir.join("R8Trace.c"))
-        .output()
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        linked.status.success(),
-        "{}",
-        String::from_utf8_lossy(&linked.stderr)
-    );
-    write_lean_stamp(dir);
-    bin
-}
-
-fn lean_bin_fresh(dir: &Path, bin: &Path, lean_dir: &Path) -> bool {
-    let Ok(bin_meta) = fs::metadata(bin) else {
-        return false;
-    };
-    if bin_meta.len() == 0 {
-        return false;
-    }
-    let Ok(stamp) = fs::read_to_string(stamp_path(dir)) else {
-        return false;
-    };
-    stamp == lean_version() && sources_match_cache(dir, lean_dir)
-}
-
-fn lean_trace_bin() -> &'static PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = std::env::temp_dir().join("flygraph-revised-lean-trace");
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
-        let lean_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/lean");
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("build.lock"))
-            .unwrap_or_else(|e| panic!("{e:?}"));
-        lock.lock().unwrap_or_else(|e| panic!("{e:?}"));
-        let bin = dir.join("r8-trace");
-        let built = if lean_bin_fresh(&dir, &bin, &lean_dir) {
-            bin
-        } else {
-            compile_lean_trace(&dir, &lean_dir)
-        };
-        lock.unlock().unwrap_or_else(|e| panic!("{e:?}"));
-        built
-    })
-}
-
-fn lean_input(logs: &[Vec<LogEvent>]) -> String {
-    let mut out = format!("{}\n", logs.len());
-    for log in logs {
-        out.push_str(&format!("{}\n", log.len()));
-        for event in log {
-            out.push_str(&format!(
-                "{} {} {}\n",
-                event.sequence,
-                event.timestamp,
-                hex_payload(&event.payload)
-            ));
-        }
-    }
-    out
-}
-
-fn run_lean_raw(input: &str) -> std::process::Output {
-    let mut child = Command::new(lean_trace_bin())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    {
-        let mut stdin = child.stdin.take().unwrap_or_else(|| panic!("stdin"));
-        stdin
-            .write_all(input.as_bytes())
-            .unwrap_or_else(|e| panic!("{e:?}"));
-    }
-    child.wait_with_output().unwrap_or_else(|e| panic!("{e:?}"))
-}
-
-fn run_lean(logs: &[Vec<LogEvent>]) -> Vec<String> {
-    let output = run_lean_raw(&lean_input(logs));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::to_string)
-        .collect()
-}
-
-fn oracle_lines(logs: &[Vec<LogEvent>]) -> Vec<String> {
-    let mut lines = Vec::new();
-    for log in logs {
-        lines.extend(oracle::render_outcome(&replay(log)));
-    }
-    lines
-}
-
-fn assert_match(logs: &[Vec<LogEvent>]) {
-    let lean_lines = run_lean(logs);
-    let oracle_out = oracle_lines(logs);
-    assert_eq!(lean_lines, oracle_out);
 }
 
 #[test]
@@ -691,6 +469,14 @@ fn lean_runner_rejects_malformed_input() {
     assert!(!ts_high.status.success());
     let ts_low = run_lean_raw("1\n1\n1 -9223372036854775809 10\n");
     assert!(!ts_low.status.success());
+    let seq_underscore = run_lean_raw("1\n1\n1_0 0 10\n");
+    assert!(!seq_underscore.status.success());
+    let ts_underscore = run_lean_raw("1\n1\n1 1_0 10\n");
+    assert!(!ts_underscore.status.success());
+    let count_underscore = run_lean_raw("1_0\n");
+    assert!(!count_underscore.status.success());
+    let trailing = run_lean_raw("1\n1\n1 0 10\nextra\n");
+    assert!(!trailing.status.success());
 }
 
 #[test]
@@ -899,7 +685,7 @@ fn golden_replay_log() -> Vec<LogEvent> {
         create_edge(6, 5, 4, 5, "link"),
         label_node(7, 6, 4, "person", None),
         label_edge(8, 7, 6, "link"),
-        acquire(9, 8, 4, "ann", -7),
+        acquire(9, 8, 4, "ann", 50),
         transfer(10, 9, 9, "bob", 80),
         retire_claim(11, 10, 10),
         retire_edge(12, 11, 6),
@@ -930,6 +716,11 @@ fn oracle_golden_vectors_match_codec_and_trace() {
     let log = golden_replay_log();
     assert_create_edge_order(&log);
     assert_match(std::slice::from_ref(&log));
+    let outcome = replay(&log);
+    assert!(outcome.fault.is_none());
+    let state = outcome.state.expect("state");
+    assert_eq!(state.last_id(), 14);
+    assert_eq!(state.events.len(), 14);
     let lines = oracle::render_outcome(&replay(&log));
     assert!(lines.iter().any(|line| line.contains(" some:616e6e")));
     assert!(lines.iter().any(|line| line.ends_with(" none")));
