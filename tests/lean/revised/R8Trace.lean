@@ -49,14 +49,33 @@ def i64Min : Int := -9223372036854775808
 
 def i64Max : Int := 9223372036854775807
 
+def allDigits : List Char → Bool
+  | [] => true
+  | c :: cs => '0' ≤ c && c ≤ '9' && allDigits cs
+
+def decimalNat (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | cs => allDigits cs
+
+def decimalInt (s : String) : Bool :=
+  match s.toList with
+  | '-' :: rest => decimalNat (String.ofList rest)
+  | cs =>
+    match cs with
+    | [] => false
+    | _ => allDigits cs
+
 def parseInt64 (s : String) : Option Int64 :=
-  match s.toInt? with
-  | none => none
-  | some i =>
-    if i64Min ≤ i && i ≤ i64Max then some (Int64.ofInt i) else none
+  if decimalInt s then
+    match s.toInt? with
+    | none => none
+    | some i =>
+      if i64Min ≤ i && i ≤ i64Max then some (Int64.ofInt i) else none
+  else none
 
 def parseNat (s : String) : Option Nat :=
-  s.toNat?
+  if decimalNat s then s.toNat? else none
 
 def parseU64 (s : String) : Option UInt64 :=
   match parseNat s with
@@ -178,9 +197,21 @@ def readEvents (stdin : IO.FS.Stream) (n : Nat) (acc : List LogEvent) : IO (List
     let ev ← requireEvent line
     readEvents stdin n (ev :: acc)
 
+def leftoverEmpty (line : String) : Bool :=
+  line.trimAscii.toString.isEmpty
+
+partial def rejectTrailingStdin (stdin : IO.FS.Stream) : IO Unit := do
+  let line ← stdin.getLine
+  if line.isEmpty then
+    pure ()
+  else if leftoverEmpty line then
+    rejectTrailingStdin stdin
+  else
+    fail "trailing input"
+
 def runCases (stdin : IO.FS.Stream) (n : Nat) : IO Unit := do
   match n with
-  | 0 => pure ()
+  | 0 => rejectTrailingStdin stdin
   | n + 1 =>
     let countLine ← stdin.getLine
     let count ← requireCount countLine
@@ -199,9 +230,17 @@ def takeEvents (lines : List String) (n : Nat) (acc : List LogEvent) : IO (List 
       let ev ← requireEvent line
       takeEvents rest n (ev :: acc)
 
+def leftoverLinesEmpty : List String → Bool
+  | [] => true
+  | line :: rest => leftoverEmpty line && leftoverLinesEmpty rest
+
 def runLines (lines : List String) (n : Nat) : IO Unit := do
   match n with
-  | 0 => pure ()
+  | 0 =>
+    if leftoverLinesEmpty lines then
+      pure ()
+    else
+      fail "trailing input"
   | n + 1 =>
     match lines with
     | [] => fail "malformed count"
