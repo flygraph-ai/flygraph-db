@@ -7,7 +7,7 @@ namespace RevisedAlgebra
 open GraphBridge (tsFits ts_roundtrip)
 
 abbrev LogEvent := EventLogSpec.Event
-abbrev Store := State UserKind
+abbrev Store := State KindName
 
 inductive Reason where
   | wrongSeq
@@ -17,12 +17,12 @@ inductive Reason where
   | rejected (reason : Reject)
   deriving DecidableEq, Repr
 
-def expectedSeq : Option Store → Nat
+def expectedSeq : Option Store → UInt64
   | none => 1
   | some s => s.lastId + 1
 
 def readOne (m : Option Store) (e : LogEvent) : Except Reason Store :=
-  if e.seq.toNat ≠ expectedSeq m then .error .wrongSeq
+  if e.seq ≠ expectedSeq m then .error .wrongSeq
   else
     match decodeRecord e.payload, m with
     | none, _ => .error .undecodable
@@ -36,7 +36,7 @@ def readOne (m : Option Store) (e : LogEvent) : Except Reason Store :=
 
 structure Outcome where
   state : Option Store
-  fault : Option (Nat × Reason)
+  fault : Option (EventId × Reason)
   deriving DecidableEq, Repr
 
 def replayFrom (m : Option Store) : List LogEvent → Outcome
@@ -50,9 +50,9 @@ def replay (log : List LogEvent) : Outcome := replayFrom none log
 
 inductive Good : Option Store → List LogEvent → Option Store → Prop where
   | nil (m) : Good m [] m
-  | genesis (e rest m) (seq : e.seq.toNat = 1) (record : decodeRecord e.payload = some .genesis)
+  | genesis (e rest m) (seq : e.seq = 1) (record : decodeRecord e.payload = some .genesis)
       (tail : Good (some (genesis e.timestamp.toInt)) rest m) : Good none (e :: rest) m
-  | op (s e rest m o) (seq : e.seq.toNat = s.lastId + 1)
+  | op (s e rest m o) (seq : e.seq = s.lastId + 1)
       (record : decodeRecord e.payload = some (.op o)) (valid : Valid s e.timestamp.toInt o)
       (tail : Good (some (apply s e.timestamp.toInt o)) rest m) : Good (some s) (e :: rest) m
 
@@ -61,11 +61,11 @@ def effectiveTime (s : Store) (now : Timestamp) : Timestamp :=
 
 def firstEvent (t0 : Timestamp) : LogEvent := ⟨1, t0.toInt64, encodeRecord .genesis⟩
 
-def write (s : Store) (now : Timestamp) (op : Op UserKind) : Except Reject (LogEvent × Store) :=
+def write (s : Store) (now : Timestamp) (op : Op KindName) : Except Reject (LogEvent × Store) :=
   let ts := effectiveTime s now
   match step s ts op with
   | .error r => .error r
-  | .ok s' => .ok (⟨(s.lastId + 1).toUInt64, ts.toInt64, encodeRecord (.op op)⟩, s')
+  | .ok s' => .ok (⟨s.lastId + 1, ts.toInt64, encodeRecord (.op op)⟩, s')
 
 inductive Written : List LogEvent → Store → Prop where
   | start (t0) (range : tsFits t0 = true) : Written [firstEvent t0] (genesis t0)
@@ -75,12 +75,12 @@ inductive Written : List LogEvent → Store → Prop where
 
 theorem readOne_ok_iff (m : Option Store) (e : LogEvent) (s' : Store) :
     readOne m e = .ok s' ↔
-      e.seq.toNat = expectedSeq m ∧
+      e.seq = expectedSeq m ∧
         ((m = none ∧ decodeRecord e.payload = some .genesis ∧ s' = genesis e.timestamp.toInt) ∨
           ∃ s o, m = some s ∧ decodeRecord e.payload = some (.op o) ∧
             Valid s e.timestamp.toInt o ∧ s' = apply s e.timestamp.toInt o) := by
   unfold readOne
-  by_cases hq : e.seq.toNat = expectedSeq m
+  by_cases hq : e.seq = expectedSeq m
   · simp only [hq, ne_eq, not_true_eq_false, ite_false, true_and]
     rcases hd : decodeRecord e.payload with _ | (_ | o) <;> cases m with
     | none => simp [eq_comm]
@@ -142,7 +142,7 @@ theorem replay_append (m : Option Store) (a b : List LogEvent) :
     | error r => rfl
     | ok s => exact ih _
 
-theorem replay_fault_iff (m m' : Option Store) (log : List LogEvent) (q : Nat) (r : Reason) :
+theorem replay_fault_iff (m m' : Option Store) (log : List LogEvent) (q : EventId) (r : Reason) :
     replayFrom m log = ⟨m', some (q, r)⟩ ↔
       ∃ before e after, log = before ++ e :: after ∧ replayFrom m before = ⟨m', none⟩ ∧
         readOne m' e = .error r ∧ q = expectedSeq m' := by
@@ -172,7 +172,7 @@ def eventsOf : Option Store → List Event
 
 theorem good_events (m m' : Option Store) (log : List LogEvent) (h : Good m log m') :
     eventsOf m' =
-      (log.map fun e => (⟨e.seq.toNat, e.timestamp.toInt⟩ : Event)).reverse ++
+      (log.map fun e => (⟨e.seq, e.timestamp.toInt⟩ : Event)).reverse ++
         eventsOf m := by
   induction h with
   | nil m => simp
@@ -193,8 +193,9 @@ theorem good_reachable (m m' : Option Store) (log : List LogEvent) (h : Good m l
 
 theorem replay_ids_and_times (log : List LogEvent) (s : Store)
     (h : replay log = ⟨some s, none⟩) :
-    s.events = (log.map fun e => (⟨e.seq.toNat, e.timestamp.toInt⟩ : Event)).reverse ∧
-      s.events.map Event.id = (List.range' 1 log.length).reverse ∧ s.lastId = log.length := by
+    s.events = (log.map fun e => (⟨e.seq, e.timestamp.toInt⟩ : Event)).reverse ∧
+      s.events.map (fun e => e.id.toNat) = (List.range' 1 log.length).reverse ∧
+      s.lastId.toNat = log.length := by
   have hg := (replay_succeeds_iff_good none (some s) log).mp h
   have he := good_events _ _ _ hg
   simp only [eventsOf, List.append_nil] at he
@@ -204,10 +205,10 @@ theorem replay_ids_and_times (log : List LogEvent) (s : Store)
   · have := hi.dense; unfold EventsDense at this; rw [this, hl]
   · rw [lastId_length s hi.dense, hl]
 
-theorem replay_fault_position (log : List LogEvent) (m : Option Store) (q : Nat) (r : Reason)
+theorem replay_fault_position (log : List LogEvent) (m : Option Store) (q : EventId) (r : Reason)
     (h : replay log = ⟨m, some (q, r)⟩) :
     ∃ before e after, log = before ++ e :: after ∧ replay before = ⟨m, none⟩ ∧
-      readOne m e = .error r ∧ q = before.length + 1 := by
+      readOne m e = .error r ∧ q.toNat = before.length + 1 := by
   obtain ⟨before, e, after, h1, h2, h3, h4⟩ := (replay_fault_iff none m log q r).mp h
   refine ⟨before, e, after, h1, h2, h3, ?_⟩
   cases m with
@@ -216,20 +217,24 @@ theorem replay_fault_position (log : List LogEvent) (m : Option Store) (q : Nat)
     have := good_events _ _ _ hg
     simp [eventsOf] at this
     subst this
-    simpa [expectedSeq] using h4
+    rw [h4]; rfl
   | some s =>
-    have := (replay_ids_and_times before s h2).2.2
-    rw [h4, expectedSeq, this]
+    have hg := (replay_succeeds_iff_good none (some s) before).mp h2
+    have hi := reachable_inv s (good_reachable _ _ _ hg (by simp) s rfl)
+    have hl := (replay_ids_and_times before s h2).2.2
+    have top : maxEventId + 1 < 2 ^ 64 := by decide
+    rw [h4, expectedSeq, UInt64.toNat_add, hl]
+    exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.succ_le_succ (hl ▸ hi.bounded)) top)
 
 theorem effective_fits (s : Store) (now : Timestamp) (h1 : tsFits s.lastTime = true)
     (h2 : tsFits now = true) : tsFits (effectiveTime s now) = true := by
   unfold effectiveTime; split <;> assumption
 
-theorem write_then_read (s s' : Store) (now : Timestamp) (op : Op UserKind) (e : LogEvent)
+theorem write_then_read (s s' : Store) (now : Timestamp) (op : Op KindName) (e : LogEvent)
     (last : tsFits s.lastTime = true) (clock : tsFits now = true)
     (range : (Record.op op).inRange) (h : write s now op = .ok (e, s')) :
     decodeRecord e.payload = some (.op op) ∧ readOne (some s) e = .ok s' ∧
-      e.timestamp.toInt = s'.lastTime ∧ e.seq.toNat = s'.lastId := by
+      e.timestamp.toInt = s'.lastTime ∧ e.seq = s'.lastId := by
   unfold write at h
   simp only at h
   split at h
@@ -240,17 +245,70 @@ theorem write_then_read (s s' : Store) (now : Timestamp) (op : Op UserKind) (e :
     obtain ⟨hv, rfl⟩ := (step_ok_iff _ _ _ _).mp hs
     have hd := decode_encode (.op op) hv.fits range
     have ht := ts_roundtrip _ (effective_fits s now last clock)
-    have hid : (s.lastId + 1).toUInt64.toNat = s.lastId + 1 := by
-      apply GraphBridge.nat_toUInt64_toNat
-      have := hv.idFree
-      simp only [maxEventId] at this
-      simp only [GraphBridge.u64Max]
-      exact Nat.lt_of_le_of_lt (Nat.succ_le_of_lt this) (by decide)
-    refine ⟨hd, ?_, ht, hid⟩
+    refine ⟨hd, ?_, ht, rfl⟩
     rw [readOne_ok_iff]
-    refine ⟨hid, .inr ⟨s, op, rfl, hd, ?_, ?_⟩⟩
+    refine ⟨rfl, .inr ⟨s, op, rfl, hd, ?_, ?_⟩⟩
     · simp only [ht]; exact hv
     · simp only [ht]
+
+theorem create_node_id_is_seq (s s' : Store) (now : Timestamp) (k : KindName) (v : Option String)
+    (e : LogEvent) (accepted : write s now (.createNode k v) = .ok (e, s')) :
+    e.seq = s.lastId + 1 ∧ s'.graph.nodes = ⟨e.seq, e.seq, .labeled k v⟩ :: s.graph.nodes := by
+  unfold write at accepted
+  simp only at accepted
+  split at accepted
+  · cases accepted
+  · rename_i s1 hs
+    simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
+    obtain ⟨rfl, rfl⟩ := accepted
+    obtain ⟨_, rfl⟩ := (step_ok_iff _ _ _ _).mp hs
+    exact ⟨rfl, rfl⟩
+
+theorem create_edge_id_is_seq (s s' : Store) (now : Timestamp) (a b : NodeId) (k : KindName)
+    (e : LogEvent) (accepted : write s now (.createEdge a b k) = .ok (e, s')) :
+    e.seq = s.lastId + 1 ∧ s'.graph.edges = ⟨e.seq, e.seq, a, b, .linked k⟩ :: s.graph.edges := by
+  unfold write at accepted
+  simp only at accepted
+  split at accepted
+  · cases accepted
+  · rename_i s1 hs
+    simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
+    obtain ⟨rfl, rfl⟩ := accepted
+    obtain ⟨_, rfl⟩ := (step_ok_iff _ _ _ _).mp hs
+    exact ⟨rfl, rfl⟩
+
+theorem acquire_claim_id_is_seq (s s' : Store) (now : Timestamp) (n : NodeId) (h : String) (x : Timestamp)
+    (e : LogEvent) (accepted : write s now (.acquireClaim n h x) = .ok (e, s')) :
+    e.seq = s.lastId + 1 ∧ s'.graph.claims = ⟨e.seq, e.seq, n, h, .leased, x⟩ :: s.graph.claims := by
+  unfold write at accepted
+  simp only at accepted
+  split at accepted
+  · cases accepted
+  · rename_i s1 hs
+    simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
+    obtain ⟨rfl, rfl⟩ := accepted
+    obtain ⟨_, rfl⟩ := (step_ok_iff _ _ _ _).mp hs
+    exact ⟨rfl, rfl⟩
+
+theorem transfer_claim_id_is_seq (s s' : Store) (now : Timestamp) (o : ClaimId) (h : String)
+    (x : Timestamp) (e : LogEvent) (accepted : write s now (.transferClaim o h x) = .ok (e, s')) :
+    e.seq = s.lastId + 1 ∧
+      ∃ old, s.graph.leaseOf o = some old ∧
+        s'.graph.claims = ⟨e.seq, e.seq, old.node, h, .leased, x⟩ ::
+          retiredRow e.seq old :: s.graph.claims := by
+  unfold write at accepted
+  simp only at accepted
+  split at accepted
+  · cases accepted
+  · rename_i s1 hs
+    simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
+    obtain ⟨rfl, rfl⟩ := accepted
+    obtain ⟨hv, rfl⟩ := (step_ok_iff _ _ _ _).mp hs
+    refine ⟨rfl, ?_⟩
+    cases hv.rule with
+    | transferClaim _ _ _ old lease =>
+      refine ⟨old, lease, ?_⟩
+      simp only [apply, applyGraph, lease]
 
 theorem int64_fits (t : Int64) : tsFits t.toInt = true := by
   simp [tsFits]
@@ -326,7 +384,7 @@ theorem written_iff_replays (log : List LogEvent) (s : Store) :
           rcases e with ⟨sq, tm, pl⟩
           simp only [firstEvent, he.1, EventLogSpec.Event.mk.injEq, and_true]
           refine ⟨?_, by simp⟩
-          exact UInt64.toNat_inj.mp hq
+          exact hq
         have := written_extend [firstEvent e.timestamp.toInt] rest _ s
           (.start _ (int64_fits _)) h
         rw [← hfe] at this
@@ -351,11 +409,20 @@ theorem every_prefix_replays (before after : List LogEvent) (s : Store)
         simp [eventsOf] at this; exact absurd this some_
       | some s' => exact ⟨s', (written_iff_replays _ _).mpr hb, hb⟩
 
-def appendExpected (log : List LogEvent) (seq : Nat) (e : LogEvent) : Option (List LogEvent) :=
-  if log.length + 1 = seq then some (log ++ [e]) else none
+theorem step_room {s s' : Store} {now : Timestamp} {op : Op KindName} {e : LogEvent}
+    (accepted : write s now op = .ok (e, s')) : s.lastId.toNat < maxEventId := by
+  unfold write at accepted
+  simp only at accepted
+  split at accepted
+  · cases accepted
+  · rename_i s1 hs
+    exact ((step_ok_iff _ _ _ _).mp hs).1.idFree
+
+def appendExpected (log : List LogEvent) (seq : UInt64) (e : LogEvent) : Option (List LogEvent) :=
+  if log.length + 1 = seq.toNat then some (log ++ [e]) else none
 
 theorem expected_append_safe (log more log' : List LogEvent) (s s' : Store) (now : Timestamp)
-    (op : Op UserKind) (e : LogEvent) (before : Written log s) (clock : tsFits now = true)
+    (op : Op KindName) (e : LogEvent) (before : Written log s) (clock : tsFits now = true)
     (range : (Record.op op).inRange) (accepted : write s now op = .ok (e, s'))
     (appended : appendExpected (log ++ more) (s.lastId + 1) e = some log') :
     Written log' s' := by
@@ -363,7 +430,8 @@ theorem expected_append_safe (log more log' : List LogEvent) (s s' : Store) (now
   unfold appendExpected at appended
   split at appended
   · rename_i hc
-    rw [hl, List.length_append] at hc
+    have next := nextId_toNat s (step_room accepted)
+    rw [next, hl, List.length_append] at hc
     have : more = [] := List.eq_nil_of_length_eq_zero (by omega)
     subst this
     simp only [List.append_nil, Option.some.injEq] at appended
@@ -371,9 +439,9 @@ theorem expected_append_safe (log more log' : List LogEvent) (s s' : Store) (now
     exact .write log s now op e s' before clock range accepted
   · cases appended
 
-def readOneFacts (m : Option (Store × Facts UserKind)) (e : LogEvent) :
-    Except Reason (Store × Facts UserKind) :=
-  if e.seq.toNat ≠ expectedSeq (m.map Prod.fst) then .error .wrongSeq
+def readOneFacts (m : Option (Store × Facts KindName)) (e : LogEvent) :
+    Except Reason (Store × Facts KindName) :=
+  if e.seq ≠ expectedSeq (m.map Prod.fst) then .error .wrongSeq
   else
     match decodeRecord e.payload, m with
     | none, _ => .error .undecodable
@@ -390,7 +458,7 @@ theorem readOneFacts_eq (m : Option Store) (e : LogEvent) (h : ∀ s, m = some s
   unfold readOneFacts readOne
   have hm : (m.map fun s => (s, facts s)).map Prod.fst = m := by cases m <;> rfl
   rw [hm]
-  by_cases hq : e.seq.toNat = expectedSeq m
+  by_cases hq : e.seq = expectedSeq m
   · simp only [hq, ne_eq, not_true_eq_false, ite_false]
     rcases decodeRecord e.payload with _ | (_ | o) <;> cases m with
     | none => first | rfl | exact congrArg Except.ok (by rw [facts_genesis])
@@ -406,7 +474,7 @@ theorem readOneFacts_eq (m : Option Store) (e : LogEvent) (h : ∀ s, m = some s
                rfl
              · cases hs
            | ok s' =>
-             have hf := facts_step s s' _ o hs
+             have hf := facts_step s s' (h s rfl) _ o hs
              unfold step at hs
              split at hs
              · cases hs
@@ -416,8 +484,8 @@ theorem readOneFacts_eq (m : Option Store) (e : LogEvent) (h : ∀ s, m = some s
                exact congrArg Except.ok (Prod.ext rfl hf.symm))
   · simp only [hq, ne_eq, not_false_eq_true, ite_true]; rfl
 
-def replayFactsFrom (m : Option (Store × Facts UserKind)) :
-    List LogEvent → Option (Store × Facts UserKind) × Option (Nat × Reason)
+def replayFactsFrom (m : Option (Store × Facts KindName)) :
+    List LogEvent → Option (Store × Facts KindName) × Option (EventId × Reason)
   | [] => (m, none)
   | e :: rest =>
     match readOneFacts m e with

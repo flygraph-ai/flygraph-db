@@ -4,6 +4,8 @@ set_option linter.unusedSimpArgs false
 
 namespace RevisedAlgebra
 
+open EventLogSpec (encodeU64 decodeU64 decodeU64_encode)
+open GraphBridge (decodeU64_sound)
 open GraphBridge (encodeString decodeString encodeOptString decodeOptString encodeTs decodeTs
   strBytes strFits optStrFits tsFits u32Max decodeString_encode decodeString_sound
   decodeOptString_encode decodeOptString_sound decodeTs_encode decodeTs_sound)
@@ -12,50 +14,49 @@ abbrev Bytes := List UInt8
 
 inductive Record where
   | genesis
-  | op (o : Op UserKind)
+  | op (o : Op KindName)
   deriving DecidableEq, Repr
 
 def encodeRecord : Record → Bytes
   | .genesis => [0x10]
-  | .op (.addKind k) => 0x11 :: encodeString k.name
-  | .op (.retireKind k) => 0x12 :: encodeString k.name
-  | .op (.labelNode n k v) => 0x13 :: encodeString n ++ encodeString k.name ++ encodeOptString v
-  | .op (.retireNode n) => 0x14 :: encodeString n
-  | .op (.linkEdge e a b k) =>
-    0x15 :: encodeString e ++ encodeString a ++ encodeString b ++ encodeString k.name
-  | .op (.retireEdge e a b) => 0x16 :: encodeString e ++ encodeString a ++ encodeString b
-  | .op (.acquireClaim n h x c) =>
-    0x17 :: encodeString n ++ encodeString h ++ encodeTs x ++ encodeString c
-  | .op (.retireClaim c) => 0x18 :: encodeString c
-  | .op (.transferClaim o h x c) =>
-    0x19 :: encodeString o ++ encodeString h ++ encodeTs x ++ encodeString c
+  | .op (.addKind k) => 0x11 :: encodeString k
+  | .op (.retireKind k) => 0x12 :: encodeString k
+  | .op (.createNode k v) => 0x13 :: encodeString k ++ encodeOptString v
+  | .op (.labelNode n k v) => 0x14 :: encodeU64 n ++ encodeString k ++ encodeOptString v
+  | .op (.retireNode n) => 0x15 :: encodeU64 n
+  | .op (.createEdge a b k) => 0x16 :: encodeU64 a ++ encodeU64 b ++ encodeString k
+  | .op (.labelEdge e k) => 0x17 :: encodeU64 e ++ encodeString k
+  | .op (.retireEdge e) => 0x18 :: encodeU64 e
+  | .op (.acquireClaim n h x) => 0x19 :: encodeU64 n ++ encodeString h ++ encodeTs x
+  | .op (.retireClaim c) => 0x1A :: encodeU64 c
+  | .op (.transferClaim o h x) => 0x1B :: encodeU64 o ++ encodeString h ++ encodeTs x
 
 abbrev Parser (α : Type) := Bytes → Option (α × Bytes)
 
-def decodeKind : Parser UserKind := fun bs =>
-  (decodeString bs).bind fun p => (UserKind.parse p.1).map fun k => (k, p.2)
-
 def decodeBody (tag : UInt8) (r : Bytes) : Option (Record × Bytes) :=
   if tag = 0x10 then some (.genesis, r)
-  else if tag = 0x11 then (decodeKind r).map fun p => (.op (.addKind p.1), p.2)
-  else if tag = 0x12 then (decodeKind r).map fun p => (.op (.retireKind p.1), p.2)
+  else if tag = 0x11 then (decodeString r).map fun p => (.op (.addKind p.1), p.2)
+  else if tag = 0x12 then (decodeString r).map fun p => (.op (.retireKind p.1), p.2)
   else if tag = 0x13 then
-    (decodeString r).bind fun n => (decodeKind n.2).bind fun k => (decodeOptString k.2).map fun v =>
+    (decodeString r).bind fun k => (decodeOptString k.2).map fun v =>
+      (.op (.createNode k.1 v.1), v.2)
+  else if tag = 0x14 then
+    (decodeU64 r).bind fun n => (decodeString n.2).bind fun k => (decodeOptString k.2).map fun v =>
       (.op (.labelNode n.1 k.1 v.1), v.2)
-  else if tag = 0x14 then (decodeString r).map fun p => (.op (.retireNode p.1), p.2)
-  else if tag = 0x15 then
-    (decodeString r).bind fun e => (decodeString e.2).bind fun a => (decodeString a.2).bind fun b =>
-      (decodeKind b.2).map fun k => (.op (.linkEdge e.1 a.1 b.1 k.1), k.2)
+  else if tag = 0x15 then (decodeU64 r).map fun p => (.op (.retireNode p.1), p.2)
   else if tag = 0x16 then
-    (decodeString r).bind fun e => (decodeString e.2).bind fun a => (decodeString a.2).map fun b =>
-      (.op (.retireEdge e.1 a.1 b.1), b.2)
+    (decodeU64 r).bind fun a => (decodeU64 a.2).bind fun b => (decodeString b.2).map fun k =>
+      (.op (.createEdge a.1 b.1 k.1), k.2)
   else if tag = 0x17 then
-    (decodeString r).bind fun n => (decodeString n.2).bind fun h => (decodeTs h.2).bind fun x =>
-      (decodeString x.2).map fun c => (.op (.acquireClaim n.1 h.1 x.1 c.1), c.2)
-  else if tag = 0x18 then (decodeString r).map fun p => (.op (.retireClaim p.1), p.2)
+    (decodeU64 r).bind fun e => (decodeString e.2).map fun k => (.op (.labelEdge e.1 k.1), k.2)
+  else if tag = 0x18 then (decodeU64 r).map fun p => (.op (.retireEdge p.1), p.2)
   else if tag = 0x19 then
-    (decodeString r).bind fun o => (decodeString o.2).bind fun h => (decodeTs h.2).bind fun x =>
-      (decodeString x.2).map fun c => (.op (.transferClaim o.1 h.1 x.1 c.1), c.2)
+    (decodeU64 r).bind fun n => (decodeString n.2).bind fun h => (decodeTs h.2).map fun x =>
+      (.op (.acquireClaim n.1 h.1 x.1), x.2)
+  else if tag = 0x1A then (decodeU64 r).map fun p => (.op (.retireClaim p.1), p.2)
+  else if tag = 0x1B then
+    (decodeU64 r).bind fun o => (decodeString o.2).bind fun h => (decodeTs h.2).map fun x =>
+      (.op (.transferClaim o.1 h.1 x.1), x.2)
   else none
 
 def decodeRecord (bs : Bytes) : Option Record :=
@@ -73,8 +74,8 @@ def recordSize : Record → Nat
   | .op o => opSize o
 
 def Record.inRange : Record → Prop
-  | .op (.acquireClaim _ _ x _) => tsFits x = true
-  | .op (.transferClaim _ _ x _) => tsFits x = true
+  | .op (.acquireClaim _ _ x) => tsFits x = true
+  | .op (.transferClaim _ _ x) => tsFits x = true
   | _ => True
 
 theorem strBytes_length (s : String) : (strBytes s).length = s.utf8ByteSize := by
@@ -96,16 +97,7 @@ theorem encodeRecord_length (r : Record) : (encodeRecord r).length = recordSize 
   · rfl
   · cases o <;>
       simp [encodeRecord, recordSize, opSize, encodeString_length, encodeOptString_length,
-        encodeTs_length] <;> omega
-
-theorem parse_name (k : UserKind) : UserKind.parse k.name = some k := by
-  simp [UserKind.parse, k.ok]
-
-theorem parse_some (s : String) (k : UserKind) (h : UserKind.parse s = some k) : k.name = s := by
-  unfold UserKind.parse at h
-  split at h
-  · cases h; rfl
-  · cases h
+        encodeTs_length, EventLogSpec.encodeU64_length] <;> omega
 
 theorem textFits (s : String) (n : Nat) (hn : n ≤ maxPayload) (h : textSize s ≤ n) :
     strFits s = true := by
@@ -113,10 +105,6 @@ theorem textFits (s : String) (n : Nat) (hn : n ≤ maxPayload) (h : textSize s 
   simp only [strFits, decide_eq_true_eq, strBytes_length, u32Max]
   unfold textSize at h
   omega
-
-theorem decodeKind_encode (k : UserKind) (h : strFits k.name = true) (rest : Bytes) :
-    decodeKind (encodeString k.name ++ rest) = some (k, rest) := by
-  simp [decodeKind, decodeString_encode _ h, parse_name]
 
 theorem valueFits (v : Option String) (n : Nat) (hn : n ≤ maxPayload) (h : valueSize v ≤ n) :
     optStrFits v = true := by
@@ -136,64 +124,55 @@ theorem decode_encode (r : Record) (size : recordSize r ≤ maxPayload) (range :
   · rfl
   · cases o with
     | addKind k =>
-      have h1 := fit k.name (by simp [recordSize, opSize])
-      have := decodeKind_encode k h1 []
+      have h1 := fit k (by simp [recordSize, opSize])
+      have := decodeString_encode k h1 []
       simp only [List.append_nil] at this
       simp [encodeRecord, decodeBody, this]
     | retireKind k =>
-      have h1 := fit k.name (by simp [recordSize, opSize])
-      have := decodeKind_encode k h1 []
+      have h1 := fit k (by simp [recordSize, opSize])
+      have := decodeString_encode k h1 []
       simp only [List.append_nil] at this
       simp [encodeRecord, decodeBody, this]
-    | labelNode n k v =>
-      have h1 := fit n (by simp [recordSize, opSize]; omega)
-      have h2 := fit k.name (by simp [recordSize, opSize]; omega)
+    | createNode k v =>
+      have h2 := fit k (by simp [recordSize, opSize]; omega)
       have h3 := decodeOptString_encode v (fitv v (by simp [recordSize, opSize])) []
       simp only [List.append_nil] at h3
-      simp [encodeRecord, decodeBody, decodeString_encode _ h1, decodeKind_encode _ h2, h3]
+      simp [encodeRecord, decodeBody, decodeString_encode _ h2, h3]
+    | labelNode n k v =>
+      have h2 := fit k (by simp [recordSize, opSize]; omega)
+      have h3 := decodeOptString_encode v (fitv v (by simp [recordSize, opSize])) []
+      simp only [List.append_nil] at h3
+      simp [encodeRecord, decodeBody, decodeU64_encode, decodeString_encode _ h2, h3]
     | retireNode n =>
-      have h1 := decodeString_encode n (fit n (by simp [recordSize, opSize])) []
+      have h1 := decodeU64_encode n []
       simp only [List.append_nil] at h1
       simp [encodeRecord, decodeBody, h1]
-    | linkEdge e a b k =>
-      have h1 := fit e (by simp [recordSize, opSize]; omega)
-      have h2 := fit a (by simp [recordSize, opSize]; omega)
-      have h3 := fit b (by simp [recordSize, opSize]; omega)
-      have h4 := decodeKind_encode k (fit k.name (by simp [recordSize, opSize])) []
-      simp only [List.append_nil] at h4
-      simp [encodeRecord, decodeBody, decodeString_encode _ h1, decodeString_encode _ h2,
-        decodeString_encode _ h3, h4]
-    | retireEdge e a b =>
-      have h1 := fit e (by simp [recordSize, opSize]; omega)
-      have h2 := fit a (by simp [recordSize, opSize]; omega)
-      have h3 := decodeString_encode b (fit b (by simp [recordSize, opSize])) []
-      simp only [List.append_nil] at h3
-      simp [encodeRecord, decodeBody, decodeString_encode _ h1, decodeString_encode _ h2, h3]
-    | acquireClaim n h x c =>
-      have h1 := fit n (by simp [recordSize, opSize]; omega)
+    | createEdge a b k =>
+      have h2 := decodeString_encode k (fit k (by simp [recordSize, opSize])) []
+      simp only [List.append_nil] at h2
+      simp [encodeRecord, decodeBody, decodeU64_encode, h2]
+    | labelEdge e k =>
+      have h2 := decodeString_encode k (fit k (by simp [recordSize, opSize])) []
+      simp only [List.append_nil] at h2
+      simp [encodeRecord, decodeBody, decodeU64_encode, h2]
+    | retireEdge e =>
+      have h1 := decodeU64_encode e []
+      simp only [List.append_nil] at h1
+      simp [encodeRecord, decodeBody, h1]
+    | acquireClaim n h x =>
       have h2 := fit h (by simp [recordSize, opSize]; omega)
-      have h3 := decodeString_encode c (fit c (by simp [recordSize, opSize])) []
+      have h3 := decodeTs_encode x range []
       simp only [List.append_nil] at h3
-      simp [encodeRecord, decodeBody, decodeString_encode _ h1, decodeString_encode _ h2,
-        decodeTs_encode x range, h3]
+      simp [encodeRecord, decodeBody, decodeU64_encode, decodeString_encode _ h2, h3]
     | retireClaim c =>
-      have h1 := decodeString_encode c (fit c (by simp [recordSize, opSize])) []
+      have h1 := decodeU64_encode c []
       simp only [List.append_nil] at h1
       simp [encodeRecord, decodeBody, h1]
-    | transferClaim o h x c =>
-      have h1 := fit o (by simp [recordSize, opSize]; omega)
+    | transferClaim o h x =>
       have h2 := fit h (by simp [recordSize, opSize]; omega)
-      have h3 := decodeString_encode c (fit c (by simp [recordSize, opSize])) []
+      have h3 := decodeTs_encode x range []
       simp only [List.append_nil] at h3
-      simp [encodeRecord, decodeBody, decodeString_encode _ h1, decodeString_encode _ h2,
-        decodeTs_encode x range, h3]
-
-theorem decodeKind_sound (bs : Bytes) (k : UserKind) (rest : Bytes)
-    (h : decodeKind bs = some (k, rest)) : bs = encodeString k.name ++ rest := by
-  simp only [decodeKind, Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq] at h
-  obtain ⟨⟨s, r⟩, h1, k', h2, rfl, rfl⟩ := h
-  rw [parse_some _ _ h2]
-  exact (decodeString_sound _ _ _ h1).1
+      simp [encodeRecord, decodeBody, decodeU64_encode, decodeString_encode _ h2, h3]
 
 theorem encode_decode (bs : Bytes) (r : Record) (h : decodeRecord bs = some r) :
     encodeRecord r = bs ∧ recordSize r ≤ maxPayload ∧ r.inRange := by
@@ -209,53 +188,124 @@ theorem encode_decode (bs : Bytes) (r : Record) (h : decodeRecord bs = some r) :
         · rename_i rec hb
           cases h
           unfold decodeBody at hb
-          repeat' split at hb
-          all_goals
+          by_cases t : tag = 0x10
+          · rw [ite_eq_left t] at hb
             simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
-              Option.some.injEq, reduceCtorEq] at hb
-          · obtain ⟨rfl, rfl⟩ := hb; subst_vars; exact ⟨rfl, trivial⟩
-          · obtain ⟨⟨k, r⟩, h1, rfl, rfl⟩ := hb
-            have e1 := decodeKind_sound _ _ _ h1
-            subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
-          · obtain ⟨⟨k, r⟩, h1, rfl, rfl⟩ := hb
-            have e1 := decodeKind_sound _ _ _ h1
-            subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
-          · obtain ⟨⟨n, r1⟩, h1, ⟨k, r2⟩, h2, ⟨v, r3⟩, h3, rfl, rfl⟩ := hb
+              Option.some.injEq] at hb
+            obtain ⟨rfl, rfl⟩ := hb; subst_vars; exact ⟨rfl, trivial⟩
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x11
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨k, r⟩, h1, rfl, rfl⟩ := hb
             have e1 := (decodeString_sound _ _ _ h1).1
-            have e2 := decodeKind_sound _ _ _ h2
+            subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x12
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨k, r⟩, h1, rfl, rfl⟩ := hb
+            have e1 := (decodeString_sound _ _ _ h1).1
+            subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x13
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨k, r1⟩, h1, ⟨v, r2⟩, h2, rfl, rfl⟩ := hb
+            have e1 := (decodeString_sound _ _ _ h1).1
+            have e2 := (decodeOptString_sound _ _ _ h2).1
+            subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x14
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨n, r1⟩, h1, ⟨k, r2⟩, h2, ⟨v, r3⟩, h3, rfl, rfl⟩ := hb
+            have e1 := decodeU64_sound _ _ _ h1
+            have e2 := (decodeString_sound _ _ _ h2).1
             have e3 := (decodeOptString_sound _ _ _ h3).1
             subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
-          · obtain ⟨⟨k, r⟩, h1, rfl, rfl⟩ := hb
-            have e1 := (decodeString_sound _ _ _ h1).1
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x15
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨n, r⟩, h1, rfl, rfl⟩ := hb
+            have e1 := decodeU64_sound _ _ _ h1
             subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
-          · obtain ⟨⟨e, r1⟩, h1, ⟨a, r2⟩, h2, ⟨b, r3⟩, h3, ⟨k, r4⟩, h4, rfl, rfl⟩ := hb
-            have e1 := (decodeString_sound _ _ _ h1).1
-            have e2 := (decodeString_sound _ _ _ h2).1
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x16
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨a, r1⟩, h1, ⟨b, r2⟩, h2, ⟨k, r3⟩, h3, rfl, rfl⟩ := hb
+            have e1 := decodeU64_sound _ _ _ h1
+            have e2 := decodeU64_sound _ _ _ h2
             have e3 := (decodeString_sound _ _ _ h3).1
-            have e4 := decodeKind_sound _ _ _ h4
             subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
-          · obtain ⟨⟨e, r1⟩, h1, ⟨a, r2⟩, h2, ⟨b, r3⟩, h3, rfl, rfl⟩ := hb
-            have e1 := (decodeString_sound _ _ _ h1).1
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x17
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨e, r1⟩, h1, ⟨k, r2⟩, h2, rfl, rfl⟩ := hb
+            have e1 := decodeU64_sound _ _ _ h1
             have e2 := (decodeString_sound _ _ _ h2).1
-            have e3 := (decodeString_sound _ _ _ h3).1
             subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
-          · obtain ⟨⟨e, r1⟩, h1, ⟨a, r2⟩, h2, ⟨x, r3⟩, h3, ⟨k, r4⟩, h4, rfl, rfl⟩ := hb
-            have e1 := (decodeString_sound _ _ _ h1).1
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x18
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨e, r⟩, h1, rfl, rfl⟩ := hb
+            have e1 := decodeU64_sound _ _ _ h1
+            subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x19
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨o, r1⟩, h1, ⟨a, r2⟩, h2, ⟨x, r3⟩, h3, rfl, rfl⟩ := hb
+            have e1 := decodeU64_sound _ _ _ h1
             have e2 := (decodeString_sound _ _ _ h2).1
             have e3 := decodeTs_sound _ _ _ h3
-            have e4 := (decodeString_sound _ _ _ h4).1
-            have e5 := e3.1
-            exact ⟨by simp only at e1 e2 e4 e5; subst_vars; simp [encodeRecord], e3.2⟩
-          · obtain ⟨⟨k, r⟩, h1, rfl, rfl⟩ := hb
-            have e1 := (decodeString_sound _ _ _ h1).1
+            have e4 := e3.1
+            exact ⟨by simp only at e1 e2 e4; subst_vars; simp [encodeRecord], e3.2⟩
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x1A
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨c, r⟩, h1, rfl, rfl⟩ := hb
+            have e1 := decodeU64_sound _ _ _ h1
             subst_vars; exact ⟨by simp [encodeRecord], trivial⟩
-          · obtain ⟨⟨e, r1⟩, h1, ⟨a, r2⟩, h2, ⟨x, r3⟩, h3, ⟨k, r4⟩, h4, rfl, rfl⟩ := hb
-            have e1 := (decodeString_sound _ _ _ h1).1
+          rw [ite_eq_right t] at hb
+          clear t
+          by_cases t : tag = 0x1B
+          · rw [ite_eq_left t] at hb
+            simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq,
+              Option.some.injEq] at hb
+            obtain ⟨⟨o, r1⟩, h1, ⟨a, r2⟩, h2, ⟨x, r3⟩, h3, rfl, rfl⟩ := hb
+            have e1 := decodeU64_sound _ _ _ h1
             have e2 := (decodeString_sound _ _ _ h2).1
             have e3 := decodeTs_sound _ _ _ h3
-            have e4 := (decodeString_sound _ _ _ h4).1
-            have e5 := e3.1
-            exact ⟨by simp only at e1 e2 e4 e5; subst_vars; simp [encodeRecord], e3.2⟩
+            have e4 := e3.1
+            exact ⟨by simp only at e1 e2 e4; subst_vars; simp [encodeRecord], e3.2⟩
+          rw [ite_eq_right t] at hb
+          cases hb
         · cases h
   refine ⟨core.1, ?_, core.2⟩
   rw [← encodeRecord_length, core.1]

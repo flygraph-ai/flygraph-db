@@ -2,35 +2,25 @@ set_option linter.unusedSimpArgs false
 
 namespace RevisedAlgebra
 
-abbrev EventId := Nat
+abbrev EventId := UInt64
 abbrev Timestamp := Int
-abbrev NodeId := String
-abbrev EdgeId := String
-abbrev ClaimId := String
-
-def reservedPrefix : String := "flygraph:"
-
-def isReserved (name : String) : Bool :=
-  reservedPrefix.toList.isPrefixOf name.toList
-
-structure UserKind where
-  name : String
-  ok : isReserved name = false
-  deriving DecidableEq, Repr
-
-def UserKind.parse (name : String) : Option UserKind :=
-  if h : isReserved name = false then some ⟨name, h⟩ else none
+abbrev NodeId := UInt64
+abbrev EdgeId := UInt64
+abbrev ClaimId := UInt64
+abbrev KindName := String
 
 inductive Op (L : Type) where
   | addKind (kind : L)
   | retireKind (kind : L)
+  | createNode (kind : L) (value : Option String)
   | labelNode (node : NodeId) (kind : L) (value : Option String)
   | retireNode (node : NodeId)
-  | linkEdge (edge : EdgeId) (src dst : NodeId) (kind : L)
-  | retireEdge (edge : EdgeId) (src dst : NodeId)
-  | acquireClaim (node : NodeId) (holder : String) (expiresAt : Timestamp) (claim : ClaimId)
+  | createEdge (src dst : NodeId) (kind : L)
+  | labelEdge (edge : EdgeId) (kind : L)
+  | retireEdge (edge : EdgeId)
+  | acquireClaim (node : NodeId) (holder : String) (expiresAt : Timestamp)
   | retireClaim (claim : ClaimId)
-  | transferClaim (old : ClaimId) (holder : String) (expiresAt : Timestamp) (new : ClaimId)
+  | transferClaim (old : ClaimId) (holder : String) (expiresAt : Timestamp)
   deriving DecidableEq, Repr
 
 inductive Reject where
@@ -42,16 +32,14 @@ inductive Reject where
   | kindUnknown
   | kindAlreadyRetired
   | kindInactive
+  | nodeUnknown
   | nodeRetired
-  | retireUnknownNode
+  | edgeUnknown
   | edgeRetired
   | endpointUnknown
   | endpointRetired
-  | endpointsChanged
-  | retireUnknownEdge
   | claimNodeUnknown
   | claimNodeRetired
-  | claimIdUsed
   | expiryNotFuture
   | nodeHeld
   | claimUnknown
@@ -165,8 +153,13 @@ def Graph.edgeKnown {L : Type} (g : Graph L) (e : EdgeId) : Bool :=
 def Graph.edgeRetired {L : Type} (g : Graph L) (e : EdgeId) : Bool :=
   g.edges.any fun r => r.edge == e && r.entry.isRetired
 
-def Graph.endpointsDiffer {L : Type} (g : Graph L) (e : EdgeId) (a b : NodeId) : Bool :=
-  g.edges.any fun r => r.edge == e && (r.src != a || r.dst != b)
+def Graph.edgeEndpoints {L : Type} (g : Graph L) (e : EdgeId) : Option (NodeId × NodeId) :=
+  (g.edges.find? fun r => r.edge == e).map fun r => (r.src, r.dst)
+
+def Graph.storedEndpointRetired {L : Type} (g : Graph L) (e : EdgeId) : Bool :=
+  match g.edgeEndpoints e with
+  | none => false
+  | some (a, b) => g.nodeRetired a || g.nodeRetired b
 
 def Graph.claimKnown {L : Type} (g : Graph L) (c : ClaimId) : Bool :=
   g.claims.any fun r => r.claim == c
@@ -195,16 +188,18 @@ def valueSize : Option String → Nat
   | none => 1
   | some s => 1 + textSize s
 
-def opSize : Op UserKind → Nat
-  | .addKind k => 1 + textSize k.name
-  | .retireKind k => 1 + textSize k.name
-  | .labelNode n k v => 1 + textSize n + textSize k.name + valueSize v
-  | .retireNode n => 1 + textSize n
-  | .linkEdge e a b k => 1 + textSize e + textSize a + textSize b + textSize k.name
-  | .retireEdge e a b => 1 + textSize e + textSize a + textSize b
-  | .acquireClaim n h _ c => 1 + textSize n + textSize h + 8 + textSize c
-  | .retireClaim c => 1 + textSize c
-  | .transferClaim o h _ c => 1 + textSize o + textSize h + 8 + textSize c
+def opSize : Op KindName → Nat
+  | .addKind k => 1 + textSize k
+  | .retireKind k => 1 + textSize k
+  | .createNode k v => 1 + textSize k + valueSize v
+  | .labelNode _ k v => 1 + 8 + textSize k + valueSize v
+  | .retireNode _ => 1 + 8
+  | .createEdge _ _ k => 1 + 8 + 8 + textSize k
+  | .labelEdge _ k => 1 + 8 + textSize k
+  | .retireEdge _ => 1 + 8
+  | .acquireClaim _ h _ => 1 + 8 + textSize h + 8
+  | .retireClaim _ => 1 + 8
+  | .transferClaim _ h _ => 1 + 8 + textSize h + 8
 
 abbrev Rules := List (Reject × Bool)
 
@@ -212,56 +207,59 @@ def firstBroken : Rules → Option Reject
   | [] => none
   | (r, broken) :: rest => if broken then some r else firstBroken rest
 
-def limitRules (s : State UserKind) (ts : Timestamp) (op : Op UserKind) : Rules :=
+def limitRules (s : State KindName) (ts : Timestamp) (op : Op KindName) : Rules :=
   [(.tooLarge, decide (maxPayload < opSize op)),
-   (.idsExhausted, decide (maxEventId ≤ s.lastId)),
+   (.idsExhausted, decide (maxEventId ≤ s.lastId.toNat)),
    (.clockRewind, decide (ts < s.lastTime))]
 
 def kindRules {L : Type} [DecidableEq L] (kinds : List (KindRow L)) : Op L → Rules
   | .addKind k => [(.kindWasRetired, kindRetired kinds k), (.kindExists, kindKnown kinds k)]
   | .retireKind k =>
     [(.kindUnknown, !kindKnown kinds k), (.kindAlreadyRetired, kindRetired kinds k)]
+  | .createNode k _ => [(.kindInactive, !kindKnown kinds k || kindRetired kinds k)]
   | .labelNode _ k _ => [(.kindInactive, !kindKnown kinds k || kindRetired kinds k)]
-  | .linkEdge _ _ _ k => [(.kindInactive, !kindKnown kinds k || kindRetired kinds k)]
+  | .createEdge _ _ k => [(.kindInactive, !kindKnown kinds k || kindRetired kinds k)]
+  | .labelEdge _ k => [(.kindInactive, !kindKnown kinds k || kindRetired kinds k)]
   | _ => []
 
-def endpointRules {L : Type} (g : Graph L) (e : EdgeId) (a b : NodeId) : Rules :=
-  [(.edgeRetired, g.edgeRetired e),
-   (.endpointUnknown, !g.nodeKnown a || !g.nodeKnown b),
-   (.endpointRetired, g.nodeRetired a || g.nodeRetired b),
-   (.endpointsChanged, g.endpointsDiffer e a b)]
+def endpointRules {L : Type} (g : Graph L) (a b : NodeId) : Rules :=
+  [(.endpointUnknown, !g.nodeKnown a || !g.nodeKnown b),
+   (.endpointRetired, g.nodeRetired a || g.nodeRetired b)]
 
 def graphRules {L : Type} (g : Graph L) (ts : Timestamp) : Op L → Rules
   | .addKind _ => []
   | .retireKind _ => []
-  | .labelNode n _ _ => [(.nodeRetired, g.nodeRetired n)]
-  | .retireNode n => [(.nodeRetired, g.nodeRetired n), (.retireUnknownNode, !g.nodeKnown n)]
-  | .linkEdge e a b _ => endpointRules g e a b
-  | .retireEdge e a b => endpointRules g e a b ++ [(.retireUnknownEdge, !g.edgeKnown e)]
-  | .acquireClaim n _ x c =>
+  | .createNode _ _ => []
+  | .labelNode n _ _ => [(.nodeUnknown, !g.nodeKnown n), (.nodeRetired, g.nodeRetired n)]
+  | .retireNode n => [(.nodeUnknown, !g.nodeKnown n), (.nodeRetired, g.nodeRetired n)]
+  | .createEdge a b _ => endpointRules g a b
+  | .labelEdge e _ =>
+    [(.edgeUnknown, !g.edgeKnown e),
+     (.edgeRetired, g.edgeRetired e),
+     (.endpointRetired, g.storedEndpointRetired e)]
+  | .retireEdge e => [(.edgeUnknown, !g.edgeKnown e), (.edgeRetired, g.edgeRetired e)]
+  | .acquireClaim n _ x =>
     [(.claimNodeUnknown, !g.nodeKnown n),
      (.claimNodeRetired, g.nodeRetired n),
-     (.claimIdUsed, g.claimKnown c),
      (.expiryNotFuture, decide (x ≤ ts)),
      (.nodeHeld, g.nodeHeld n ts)]
   | .retireClaim c =>
     match g.leaseOf c with
     | none => [(.claimUnknown, true)]
     | some _ => [(.claimAlreadyRetired, g.claimRetired c)]
-  | .transferClaim o _ x c =>
+  | .transferClaim o _ x =>
     match g.leaseOf o with
     | none => [(.claimUnknown, true)]
     | some old =>
       [(.claimAlreadyRetired, g.claimRetired o),
        (.transferNodeRetired, g.nodeRetired old.node),
        (.claimExpired, decide (old.expiresAt ≤ ts)),
-       (.claimIdUsed, g.claimKnown c),
        (.expiryNotFuture, decide (x ≤ ts))]
 
-def rules (s : State UserKind) (ts : Timestamp) (op : Op UserKind) : Rules :=
+def rules (s : State KindName) (ts : Timestamp) (op : Op KindName) : Rules :=
   limitRules s ts op ++ kindRules s.kinds op ++ graphRules s.graph ts op
 
-def check (s : State UserKind) (ts : Timestamp) (op : Op UserKind) : Option Reject :=
+def check (s : State KindName) (ts : Timestamp) (op : Op KindName) : Option Reject :=
   firstBroken (rules s ts op)
 
 def applyKinds {L : Type} (id : EventId) (kinds : List (KindRow L)) : Op L → List (KindRow L)
@@ -275,20 +273,29 @@ def retiredRow (id : EventId) (old : ClaimRow) : ClaimRow :=
 def applyGraph {L : Type} (id : EventId) (g : Graph L) : Op L → Graph L
   | .addKind _ => g
   | .retireKind _ => g
+  | .createNode k v => { g with nodes := ⟨id, id, .labeled k v⟩ :: g.nodes }
   | .labelNode n k v => { g with nodes := ⟨id, n, .labeled k v⟩ :: g.nodes }
   | .retireNode n => { g with nodes := ⟨id, n, .retired⟩ :: g.nodes }
-  | .linkEdge e a b k => { g with edges := ⟨id, e, a, b, .linked k⟩ :: g.edges }
-  | .retireEdge e a b => { g with edges := ⟨id, e, a, b, .retired⟩ :: g.edges }
-  | .acquireClaim n h x c => { g with claims := ⟨id, c, n, h, .leased, x⟩ :: g.claims }
+  | .createEdge a b k => { g with edges := ⟨id, id, a, b, .linked k⟩ :: g.edges }
+  | .labelEdge e k =>
+    match g.edgeEndpoints e with
+    | none => g
+    | some (a, b) => { g with edges := ⟨id, e, a, b, .linked k⟩ :: g.edges }
+  | .retireEdge e =>
+    match g.edgeEndpoints e with
+    | none => g
+    | some (a, b) => { g with edges := ⟨id, e, a, b, .retired⟩ :: g.edges }
+  | .acquireClaim n h x => { g with claims := ⟨id, id, n, h, .leased, x⟩ :: g.claims }
   | .retireClaim c =>
     match g.leaseOf c with
     | none => g
     | some old => { g with claims := retiredRow id old :: g.claims }
-  | .transferClaim o h x c =>
+  | .transferClaim o h x =>
     match g.leaseOf o with
     | none => g
     | some old =>
-      { g with claims := ⟨id, c, old.node, h, .leased, x⟩ :: retiredRow id old :: g.claims }
+      { g with
+        claims := ⟨id, id, old.node, h, .leased, x⟩ :: retiredRow id old :: g.claims }
 
 def apply {L : Type} (s : State L) (ts : Timestamp) (op : Op L) : State L :=
   let id := s.lastId + 1
@@ -296,15 +303,15 @@ def apply {L : Type} (s : State L) (ts : Timestamp) (op : Op L) : State L :=
     kinds := applyKinds id s.kinds op
     graph := applyGraph id s.graph op }
 
-def step (s : State UserKind) (ts : Timestamp) (op : Op UserKind) :
-    Except Reject (State UserKind) :=
+def step (s : State KindName) (ts : Timestamp) (op : Op KindName) :
+    Except Reject (State KindName) :=
   match check s ts op with
   | some r => .error r
   | none => .ok (apply s ts op)
 
-inductive Reachable : State UserKind → Prop where
+inductive Reachable : State KindName → Prop where
   | genesis (t0 : Timestamp) : Reachable (genesis t0)
-  | step (s s' : State UserKind) (ts : Timestamp) (op : Op UserKind)
+  | step (s s' : State KindName) (ts : Timestamp) (op : Op KindName)
       (before : Reachable s) (accepted : step s ts op = .ok s') : Reachable s'
 
 def KindIs {L : Type} (kinds : List (KindRow L)) (k : L) (a : KindAction) : Prop :=
@@ -331,9 +338,6 @@ def EdgeListed {L : Type} (g : Graph L) (e : EdgeId) : Prop :=
 def EdgeGone {L : Type} (g : Graph L) (e : EdgeId) : Prop :=
   ∃ r ∈ g.edges, r.edge = e ∧ r.entry = .retired
 
-def EdgeJoins {L : Type} (g : Graph L) (e : EdgeId) (a b : NodeId) : Prop :=
-  ∀ r ∈ g.edges, r.edge = e → r.src = a ∧ r.dst = b
-
 def ClaimListed {L : Type} (g : Graph L) (c : ClaimId) : Prop :=
   ∃ r ∈ g.claims, r.claim = c
 
@@ -343,31 +347,34 @@ def ClaimGone {L : Type} (g : Graph L) (c : ClaimId) : Prop :=
 def LiveLease {L : Type} (g : Graph L) (ts : Timestamp) (r : ClaimRow) : Prop :=
   r ∈ g.claims ∧ r.status = .leased ∧ ¬ ClaimGone g r.claim ∧ ts < r.expiresAt
 
-inductive ValidRule (s : State UserKind) (ts : Timestamp) : Op UserKind → Prop where
+inductive ValidRule (s : State KindName) (ts : Timestamp) : Op KindName → Prop where
   | addKind (k) (fresh : ¬ KindListed s.kinds k) : ValidRule s ts (.addKind k)
   | retireKind (k) (active : KindActive s.kinds k) : ValidRule s ts (.retireKind k)
-  | labelNode (n k v) (active : KindActive s.kinds k) (open_ : ¬ NodeGone s.graph n) :
+  | createNode (k v) (active : KindActive s.kinds k) : ValidRule s ts (.createNode k v)
+  | labelNode (n k v) (active : KindActive s.kinds k) (live : NodeLive s.graph n) :
       ValidRule s ts (.labelNode n k v)
   | retireNode (n) (live : NodeLive s.graph n) : ValidRule s ts (.retireNode n)
-  | linkEdge (e a b k) (active : KindActive s.kinds k) (open_ : ¬ EdgeGone s.graph e)
-      (src : NodeLive s.graph a) (dst : NodeLive s.graph b) (joins : EdgeJoins s.graph e a b) :
-      ValidRule s ts (.linkEdge e a b k)
-  | retireEdge (e a b) (listed : EdgeListed s.graph e) (open_ : ¬ EdgeGone s.graph e)
-      (src : NodeLive s.graph a) (dst : NodeLive s.graph b) (joins : EdgeJoins s.graph e a b) :
-      ValidRule s ts (.retireEdge e a b)
-  | acquireClaim (n h x c) (live : NodeLive s.graph n) (fresh : ¬ ClaimListed s.graph c)
-      (future : ts < x) (free : ∀ r, LiveLease s.graph ts r → r.node ≠ n) :
-      ValidRule s ts (.acquireClaim n h x c)
+  | createEdge (a b k) (active : KindActive s.kinds k) (src : NodeLive s.graph a)
+      (dst : NodeLive s.graph b) : ValidRule s ts (.createEdge a b k)
+  | labelEdge (e k a b) (active : KindActive s.kinds k)
+      (ends : s.graph.edgeEndpoints e = some (a, b)) (open_ : ¬ EdgeGone s.graph e)
+      (src : ¬ NodeGone s.graph a) (dst : ¬ NodeGone s.graph b) :
+      ValidRule s ts (.labelEdge e k)
+  | retireEdge (e) (listed : EdgeListed s.graph e) (open_ : ¬ EdgeGone s.graph e) :
+      ValidRule s ts (.retireEdge e)
+  | acquireClaim (n h x) (live : NodeLive s.graph n) (future : ts < x)
+      (free : ∀ r, LiveLease s.graph ts r → r.node ≠ n) :
+      ValidRule s ts (.acquireClaim n h x)
   | retireClaim (c old) (lease : s.graph.leaseOf c = some old) (open_ : ¬ ClaimGone s.graph c) :
       ValidRule s ts (.retireClaim c)
-  | transferClaim (o h x c old) (lease : s.graph.leaseOf o = some old)
+  | transferClaim (o h x old) (lease : s.graph.leaseOf o = some old)
       (open_ : ¬ ClaimGone s.graph o) (node : ¬ NodeGone s.graph old.node)
-      (current : ts < old.expiresAt) (fresh : ¬ ClaimListed s.graph c) (future : ts < x) :
-      ValidRule s ts (.transferClaim o h x c)
+      (current : ts < old.expiresAt) (future : ts < x) :
+      ValidRule s ts (.transferClaim o h x)
 
-structure Valid (s : State UserKind) (ts : Timestamp) (op : Op UserKind) : Prop where
+structure Valid (s : State KindName) (ts : Timestamp) (op : Op KindName) : Prop where
   fits : opSize op ≤ maxPayload
-  idFree : s.lastId < maxEventId
+  idFree : s.lastId.toNat < maxEventId
   clock : s.lastTime ≤ ts
   rule : ValidRule s ts op
 
@@ -418,7 +425,7 @@ theorem firstBroken_some (rs : Rules) (r : Reject) :
           simp at h
           exact ⟨xs, after, h.2, fun p hp => hb p (by simp [hp])⟩
 
-theorem step_error_iff (s : State UserKind) (ts : Timestamp) (op : Op UserKind) (r : Reject) :
+theorem step_error_iff (s : State KindName) (ts : Timestamp) (op : Op KindName) (r : Reject) :
     step s ts op = .error r ↔
       ∃ before after, rules s ts op = before ++ (r, true) :: after ∧
         ∀ p ∈ before, p.2 = false := by
@@ -449,9 +456,6 @@ theorem edgeKnown_iff {L : Type} (g : Graph L) (e : EdgeId) :
 theorem edgeRetired_iff {L : Type} (g : Graph L) (e : EdgeId) :
     g.edgeRetired e = true ↔ EdgeGone g e := by
   simp [Graph.edgeRetired, EdgeGone, isRetired_edge]
-theorem endpointsDiffer_iff {L : Type} (g : Graph L) (e : EdgeId) (a b : NodeId) :
-    g.endpointsDiffer e a b = false ↔ EdgeJoins g e a b := by
-  simp [Graph.endpointsDiffer, EdgeJoins]
 theorem claimKnown_iff {L : Type} (g : Graph L) (c : ClaimId) :
     g.claimKnown c = true ↔ ClaimListed g c := by
   simp [Graph.claimKnown, ClaimListed]
@@ -477,10 +481,23 @@ theorem listed_of_kindIs {L : Type} {ks : List (KindRow L)} {k : L} {a : KindAct
   obtain ⟨r, hr, hk, _⟩ := h
   exact ⟨r, hr, hk⟩
 
-theorem check_none_iff_valid (s : State UserKind) (ts : Timestamp) (op : Op UserKind) :
+theorem edgeEndpoints_some {L : Type} {g : Graph L} {e : EdgeId} {a b : NodeId}
+    (h : g.edgeEndpoints e = some (a, b)) : ∃ r ∈ g.edges, r.edge = e ∧ r.src = a ∧ r.dst = b := by
+  simp only [Graph.edgeEndpoints, Option.map_eq_some_iff, Prod.mk.injEq] at h
+  obtain ⟨r, h1, h2⟩ := h
+  exact ⟨r, List.mem_of_find?_eq_some h1, by simpa using List.find?_some h1, h2⟩
+
+theorem edgeEndpoints_of_listed {L : Type} {g : Graph L} {e : EdgeId} (h : EdgeListed g e) :
+    ∃ a b, g.edgeEndpoints e = some (a, b) := by
+  obtain ⟨r, hr, he⟩ := h
+  obtain ⟨q, hq⟩ := Option.isSome_iff_exists.mp
+    (List.find?_isSome (p := fun r : EdgeRow L => r.edge == e).mpr ⟨r, hr, by simp [he]⟩)
+  exact ⟨q.src, q.dst, by simp [Graph.edgeEndpoints, hq]⟩
+
+theorem check_none_iff_valid (s : State KindName) (ts : Timestamp) (op : Op KindName) :
     check s ts op = none ↔ Valid s ts op := by
   have split : check s ts op = none ↔
-      (opSize op ≤ maxPayload ∧ s.lastId < maxEventId ∧ s.lastTime ≤ ts) ∧
+      (opSize op ≤ maxPayload ∧ s.lastId.toNat < maxEventId ∧ s.lastTime ≤ ts) ∧
       ((∀ p ∈ kindRules s.kinds op, p.2 = false) ∧ ∀ p ∈ graphRules s.graph ts op, p.2 = false) := by
     unfold check rules
     rw [firstBroken_none]
@@ -502,50 +519,72 @@ theorem check_none_iff_valid (s : State UserKind) (ts : Timestamp) (op : Op User
       constructor
       · rintro ⟨h, _⟩; exact .retireKind _ h
       · rintro ⟨⟩; rename_i h; exact ⟨h, by simp⟩
-    | labelNode n k v =>
+    | createNode k v =>
       simp only [kindRules, graphRules, List.mem_cons, List.not_mem_nil, or_false,
         forall_eq, Bool.or_eq_false_iff, Bool.not_eq_false', not_iff_false (kindRetired_iff _ _),
-        kindKnown_iff, not_iff_false (nodeRetired_iff _ _)]
+        kindKnown_iff]
+      constructor
+      · rintro ⟨h, _⟩; exact .createNode _ _ h
+      · intro h; cases h with
+        | createNode _ _ h => exact ⟨h, by simp⟩
+    | labelNode n k v =>
+      simp only [kindRules, graphRules, List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp,
+        forall_eq, Bool.or_eq_false_iff, Bool.not_eq_false', not_iff_false (kindRetired_iff _ _),
+        kindKnown_iff, not_iff_false (nodeRetired_iff _ _), nodeKnown_iff]
       constructor
       · rintro ⟨h, h2⟩; exact .labelNode _ _ _ h h2
-      · rintro ⟨⟩; rename_i h2 h; exact ⟨h, h2⟩
+      · intro h; cases h with
+        | labelNode _ _ _ h h2 => exact ⟨h, h2⟩
     | retireNode n =>
       simp only [kindRules, graphRules, List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp,
         forall_eq, Bool.not_eq_false', not_iff_false (nodeRetired_iff _ _), nodeKnown_iff]
       constructor
-      · rintro ⟨_, h2, h3⟩; exact .retireNode _ ⟨h3, h2⟩
-      · rintro ⟨⟩; rename_i h; exact ⟨by simp, h.2, h.1⟩
-    | linkEdge e a b k =>
+      · rintro ⟨_, h⟩; exact .retireNode _ h
+      · intro h; cases h with
+        | retireNode _ h => exact ⟨by simp, h⟩
+    | createEdge a b k =>
       simp only [kindRules, graphRules, endpointRules, List.mem_cons, List.not_mem_nil, or_false,
         forall_eq_or_imp, forall_eq, Bool.or_eq_false_iff, Bool.not_eq_false',
         not_iff_false (kindRetired_iff _ _), kindKnown_iff, not_iff_false (nodeRetired_iff _ _),
-        nodeKnown_iff, not_iff_false (edgeRetired_iff _ _), endpointsDiffer_iff]
+        nodeKnown_iff]
       constructor
-      · rintro ⟨h, h1, ⟨h2, h3⟩, ⟨h4, h5⟩, h6⟩
-        exact .linkEdge _ _ _ _ h h1 ⟨h2, h4⟩ ⟨h3, h5⟩ h6
+      · rintro ⟨h, ⟨h2, h3⟩, ⟨h4, h5⟩⟩
+        exact .createEdge _ _ _ h ⟨h2, h4⟩ ⟨h3, h5⟩
       · intro h; cases h with
-        | linkEdge _ _ _ _ h h1 h2 h3 h6 => exact ⟨h, h1, ⟨h2.1, h3.1⟩, ⟨h2.2, h3.2⟩, h6⟩
-    | retireEdge e a b =>
-      simp only [kindRules, graphRules, endpointRules, List.cons_append, List.nil_append,
-        List.mem_cons, List.not_mem_nil, or_false,
+        | createEdge _ _ _ h h2 h3 => exact ⟨h, ⟨h2.1, h3.1⟩, ⟨h2.2, h3.2⟩⟩
+    | labelEdge e k =>
+      simp only [kindRules, graphRules, List.mem_cons, List.not_mem_nil, or_false,
         forall_eq_or_imp, forall_eq, Bool.or_eq_false_iff, Bool.not_eq_false',
-        not_iff_false (nodeRetired_iff _ _), edgeKnown_iff,
-        nodeKnown_iff, not_iff_false (edgeRetired_iff _ _), endpointsDiffer_iff]
+        not_iff_false (kindRetired_iff _ _), kindKnown_iff, not_iff_false (edgeRetired_iff _ _),
+        edgeKnown_iff]
       constructor
-      · rintro ⟨_, h1, ⟨h2, h3⟩, ⟨h4, h5⟩, h6, h7⟩
-        exact .retireEdge _ _ _ h7 h1 ⟨h2, h4⟩ ⟨h3, h5⟩ h6
+      · rintro ⟨h, h1, h2, h3⟩
+        obtain ⟨a, b, ends⟩ := edgeEndpoints_of_listed h1
+        simp only [Graph.storedEndpointRetired, ends, Bool.or_eq_false_iff,
+          not_iff_false (nodeRetired_iff _ _)] at h3
+        exact .labelEdge _ _ a b h ends h2 h3.1 h3.2
       · intro h; cases h with
-        | retireEdge _ _ _ h7 h1 h2 h3 h6 =>
-          exact ⟨by simp, h1, ⟨h2.1, h3.1⟩, ⟨h2.2, h3.2⟩, h6, h7⟩
-    | acquireClaim n h x c =>
+        | labelEdge _ _ a b h ends h2 h3 h4 =>
+          obtain ⟨r, hr, he, _⟩ := edgeEndpoints_some ends
+          refine ⟨h, ⟨r, hr, he⟩, h2, ?_⟩
+          simp only [Graph.storedEndpointRetired, ends, Bool.or_eq_false_iff,
+            not_iff_false (nodeRetired_iff _ _)]
+          exact ⟨h3, h4⟩
+    | retireEdge e =>
+      simp only [kindRules, graphRules, List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp,
+        forall_eq, Bool.not_eq_false', not_iff_false (edgeRetired_iff _ _), edgeKnown_iff]
+      constructor
+      · rintro ⟨_, h1, h2⟩; exact .retireEdge _ h1 h2
+      · intro h; cases h with
+        | retireEdge _ h1 h2 => exact ⟨by simp, h1, h2⟩
+    | acquireClaim n h x =>
       simp only [kindRules, graphRules, List.mem_cons, List.not_mem_nil, or_false,
         forall_eq_or_imp, forall_eq, Bool.not_eq_false', not_iff_false (nodeRetired_iff _ _),
-        nodeKnown_iff, not_iff_false (claimKnown_iff _ _), nodeHeld_iff, decide_eq_false_iff_not,
-        Int.not_le]
+        nodeKnown_iff, nodeHeld_iff, decide_eq_false_iff_not, Int.not_le]
       constructor
-      · rintro ⟨_, h1, h2, h3, h4, h5⟩; exact .acquireClaim _ _ _ _ ⟨h1, h2⟩ h3 h4 h5
+      · rintro ⟨_, h1, h2, h3, h4⟩; exact .acquireClaim _ _ _ ⟨h1, h2⟩ h3 h4
       · intro h; cases h with
-        | acquireClaim _ _ _ _ h1 h3 h4 h5 => exact ⟨by simp, h1.1, h1.2, h3, h4, h5⟩
+        | acquireClaim _ _ _ h1 h3 h4 => exact ⟨by simp, h1.1, h1.2, h3, h4⟩
     | retireClaim c =>
       cases hl : s.graph.leaseOf c with
       | none =>
@@ -559,7 +598,7 @@ theorem check_none_iff_valid (s : State UserKind) (ts : Timestamp) (op : Op User
         constructor
         · rintro ⟨_, h⟩; exact .retireClaim _ _ hl h
         · intro h; cases h; exact ⟨by simp, by assumption⟩
-    | transferClaim o h x c =>
+    | transferClaim o h x =>
       cases hl : s.graph.leaseOf o with
       | none =>
         simp only [kindRules, graphRules, hl]
@@ -569,28 +608,27 @@ theorem check_none_iff_valid (s : State UserKind) (ts : Timestamp) (op : Op User
       | some old =>
         simp only [kindRules, graphRules, hl, List.mem_cons, List.not_mem_nil, or_false,
           forall_eq_or_imp, forall_eq, not_iff_false (claimRetired_iff _ _),
-          not_iff_false (nodeRetired_iff _ _), not_iff_false (claimKnown_iff _ _),
-          decide_eq_false_iff_not, Int.not_le]
+          not_iff_false (nodeRetired_iff _ _), decide_eq_false_iff_not, Int.not_le]
         constructor
-        · rintro ⟨_, h1, h2, h3, h4, h5⟩; exact .transferClaim _ _ _ _ _ hl h1 h2 h3 h4 h5
+        · rintro ⟨_, h1, h2, h3, h4⟩; exact .transferClaim _ _ _ _ hl h1 h2 h3 h4
         · intro h; cases h with
-          | transferClaim _ _ _ _ old' hl' h1 h2 h3 h4 h5 =>
-            rw [hl] at hl'; cases hl'; exact ⟨by simp, h1, h2, h3, h4, h5⟩
+          | transferClaim _ _ _ old' hl' h1 h2 h3 h4 =>
+            rw [hl] at hl'; cases hl'; exact ⟨by simp, h1, h2, h3, h4⟩
   rw [split, rule]
   exact ⟨fun ⟨⟨a, b, c⟩, d⟩ => ⟨a, b, c, d⟩, fun ⟨a, b, c, d⟩ => ⟨⟨a, b, c⟩, d⟩⟩
 
-theorem step_ok_iff (s s' : State UserKind) (ts : Timestamp) (op : Op UserKind) :
+theorem step_ok_iff (s s' : State KindName) (ts : Timestamp) (op : Op KindName) :
     step s ts op = .ok s' ↔ Valid s ts op ∧ s' = apply s ts op := by
   rw [← check_none_iff_valid]
   unfold step
   cases check s ts op <;> simp [eq_comm]
 
-theorem step_succeeds_iff_valid (s : State UserKind) (ts : Timestamp) (op : Op UserKind) :
+theorem step_succeeds_iff_valid (s : State KindName) (ts : Timestamp) (op : Op KindName) :
     (∃ s', step s ts op = .ok s') ↔ Valid s ts op := by
   simp [step_ok_iff]
 
 def EventsDense (es : List Event) : Prop :=
-  es.map Event.id = (List.range' 1 es.length).reverse
+  es.map (fun e => e.id.toNat) = (List.range' 1 es.length).reverse
 
 def TimesOrdered (es : List Event) : Prop :=
   es.Pairwise fun newer older => older.time ≤ newer.time
@@ -599,10 +637,11 @@ structure Inv {L : Type} (s : State L) : Prop where
   started : s.events ≠ []
   dense : EventsDense s.events
   ordered : TimesOrdered s.events
-  kindIds : ∀ r ∈ s.kinds, 1 < r.eventId ∧ r.eventId ≤ s.lastId
-  nodeIds : ∀ r ∈ s.graph.nodes, 1 < r.eventId ∧ r.eventId ≤ s.lastId
-  edgeIds : ∀ r ∈ s.graph.edges, 1 < r.eventId ∧ r.eventId ≤ s.lastId
-  claimIds : ∀ r ∈ s.graph.claims, 1 < r.eventId ∧ r.eventId ≤ s.lastId
+  bounded : s.lastId.toNat ≤ maxEventId
+  kindIds : ∀ r ∈ s.kinds, 1 < r.eventId.toNat ∧ r.eventId.toNat ≤ s.lastId.toNat
+  nodeIds : ∀ r ∈ s.graph.nodes, 1 < r.eventId.toNat ∧ r.eventId.toNat ≤ s.lastId.toNat
+  edgeIds : ∀ r ∈ s.graph.edges, 1 < r.eventId.toNat ∧ r.eventId.toNat ≤ s.lastId.toNat
+  claimIds : ∀ r ∈ s.graph.claims, 1 < r.eventId.toNat ∧ r.eventId.toNat ≤ s.lastId.toNat
   kindLife : s.kinds.Pairwise fun newer older =>
     newer.kind = older.kind → newer.action = .retire ∧ older.action = .add
   kindBorn : ∀ r ∈ s.kinds, KindIs s.kinds r.kind .add
@@ -610,34 +649,36 @@ structure Inv {L : Type} (s : State L) : Prop where
   edgeKinds : ∀ r ∈ s.graph.edges, ∀ k, r.entry = .linked k → KindListed s.kinds k
   nodeLife : s.graph.nodes.Pairwise fun newer older =>
     newer.node = older.node → older.entry ≠ .retired
-  nodeBorn : ∀ r ∈ s.graph.nodes, ∃ b ∈ s.graph.nodes, b.node = r.node ∧ b.entry ≠ .retired
+  nodeBorn : ∀ r ∈ s.graph.nodes, ∃ b ∈ s.graph.nodes,
+    b.node = r.node ∧ b.entry ≠ .retired ∧ b.eventId = b.node
   edgeLife : s.graph.edges.Pairwise fun newer older =>
     newer.edge = older.edge →
       older.entry ≠ .retired ∧ newer.src = older.src ∧ newer.dst = older.dst
-  edgeBorn : ∀ r ∈ s.graph.edges, ∃ b ∈ s.graph.edges, b.edge = r.edge ∧ b.entry ≠ .retired
+  edgeBorn : ∀ r ∈ s.graph.edges, ∃ b ∈ s.graph.edges,
+    b.edge = r.edge ∧ b.entry ≠ .retired ∧ b.eventId = b.edge
   edgeEnds : ∀ r ∈ s.graph.edges, NodeListed s.graph r.src ∧ NodeListed s.graph r.dst
   claimLife : s.graph.claims.Pairwise fun newer older =>
     newer.claim = older.claim →
       older.status = .leased ∧ newer = retiredRow newer.eventId older
   claimBorn : ∀ r ∈ s.graph.claims, ∃ b ∈ s.graph.claims, b.claim = r.claim ∧ b.status = .leased
+  claimNamed : ∀ r ∈ s.graph.claims, r.status = .leased → r.claim = r.eventId
   claimNodes : ∀ r ∈ s.graph.claims, NodeListed s.graph r.node
   oneLease : s.graph.claims.Pairwise fun newer older =>
     newer.status = .leased → older.status = .leased → newer.node = older.node →
       ClaimGone s.graph older.claim ∨ older.expiresAt ≤ s.lastTime
 
 theorem genesis_inv {L : Type} (t0 : Timestamp) : Inv (genesis t0 : State L) := by
-  constructor <;> simp [genesis, EventsDense, TimesOrdered]
+  constructor <;> simp [genesis, EventsDense, TimesOrdered, State.lastId, maxEventId]
 
-theorem dense_cons (es : List Event) (id : Nat) (ts : Timestamp) (h : EventsDense es)
-    (hid : id = es.length + 1) : EventsDense (⟨id, ts⟩ :: es) := by
+theorem dense_cons (es : List Event) (id : EventId) (ts : Timestamp) (h : EventsDense es)
+    (hid : id.toNat = es.length + 1) : EventsDense (⟨id, ts⟩ :: es) := by
   unfold EventsDense at *
-  subst hid
-  simp only [List.map_cons, h, List.length_cons]
+  simp only [List.map_cons, h, List.length_cons, hid]
   rw [List.range'_concat]
   simp [Nat.add_comm]
 
 theorem lastId_length {L : Type} (s : State L) (h : EventsDense s.events) :
-    s.lastId = s.events.length := by
+    s.lastId.toNat = s.events.length := by
   unfold EventsDense at h
   unfold State.lastId
   cases he : s.events with
@@ -695,42 +736,108 @@ theorem ids_mono {n m : Nat} {α : Type} {f : α → Nat} {l : List α} (hnm : n
     (h : ∀ r ∈ l, 1 < f r ∧ f r ≤ n) : ∀ r ∈ l, 1 < f r ∧ f r ≤ m :=
   fun r hr => ⟨(h r hr).1, Nat.le_trans (h r hr).2 hnm⟩
 
-theorem lastId_pos {L : Type} (s : State L) (h : Inv s) : 1 ≤ s.lastId := by
+theorem lastId_pos {L : Type} (s : State L) (h : Inv s) : 1 ≤ s.lastId.toNat := by
   rw [lastId_length s h.dense]
   exact Nat.succ_le_of_lt (List.length_pos_iff.mpr h.started)
 
-theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
+theorem nextId_toNat {L : Type} (s : State L) (room : s.lastId.toNat < maxEventId) :
+    (s.lastId + 1).toNat = s.lastId.toNat + 1 := by
+  have top : maxEventId + 1 < 2 ^ 64 := by decide
+  rw [UInt64.toNat_add]
+  exact Nat.mod_eq_of_lt (Nat.lt_trans (Nat.succ_lt_succ room) top)
+
+theorem node_id_bound {L : Type} (s : State L) (h : Inv s) :
+    ∀ r ∈ s.graph.nodes, 1 < r.node.toNat ∧ r.node.toNat ≤ s.lastId.toNat := by
+  intro r hr
+  obtain ⟨b, hb, hn, _, he⟩ := h.nodeBorn r hr
+  rw [← hn, ← he]
+  exact h.nodeIds b hb
+
+theorem edge_id_bound {L : Type} (s : State L) (h : Inv s) :
+    ∀ r ∈ s.graph.edges, 1 < r.edge.toNat ∧ r.edge.toNat ≤ s.lastId.toNat := by
+  intro r hr
+  obtain ⟨b, hb, hn, _, he⟩ := h.edgeBorn r hr
+  rw [← hn, ← he]
+  exact h.edgeIds b hb
+
+theorem claim_id_bound {L : Type} (s : State L) (h : Inv s) :
+    ∀ r ∈ s.graph.claims, 1 < r.claim.toNat ∧ r.claim.toNat ≤ s.lastId.toNat := by
+  intro r hr
+  obtain ⟨b, hb, hc, hs⟩ := h.claimBorn r hr
+  rw [← hc, h.claimNamed b hb hs]
+  exact h.claimIds b hb
+
+theorem next_id_fresh {L : Type} (s : State L) (h : Inv s) (room : s.lastId.toNat < maxEventId) :
+    ¬ NodeListed s.graph (s.lastId + 1) ∧ ¬ EdgeListed s.graph (s.lastId + 1) ∧
+      ¬ ClaimListed s.graph (s.lastId + 1) := by
+  have hn := nextId_toNat s room
+  refine ⟨?_, ?_, ?_⟩ <;> rintro ⟨r, hr, hc⟩
+  · have := (node_id_bound s h r hr).2
+    rw [hc, hn] at this
+    omega
+  · have := (edge_id_bound s h r hr).2
+    rw [hc, hn] at this
+    omega
+  · have := (claim_id_bound s h r hr).2
+    rw [hc, hn] at this
+    omega
+
+theorem unassigned_id_unknown {L : Type} (s : State L) (h : Inv s) (id : UInt64)
+    (outside : id.toNat ≤ 1 ∨ s.lastId.toNat < id.toNat) :
+    s.graph.nodeKnown id = false ∧ s.graph.edgeKnown id = false ∧
+      s.graph.leaseOf id = none := by
+  refine ⟨(not_iff_false (nodeKnown_iff _ _)).mpr ?_, (not_iff_false (edgeKnown_iff _ _)).mpr ?_, ?_⟩
+  · rintro ⟨r, hr, rfl⟩
+    have := node_id_bound s h r hr
+    omega
+  · rintro ⟨r, hr, rfl⟩
+    have := edge_id_bound s h r hr
+    omega
+  · cases hl : s.graph.leaseOf id with
+    | none => rfl
+    | some old =>
+      obtain ⟨hr, rfl, _⟩ := leaseOf_some hl
+      have := claim_id_bound s h old hr
+      omega
+
+theorem apply_inv (s : State KindName) (ts : Timestamp) (op : Op KindName)
     (h : Inv s) (hv : Valid s ts op) : Inv (apply s ts op) := by
   have hpos := lastId_pos s h
   have hlen := lastId_length s h.dense
+  have next := nextId_toNat s hv.idFree
   have started : (apply s ts op).events ≠ [] := by simp [apply]
   have dense : EventsDense (apply s ts op).events := by
-    simp only [apply]; exact dense_cons _ _ _ h.dense (by rw [hlen])
+    simp only [apply]; exact dense_cons _ _ _ h.dense (by rw [next, hlen])
   have ordered : TimesOrdered (apply s ts op).events := by
     simp only [apply, TimesOrdered, List.pairwise_cons]
     exact ⟨fun e he => Int.le_trans (time_le_last s h.ordered e he) hv.clock, h.ordered⟩
   have lid : (apply s ts op).lastId = s.lastId + 1 := rfl
   have ltm : (apply s ts op).lastTime = ts := rfl
-  have kI := ids_mono (f := KindRow.eventId) (Nat.le_succ s.lastId) h.kindIds
-  have nI := ids_mono (f := NodeRow.eventId) (Nat.le_succ s.lastId) h.nodeIds
-  have eI := ids_mono (f := EdgeRow.eventId) (Nat.le_succ s.lastId) h.edgeIds
-  have cI := ids_mono (f := ClaimRow.eventId) (Nat.le_succ s.lastId) h.claimIds
-  have new : 1 < s.lastId + 1 ∧ s.lastId + 1 ≤ s.lastId + 1 := ⟨Nat.lt_succ_of_le hpos, Nat.le_refl _⟩
+  have bounded : (apply s ts op).lastId.toNat ≤ maxEventId := by
+    rw [lid, next]; exact hv.idFree
+  have grow : s.lastId.toNat ≤ (s.lastId + 1).toNat := by rw [next]; exact Nat.le_succ _
+  have kI := ids_mono (f := fun r : KindRow KindName => r.eventId.toNat) grow h.kindIds
+  have nI := ids_mono (f := fun r : NodeRow KindName => r.eventId.toNat) grow h.nodeIds
+  have eI := ids_mono (f := fun r : EdgeRow KindName => r.eventId.toNat) grow h.edgeIds
+  have cI := ids_mono (f := fun r : ClaimRow => r.eventId.toNat) grow h.claimIds
+  have new : 1 < (s.lastId + 1).toNat ∧ (s.lastId + 1).toNat ≤ (s.lastId + 1).toNat :=
+    ⟨by rw [next]; exact Nat.lt_succ_of_le hpos, Nat.le_refl _⟩
+  obtain ⟨freshNode, freshEdge, fresh⟩ := next_id_fresh s h hv.idFree
   have older : s.graph.claims.Pairwise fun newer older =>
       newer.status = .leased → older.status = .leased → newer.node = older.node →
         ClaimGone s.graph older.claim ∨ older.expiresAt ≤ ts :=
     h.oneLease.imp fun hh a b c => (hh a b c).imp id fun x => Int.le_trans x hv.clock
   cases hv.rule with
-  | addKind k fresh =>
-    refine ⟨started, dense, ordered, ?_, nI, eI, cI, ?_, ?_, ?_, ?_, h.nodeLife, h.nodeBorn,
-      h.edgeLife, h.edgeBorn, h.edgeEnds, h.claimLife, h.claimBorn, h.claimNodes, older⟩
+  | addKind k unused =>
+    refine ⟨started, dense, ordered, bounded, ?_, nI, eI, cI, ?_, ?_, ?_, ?_, h.nodeLife, h.nodeBorn,
+      h.edgeLife, h.edgeBorn, h.edgeEnds, h.claimLife, h.claimBorn, h.claimNamed, h.claimNodes, older⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact new
       · exact kI r hr
     · refine List.pairwise_cons.mpr ⟨?_, h.kindLife⟩
       intro r hr hk
-      exact absurd ⟨r, hr, hk.symm⟩ fresh
+      exact absurd ⟨r, hr, hk.symm⟩ unused
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact ⟨_, List.mem_cons_self .., rfl, rfl⟩
@@ -743,8 +850,8 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
       obtain ⟨b, hb, h2⟩ := h.edgeKinds r hr k he
       exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
   | retireKind k active =>
-    refine ⟨started, dense, ordered, ?_, nI, eI, cI, ?_, ?_, ?_, ?_, h.nodeLife, h.nodeBorn,
-      h.edgeLife, h.edgeBorn, h.edgeEnds, h.claimLife, h.claimBorn, h.claimNodes, older⟩
+    refine ⟨started, dense, ordered, bounded, ?_, nI, eI, cI, ?_, ?_, ?_, ?_, h.nodeLife, h.nodeBorn,
+      h.edgeLife, h.edgeBorn, h.edgeEnds, h.claimLife, h.claimBorn, h.claimNamed, h.claimNodes, older⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact new
@@ -768,12 +875,12 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
     · intro r hr k he
       obtain ⟨b, hb, h2⟩ := h.edgeKinds r hr k he
       exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
-  | labelNode n k v active open_ =>
-    have up : ∀ m, NodeListed s.graph m → NodeListed (apply s ts (.labelNode n k v)).graph m :=
+  | createNode k v active =>
+    have up : ∀ m, NodeListed s.graph m → NodeListed (apply s ts (.createNode k v)).graph m :=
       fun m ⟨r, hr, hm⟩ => ⟨r, List.mem_cons_of_mem _ hr, hm⟩
-    refine ⟨started, dense, ordered, kI, ?_, eI, cI, h.kindLife, h.kindBorn, ?_, h.edgeKinds, ?_, ?_,
+    refine ⟨started, dense, ordered, bounded, kI, ?_, eI, cI, h.kindLife, h.kindBorn, ?_, h.edgeKinds, ?_, ?_,
       h.edgeLife, h.edgeBorn, fun r hr => ⟨up _ (h.edgeEnds r hr).1, up _ (h.edgeEnds r hr).2⟩,
-      h.claimLife, h.claimBorn, fun r hr => up _ (h.claimNodes r hr), older⟩
+      h.claimLife, h.claimBorn, h.claimNamed, fun r hr => up _ (h.claimNodes r hr), older⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact new
@@ -784,18 +891,42 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
       · exact h.nodeKinds r hr k' v' he
     · refine List.pairwise_cons.mpr ⟨?_, h.nodeLife⟩
       intro r hr hn he
-      exact open_ ⟨r, hr, hn.symm, he⟩
+      exact freshNode ⟨r, hr, hn.symm⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
-      · exact ⟨_, List.mem_cons_self .., rfl, by simp⟩
+      · exact ⟨_, List.mem_cons_self .., rfl, by simp, rfl⟩
+      · obtain ⟨b, hb, h2⟩ := h.nodeBorn r hr
+        exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
+  | labelNode n k v active live =>
+    have up : ∀ m, NodeListed s.graph m → NodeListed (apply s ts (.labelNode n k v)).graph m :=
+      fun m ⟨r, hr, hm⟩ => ⟨r, List.mem_cons_of_mem _ hr, hm⟩
+    refine ⟨started, dense, ordered, bounded, kI, ?_, eI, cI, h.kindLife, h.kindBorn, ?_, h.edgeKinds, ?_, ?_,
+      h.edgeLife, h.edgeBorn, fun r hr => ⟨up _ (h.edgeEnds r hr).1, up _ (h.edgeEnds r hr).2⟩,
+      h.claimLife, h.claimBorn, h.claimNamed, fun r hr => up _ (h.claimNodes r hr), older⟩
+    · intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact new
+      · exact nI r hr
+    · intro r hr k' v' he
+      rcases List.mem_cons.mp hr with rfl | hr
+      · cases he; exact active.1
+      · exact h.nodeKinds r hr k' v' he
+    · refine List.pairwise_cons.mpr ⟨?_, h.nodeLife⟩
+      intro r hr hn he
+      exact live.2 ⟨r, hr, hn.symm, he⟩
+    · intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · obtain ⟨r, hr, hn⟩ := live.1
+        obtain ⟨b, hb, h2, h3⟩ := h.nodeBorn r hr
+        exact ⟨b, List.mem_cons_of_mem _ hb, h2.trans hn, h3⟩
       · obtain ⟨b, hb, h2⟩ := h.nodeBorn r hr
         exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
   | retireNode n live =>
     have up : ∀ m, NodeListed s.graph m → NodeListed (apply s ts (.retireNode n)).graph m :=
       fun m ⟨r, hr, hm⟩ => ⟨r, List.mem_cons_of_mem _ hr, hm⟩
-    refine ⟨started, dense, ordered, kI, ?_, eI, cI, h.kindLife, h.kindBorn, ?_, h.edgeKinds, ?_, ?_,
+    refine ⟨started, dense, ordered, bounded, kI, ?_, eI, cI, h.kindLife, h.kindBorn, ?_, h.edgeKinds, ?_, ?_,
       h.edgeLife, h.edgeBorn, fun r hr => ⟨up _ (h.edgeEnds r hr).1, up _ (h.edgeEnds r hr).2⟩,
-      h.claimLife, h.claimBorn, fun r hr => up _ (h.claimNodes r hr), older⟩
+      h.claimLife, h.claimBorn, h.claimNamed, fun r hr => up _ (h.claimNodes r hr), older⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact new
@@ -814,9 +945,9 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
         exact ⟨b, List.mem_cons_of_mem _ hb, h2.trans hn, h3⟩
       · obtain ⟨b, hb, h2⟩ := h.nodeBorn r hr
         exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
-  | linkEdge e a b k active open_ src dst joins =>
-    refine ⟨started, dense, ordered, kI, nI, ?_, cI, h.kindLife, h.kindBorn, h.nodeKinds, ?_,
-      h.nodeLife, h.nodeBorn, ?_, ?_, ?_, h.claimLife, h.claimBorn, h.claimNodes, older⟩
+  | createEdge a b k active src dst =>
+    refine ⟨started, dense, ordered, bounded, kI, nI, ?_, cI, h.kindLife, h.kindBorn, h.nodeKinds, ?_,
+      h.nodeLife, h.nodeBorn, ?_, ?_, ?_, h.claimLife, h.claimBorn, h.claimNamed, h.claimNodes, older⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact new
@@ -827,46 +958,116 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
       · exact h.edgeKinds r hr k' he
     · refine List.pairwise_cons.mpr ⟨?_, h.edgeLife⟩
       intro r hr hn
-      have j := joins r hr hn.symm
-      exact ⟨fun he => open_ ⟨r, hr, hn.symm, he⟩, j.1.symm, j.2.symm⟩
+      exact absurd ⟨r, hr, hn.symm⟩ freshEdge
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
-      · exact ⟨_, List.mem_cons_self .., rfl, by simp⟩
+      · exact ⟨_, List.mem_cons_self .., rfl, by simp, rfl⟩
       · obtain ⟨b, hb, h2⟩ := h.edgeBorn r hr
         exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact ⟨src.1, dst.1⟩
       · exact h.edgeEnds r hr
-  | retireEdge e a b listed open_ src dst joins =>
-    refine ⟨started, dense, ordered, kI, nI, ?_, cI, h.kindLife, h.kindBorn, h.nodeKinds, ?_,
-      h.nodeLife, h.nodeBorn, ?_, ?_, ?_, h.claimLife, h.claimBorn, h.claimNodes, older⟩
+  | labelEdge e k a b active ends open_ src dst =>
+    obtain ⟨p, hp, he, ha, hb'⟩ := edgeEndpoints_some ends
+    have shape' : (apply s ts (.labelEdge e k)).graph =
+        { s.graph with edges := ⟨s.lastId + 1, e, a, b, .linked k⟩ :: s.graph.edges } := by
+      show applyGraph (s.lastId + 1) s.graph (.labelEdge e k) = _
+      simp [applyGraph, ends]
+    refine ⟨started, dense, ordered, bounded, kI, ?_, ?_, ?_, h.kindLife, h.kindBorn, ?_, ?_,
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> rw [shape']
+    · exact nI
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact new
       · exact eI r hr
+    · exact cI
+    · exact h.nodeKinds
     · intro r hr k' he
       rcases List.mem_cons.mp hr with rfl | hr
-      · cases he
+      · cases he; exact active.1
       · exact h.edgeKinds r hr k' he
+    · exact h.nodeLife
+    · exact h.nodeBorn
     · refine List.pairwise_cons.mpr ⟨?_, h.edgeLife⟩
       intro r hr hn
-      have j := joins r hr hn.symm
-      exact ⟨fun he => open_ ⟨r, hr, hn.symm, he⟩, j.1.symm, j.2.symm⟩
+      have hn : e = r.edge := hn
+      refine ⟨fun hx => open_ ⟨r, hr, hn.symm, hx⟩, ?_⟩
+      show a = r.src ∧ b = r.dst
+      rw [← ha, ← hb']
+      rcases pairwise_split h.edgeLife hp hr with q | q | q
+      · subst q; exact ⟨rfl, rfl⟩
+      · exact (q (he.trans hn)).2
+      · exact ⟨(q (he.trans hn).symm).2.1.symm, (q (he.trans hn).symm).2.2.symm⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
-      · obtain ⟨r, hr, hn⟩ := listed
-        obtain ⟨b, hb, h2, h3⟩ := h.edgeBorn r hr
-        exact ⟨b, List.mem_cons_of_mem _ hb, h2.trans hn, h3⟩
+      · obtain ⟨b, hb, h2, h3⟩ := h.edgeBorn p hp
+        exact ⟨b, List.mem_cons_of_mem _ hb, h2.trans he, h3⟩
       · obtain ⟨b, hb, h2⟩ := h.edgeBorn r hr
         exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
-      · exact ⟨src.1, dst.1⟩
+      · have := h.edgeEnds p hp
+        rw [ha, hb'] at this
+        exact this
       · exact h.edgeEnds r hr
-  | acquireClaim n h' x c live fresh future free =>
-    refine ⟨started, dense, ordered, kI, nI, eI, ?_, h.kindLife, h.kindBorn, h.nodeKinds, h.edgeKinds,
-      h.nodeLife, h.nodeBorn, h.edgeLife, h.edgeBorn, h.edgeEnds, ?_, ?_, ?_, ?_⟩
+    · exact h.claimLife
+    · exact h.claimBorn
+    · exact h.claimNamed
+    · exact h.claimNodes
+    · exact older
+  | retireEdge e listed open_ =>
+    obtain ⟨a, b, ends⟩ := edgeEndpoints_of_listed listed
+    obtain ⟨p, hp, he, ha, hb'⟩ := edgeEndpoints_some ends
+    have shape' : (apply s ts (.retireEdge e)).graph =
+        { s.graph with edges := ⟨s.lastId + 1, e, a, b, .retired⟩ :: s.graph.edges } := by
+      show applyGraph (s.lastId + 1) s.graph (.retireEdge e) = _
+      simp [applyGraph, ends]
+    refine ⟨started, dense, ordered, bounded, kI, ?_, ?_, ?_, h.kindLife, h.kindBorn, ?_, ?_,
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> rw [shape']
+    · exact nI
+    · intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact new
+      · exact eI r hr
+    · exact cI
+    · exact h.nodeKinds
+    · intro r hr k' he
+      rcases List.mem_cons.mp hr with rfl | hr
+      · cases he
+      · exact h.edgeKinds r hr k' he
+    · exact h.nodeLife
+    · exact h.nodeBorn
+    · refine List.pairwise_cons.mpr ⟨?_, h.edgeLife⟩
+      intro r hr hn
+      have hn : e = r.edge := hn
+      refine ⟨fun hx => open_ ⟨r, hr, hn.symm, hx⟩, ?_⟩
+      show a = r.src ∧ b = r.dst
+      rw [← ha, ← hb']
+      rcases pairwise_split h.edgeLife hp hr with q | q | q
+      · subst q; exact ⟨rfl, rfl⟩
+      · exact (q (he.trans hn)).2
+      · exact ⟨(q (he.trans hn).symm).2.1.symm, (q (he.trans hn).symm).2.2.symm⟩
+    · intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · obtain ⟨b, hb, h2, h3⟩ := h.edgeBorn p hp
+        exact ⟨b, List.mem_cons_of_mem _ hb, h2.trans he, h3⟩
+      · obtain ⟨b, hb, h2⟩ := h.edgeBorn r hr
+        exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
+    · intro r hr
+      rcases List.mem_cons.mp hr with rfl | hr
+      · have := h.edgeEnds p hp
+        rw [ha, hb'] at this
+        exact this
+      · exact h.edgeEnds r hr
+    · exact h.claimLife
+    · exact h.claimBorn
+    · exact h.claimNamed
+    · exact h.claimNodes
+    · exact older
+  | acquireClaim n h' x live future free =>
+    refine ⟨started, dense, ordered, bounded, kI, nI, eI, ?_, h.kindLife, h.kindBorn, h.nodeKinds, h.edgeKinds,
+      h.nodeLife, h.nodeBorn, h.edgeLife, h.edgeBorn, h.edgeEnds, ?_, ?_, ?_, ?_, ?_⟩
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact new
@@ -879,6 +1080,10 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
       · exact ⟨_, List.mem_cons_self .., rfl, rfl⟩
       · obtain ⟨b, hb, h2⟩ := h.claimBorn r hr
         exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
+    · intro r hr hs
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact rfl
+      · exact h.claimNamed r hr hs
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact live.1
@@ -897,8 +1102,8 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
       simp [applyGraph, lease]
     have shape' : (apply s ts (.retireClaim c)).graph =
         { s.graph with claims := [retiredRow (s.lastId + 1) old] ++ s.graph.claims } := shape
-    refine ⟨started, dense, ordered, kI, ?_, ?_, ?_, h.kindLife, h.kindBorn, ?_, ?_,
-      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> rw [shape']
+    refine ⟨started, dense, ordered, bounded, kI, ?_, ?_, ?_, h.kindLife, h.kindBorn, ?_, ?_,
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> rw [shape']
     · exact nI
     · exact eI
     · intro r hr
@@ -926,6 +1131,10 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
       · exact ⟨old, List.mem_cons_of_mem _ hm, rfl, hs⟩
       · obtain ⟨b, hb, h2⟩ := h.claimBorn r hr
         exact ⟨b, List.mem_cons_of_mem _ hb, h2⟩
+    · intro r hr hs'
+      rcases List.mem_cons.mp hr with rfl | hr
+      · simp [retiredRow] at hs'
+      · exact h.claimNamed r hr hs'
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact h.claimNodes old hm
@@ -933,15 +1142,15 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
     · refine List.pairwise_cons.mpr ⟨?_, ?_⟩
       · intro r hr hs' _ _; simp [retiredRow] at hs'
       · exact older.imp fun hh p q r => (hh p q r).imp (claimGone_mono (rows := [_])) id
-  | transferClaim o h' x c old lease open_ node current fresh future =>
+  | transferClaim o h' x old lease open_ node current future =>
     obtain ⟨hm, hc, hs⟩ := leaseOf_some lease
-    have shape' : (apply s ts (.transferClaim o h' x c)).graph =
-        { s.graph with claims := [⟨s.lastId + 1, c, old.node, h', .leased, x⟩,
+    have shape' : (apply s ts (.transferClaim o h' x)).graph =
+        { s.graph with claims := [⟨s.lastId + 1, s.lastId + 1, old.node, h', .leased, x⟩,
             retiredRow (s.lastId + 1) old] ++ s.graph.claims } := by
-      show applyGraph (s.lastId + 1) s.graph (.transferClaim o h' x c) = _
+      show applyGraph (s.lastId + 1) s.graph (.transferClaim o h' x) = _
       simp [applyGraph, lease]
-    refine ⟨started, dense, ordered, kI, ?_, ?_, ?_, h.kindLife, h.kindBorn, ?_, ?_,
-      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> rw [shape']
+    refine ⟨started, dense, ordered, bounded, kI, ?_, ?_, ?_, h.kindLife, h.kindBorn, ?_, ?_,
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> rw [shape']
     · exact nI
     · exact eI
     · intro r hr
@@ -978,6 +1187,12 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
         · exact ⟨old, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hm), rfl, hs⟩
         · obtain ⟨b, hb, h2⟩ := h.claimBorn r hr
           exact ⟨b, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hb), h2⟩
+    · intro r hr hs'
+      rcases List.mem_cons.mp hr with rfl | hr
+      · exact rfl
+      · rcases List.mem_cons.mp hr with rfl | hr
+        · simp [retiredRow] at hs'
+        · exact h.claimNamed r hr hs'
     · intro r hr
       rcases List.mem_cons.mp hr with rfl | hr
       · exact h.claimNodes old hm
@@ -990,7 +1205,7 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
         · simp [retiredRow] at hs2
         · have hn : old.node = r.node := hn
           have gone : r = old → ClaimGone { s.graph with
-              claims := [⟨s.lastId + 1, c, old.node, h', .leased, x⟩,
+              claims := [⟨s.lastId + 1, s.lastId + 1, old.node, h', .leased, x⟩,
                 retiredRow (s.lastId + 1) old] ++ s.graph.claims } r.claim := by
             intro e; subst e
             exact ⟨retiredRow (s.lastId + 1) r, by simp, rfl, rfl⟩
@@ -1003,27 +1218,24 @@ theorem apply_inv (s : State UserKind) (ts : Timestamp) (op : Op UserKind)
       · intro r hr hs' _ _; simp [retiredRow] at hs'
       · exact older.imp fun hh p q r => (hh p q r).imp (claimGone_mono (rows := [_, _])) id
 
-theorem step_inv (s s' : State UserKind) (ts : Timestamp) (op : Op UserKind)
+theorem step_inv (s s' : State KindName) (ts : Timestamp) (op : Op KindName)
     (h : Inv s) (hs : step s ts op = .ok s') : Inv s' := by
   obtain ⟨hv, rfl⟩ := (step_ok_iff s s' ts op).mp hs
   exact apply_inv s ts op h hv
 
-theorem reachable_inv (s : State UserKind) (h : Reachable s) : Inv s := by
+theorem reachable_inv (s : State KindName) (h : Reachable s) : Inv s := by
   induction h with
   | genesis t0 => exact genesis_inv t0
   | step s s' ts op _ hs ih => exact step_inv s s' ts op ih hs
 
-def seedNames : List String := []
-
-def activeKinds (s : State UserKind) : List UserKind :=
+def activeKinds (s : State KindName) : List KindName :=
   ((s.kinds.filter fun r => r.action == .add && !kindRetired s.kinds r.kind).map (·.kind)).reverse
 
-def kindListing (s : State UserKind) : List String :=
-  seedNames ++ (activeKinds s).map (·.name)
+def kindListing (s : State KindName) : List KindName := activeKinds s
 
-def vocabVersion (s : State UserKind) : Nat := min seedNames.length 1 + s.kinds.length
+def vocabVersion (s : State KindName) : Nat := s.kinds.length
 
-theorem activeKinds_iff (s : State UserKind) (h : Inv s) (k : UserKind) :
+theorem activeKinds_iff (s : State KindName) (h : Inv s) (k : KindName) :
     k ∈ activeKinds s ↔ KindActive s.kinds k := by
   have gone := not_iff_false (kindRetired_iff s.kinds k)
   simp only [activeKinds, List.mem_reverse, List.mem_map, List.mem_filter, Bool.and_eq_true,
@@ -1034,5 +1246,11 @@ theorem activeKinds_iff (s : State UserKind) (h : Inv s) (k : UserKind) :
   · rintro ⟨⟨r, h1, rfl⟩, h3⟩
     obtain ⟨b, hb, hk, ha⟩ := h.kindBorn r h1
     exact ⟨b, ⟨hb, ha, by rw [hk]; exact gone.mpr h3⟩, hk⟩
+
+theorem any_fresh_kind_accepted (s : State KindName) (ts : Timestamp) (k : KindName)
+    (fits : opSize (.addKind k) ≤ maxPayload) (idFree : s.lastId.toNat < maxEventId)
+    (clock : s.lastTime ≤ ts) (fresh : ¬ KindListed s.kinds k) :
+    step s ts (.addKind k) = .ok (apply s ts (.addKind k)) :=
+  (step_ok_iff _ _ _ _).mpr ⟨⟨fits, idFree, clock, .addKind k fresh⟩, rfl⟩
 
 end RevisedAlgebra
