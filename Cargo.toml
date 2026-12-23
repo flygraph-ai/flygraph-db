@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/flygraph-db-graph"]
+members = [".", "crates/flygraph-db-graph", "crates/flygraph-revised"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"
