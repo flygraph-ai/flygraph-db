@@ -9,12 +9,12 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use oracle::{
-    ClaimStatus, Fault, LogEvent, Op, Outcome, Record, RejectReason, UserKind, encode_record,
+    ClaimStatus, Fault, Kind, LogEvent, Op, Outcome, Record, RejectReason, encode_record,
     hex_payload, replay,
 };
 
-fn kind(name: &str) -> UserKind {
-    UserKind::parse(name).unwrap_or_else(|| panic!("kind {name}"))
+fn kind(name: &str) -> Kind {
+    Kind(name.to_string())
 }
 
 fn event(sequence: u64, timestamp: i64, record: Record) -> LogEvent {
@@ -49,10 +49,21 @@ fn retire_kind(sequence: u64, timestamp: i64, name: &str) -> LogEvent {
     op(sequence, timestamp, Op::RetireKind { kind: kind(name) })
 }
 
+fn create_node(sequence: u64, timestamp: i64, name: &str, value: Option<&str>) -> LogEvent {
+    op(
+        sequence,
+        timestamp,
+        Op::CreateNode {
+            kind: kind(name),
+            value: value.map(str::to_string),
+        },
+    )
+}
+
 fn label_node(
     sequence: u64,
     timestamp: i64,
-    node: &str,
+    node: u64,
     name: &str,
     value: Option<&str>,
 ) -> LogEvent {
@@ -60,95 +71,68 @@ fn label_node(
         sequence,
         timestamp,
         Op::LabelNode {
-            node: node.into(),
+            node,
             kind: kind(name),
             value: value.map(str::to_string),
         },
     )
 }
 
-fn retire_node(sequence: u64, timestamp: i64, node: &str) -> LogEvent {
-    op(sequence, timestamp, Op::RetireNode { node: node.into() })
+fn retire_node(sequence: u64, timestamp: i64, node: u64) -> LogEvent {
+    op(sequence, timestamp, Op::RetireNode { node })
 }
 
-fn link_edge(
-    sequence: u64,
-    timestamp: i64,
-    edge: &str,
-    src: &str,
-    dst: &str,
-    name: &str,
-) -> LogEvent {
+fn create_edge(sequence: u64, timestamp: i64, src: u64, dst: u64, name: &str) -> LogEvent {
     op(
         sequence,
         timestamp,
-        Op::LinkEdge {
-            edge: edge.into(),
-            src: src.into(),
-            dst: dst.into(),
+        Op::CreateEdge {
+            src,
+            dst,
             kind: kind(name),
         },
     )
 }
 
-fn retire_edge(sequence: u64, timestamp: i64, edge: &str, src: &str, dst: &str) -> LogEvent {
+fn label_edge(sequence: u64, timestamp: i64, edge: u64, name: &str) -> LogEvent {
     op(
         sequence,
         timestamp,
-        Op::RetireEdge {
-            edge: edge.into(),
-            src: src.into(),
-            dst: dst.into(),
+        Op::LabelEdge {
+            edge,
+            kind: kind(name),
         },
     )
 }
 
-fn acquire(
-    sequence: u64,
-    timestamp: i64,
-    node: &str,
-    holder: &str,
-    expires_at: i64,
-    claim: &str,
-) -> LogEvent {
+fn retire_edge(sequence: u64, timestamp: i64, edge: u64) -> LogEvent {
+    op(sequence, timestamp, Op::RetireEdge { edge })
+}
+
+fn acquire(sequence: u64, timestamp: i64, node: u64, holder: &str, expires_at: i64) -> LogEvent {
     op(
         sequence,
         timestamp,
         Op::AcquireClaim {
-            node: node.into(),
+            node,
             holder: holder.into(),
             expires_at,
-            claim: claim.into(),
         },
     )
 }
 
-fn retire_claim(sequence: u64, timestamp: i64, claim: &str) -> LogEvent {
-    op(
-        sequence,
-        timestamp,
-        Op::RetireClaim {
-            claim: claim.into(),
-        },
-    )
+fn retire_claim(sequence: u64, timestamp: i64, claim: u64) -> LogEvent {
+    op(sequence, timestamp, Op::RetireClaim { claim })
 }
 
-fn transfer(
-    sequence: u64,
-    timestamp: i64,
-    old: &str,
-    holder: &str,
-    expires_at: i64,
-    new: &str,
-) -> LogEvent {
+fn transfer(sequence: u64, timestamp: i64, old: u64, holder: &str, expires_at: i64) -> LogEvent {
     op(
         sequence,
         timestamp,
         Op::TransferClaim {
-            old: old.into(),
+            old,
             holder: holder.into(),
             expires_at,
-            new: new.into(),
         },
     )
 }
@@ -158,22 +142,24 @@ fn happy_prefix() -> Vec<LogEvent> {
         genesis(0),
         add_kind(2, 1, "person"),
         add_kind(3, 2, "link"),
-        label_node(4, 3, "n1", "person", Some("ann")),
-        label_node(5, 4, "n2", "person", None),
-        link_edge(6, 5, "e1", "n1", "n2", "link"),
-        acquire(7, 6, "n1", "ann", 50, "c1"),
+        create_node(4, 3, "person", Some("ann")),
+        create_node(5, 4, "person", None),
+        create_edge(6, 5, 4, 5, "link"),
+        acquire(7, 6, 4, "ann", 50),
     ]
 }
 
 fn all_ops_log() -> Vec<LogEvent> {
     let mut log = happy_prefix();
     log.extend([
-        transfer(8, 7, "c1", "bob", 80, "c2"),
-        retire_claim(9, 8, "c2"),
-        retire_edge(10, 9, "e1", "n1", "n2"),
-        retire_node(11, 10, "n2"),
-        retire_kind(12, 11, "link"),
-        label_node(13, 11, "n3", "person", Some("cy")),
+        transfer(8, 7, 7, "bob", 80),
+        retire_claim(9, 8, 8),
+        label_edge(10, 9, 6, "link"),
+        retire_edge(11, 10, 6),
+        retire_node(12, 11, 5),
+        retire_kind(13, 12, "link"),
+        create_node(14, 13, "person", Some("cy")),
+        label_node(15, 14, 4, "person", Some("")),
     ]);
     log
 }
@@ -428,9 +414,9 @@ fn oracle_trace_all_operations_and_transfer_order() {
         .cloned()
         .collect();
     assert_eq!(transfer_rows.len(), 2);
-    assert_eq!(transfer_rows[0].claim, "c1");
+    assert_eq!(transfer_rows[0].claim, 7);
     assert_eq!(transfer_rows[0].status, ClaimStatus::Retired);
-    assert_eq!(transfer_rows[1].claim, "c2");
+    assert_eq!(transfer_rows[1].claim, 8);
     assert_eq!(transfer_rows[1].status, ClaimStatus::Leased);
 }
 
@@ -440,27 +426,27 @@ fn oracle_trace_expiry_and_retirements() {
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            acquire(4, 3, "n1", "ann", 10, "c1"),
-            acquire(5, 10, "n1", "bob", 20, "c2"),
+            create_node(3, 2, "person", None),
+            acquire(4, 3, 3, "ann", 10),
+            acquire(5, 10, 3, "bob", 20),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            acquire(4, 3, "n1", "ann", 10, "c1"),
-            retire_claim(5, 4, "c1"),
-            acquire(6, 5, "n1", "bob", 20, "c2"),
+            create_node(3, 2, "person", None),
+            acquire(4, 3, 3, "ann", 10),
+            retire_claim(5, 4, 4),
+            acquire(6, 5, 3, "bob", 20),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
             add_kind(3, 2, "link"),
-            label_node(4, 3, "n1", "person", None),
-            label_node(5, 4, "n2", "person", None),
-            link_edge(6, 5, "e1", "n1", "n2", "link"),
-            retire_edge(7, 6, "e1", "n1", "n2"),
-            retire_node(8, 7, "n1"),
+            create_node(4, 3, "person", None),
+            create_node(5, 4, "person", None),
+            create_edge(6, 5, 4, 5, "link"),
+            retire_node(7, 6, 4),
+            retire_edge(8, 7, 6),
             retire_kind(9, 8, "link"),
         ],
     ];
@@ -474,7 +460,7 @@ fn oracle_trace_replay_faults() {
         vec![genesis(0), add_kind(4, 1, "person")],
         vec![raw(1, 0, Vec::new())],
         vec![raw(1, 0, vec![0x00])],
-        vec![raw(1, 0, vec![0x1a])],
+        vec![raw(1, 0, vec![0x1c])],
         vec![raw(1, 0, vec![0x10, 0x00])],
         vec![genesis(0), raw(2, 1, vec![0x11])],
         vec![
@@ -496,15 +482,7 @@ fn oracle_trace_replay_faults() {
                 payload
             }),
         ],
-        vec![
-            genesis(0),
-            raw(2, 1, {
-                let mut payload = vec![0x11];
-                payload.extend_from_slice(&9u32.to_le_bytes());
-                payload.extend_from_slice(b"flygraph:");
-                payload
-            }),
-        ],
+        vec![genesis(0), add_kind(2, 1, "flygraph:retired")],
         vec![add_kind(1, 0, "person")],
         vec![genesis(0), event(2, 1, Record::Genesis)],
         vec![genesis(10), add_kind(2, 5, "person")],
@@ -543,85 +521,85 @@ fn oracle_trace_rejected_operations() {
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "other", None),
+            create_node(3, 2, "other", None),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            retire_node(4, 3, "n1"),
-            label_node(5, 4, "n1", "person", None),
+            create_node(3, 2, "person", None),
+            retire_node(4, 3, 3),
+            label_node(5, 4, 3, "person", None),
         ],
-        vec![genesis(0), retire_node(2, 1, "n1")],
-        vec![
-            genesis(0),
-            add_kind(2, 1, "person"),
-            add_kind(3, 2, "link"),
-            label_node(4, 3, "n1", "person", None),
-            link_edge(5, 4, "e1", "n1", "n2", "link"),
-        ],
+        vec![genesis(0), retire_node(2, 1, 9)],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
             add_kind(3, 2, "link"),
-            label_node(4, 3, "n1", "person", None),
-            label_node(5, 4, "n2", "person", None),
-            link_edge(6, 5, "e1", "n1", "n2", "link"),
-            link_edge(7, 6, "e1", "n2", "n1", "link"),
+            create_node(4, 3, "person", None),
+            create_edge(5, 4, 4, 9, "link"),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            acquire(3, 2, "n1", "ann", 10, "c1"),
+            add_kind(3, 2, "link"),
+            create_node(4, 3, "person", None),
+            create_node(5, 4, "person", None),
+            create_edge(6, 5, 4, 5, "link"),
+            retire_node(7, 6, 4),
+            label_edge(8, 7, 6, "link"),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            acquire(4, 3, "n1", "ann", 3, "c1"),
+            acquire(3, 2, 9, "ann", 10),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            acquire(4, 3, "n1", "ann", 10, "c1"),
-            acquire(5, 4, "n1", "bob", 20, "c2"),
+            create_node(3, 2, "person", None),
+            acquire(4, 3, 3, "ann", 3),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            retire_claim(4, 3, "c1"),
+            create_node(3, 2, "person", None),
+            acquire(4, 3, 3, "ann", 10),
+            acquire(5, 4, 3, "bob", 20),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            acquire(4, 3, "n1", "ann", 10, "c1"),
-            retire_claim(5, 4, "c1"),
-            retire_claim(6, 5, "c1"),
+            create_node(3, 2, "person", None),
+            retire_claim(4, 3, 9),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            acquire(4, 3, "n1", "ann", 10, "c1"),
-            transfer(5, 10, "c1", "bob", 20, "c2"),
+            create_node(3, 2, "person", None),
+            acquire(4, 3, 3, "ann", 10),
+            retire_claim(5, 4, 4),
+            retire_claim(6, 5, 4),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            acquire(4, 3, "n1", "ann", 10, "c1"),
-            retire_node(5, 4, "n1"),
-            transfer(6, 5, "c1", "bob", 20, "c2"),
+            create_node(3, 2, "person", None),
+            acquire(4, 3, 3, "ann", 10),
+            transfer(5, 10, 4, "bob", 20),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
-            acquire(4, 3, "n1", "ann", 50, "c1"),
-            acquire(5, 4, "n1", "bob", 60, "c1"),
+            create_node(3, 2, "person", None),
+            acquire(4, 3, 3, "ann", 10),
+            retire_node(5, 4, 3),
+            transfer(6, 5, 4, "bob", 20),
+        ],
+        vec![
+            genesis(0),
+            add_kind(2, 1, "person"),
+            create_node(3, 2, "person", None),
+            label_node(4, 3, 99, "person", Some("v")),
         ],
     ];
     assert_match(&logs);
@@ -643,14 +621,15 @@ fn oracle_trace_stops_at_first_fault() {
 }
 
 #[test]
-fn oracle_trace_equal_times_and_label_unknown_node() {
+fn oracle_trace_equal_times_and_unknown_ids() {
     let logs = vec![
         vec![genesis(5), add_kind(2, 5, "person")],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "fresh", "person", Some("v")),
+            label_node(3, 2, 1, "person", Some("v")),
         ],
+        vec![genesis(0), add_kind(2, 1, ""), create_node(3, 2, "", None)],
     ];
     assert_match(&logs);
 }
@@ -706,6 +685,12 @@ fn lean_runner_rejects_malformed_input() {
     assert!(!bad_count.status.success());
     let bad_event = run_lean_raw("1\n1\nnot-an-event\n");
     assert!(!bad_event.status.success());
+    let seq_overflow = run_lean_raw("1\n1\n18446744073709551616 0 10\n");
+    assert!(!seq_overflow.status.success());
+    let ts_high = run_lean_raw("1\n1\n1 9223372036854775808 10\n");
+    assert!(!ts_high.status.success());
+    let ts_low = run_lean_raw("1\n1\n1 -9223372036854775809 10\n");
+    assert!(!ts_low.status.success());
 }
 
 #[test]
@@ -714,12 +699,12 @@ fn oracle_trace_empty_and_missing_label_values() {
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", None),
+            create_node(3, 2, "person", None),
         ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
-            label_node(3, 2, "n1", "person", Some("")),
+            create_node(3, 2, "person", Some("")),
         ],
     ];
     assert_match(&logs);
@@ -793,13 +778,170 @@ fn failed_lean_rebuild_leaves_cache_stale() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn u32_le(n: u32) -> Vec<u8> {
+    n.to_le_bytes().to_vec()
+}
+
+fn u64_le(n: u64) -> Vec<u8> {
+    n.to_le_bytes().to_vec()
+}
+
+fn i64_le(n: i64) -> Vec<u8> {
+    n.to_le_bytes().to_vec()
+}
+
+fn text_bytes(s: &str) -> Vec<u8> {
+    let mut out = u32_le(s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+    out
+}
+
+fn golden_payloads() -> Vec<Vec<u8>> {
+    let mut add = vec![0x11];
+    add.extend(text_bytes("person"));
+    let mut retire_kind = vec![0x12];
+    retire_kind.extend(text_bytes("person"));
+    let mut create_node = vec![0x13];
+    create_node.extend(text_bytes("person"));
+    create_node.push(1);
+    create_node.extend(text_bytes("ann"));
+    let mut label_node = vec![0x14];
+    label_node.extend(u64_le(3));
+    label_node.extend(text_bytes("person"));
+    label_node.push(0);
+    let mut retire_node = vec![0x15];
+    retire_node.extend(u64_le(3));
+    let mut create_edge = vec![0x16];
+    create_edge.extend(u64_le(3));
+    create_edge.extend(u64_le(4));
+    create_edge.extend(text_bytes("link"));
+    let mut label_edge = vec![0x17];
+    label_edge.extend(u64_le(5));
+    label_edge.extend(text_bytes("link"));
+    let mut retire_edge = vec![0x18];
+    retire_edge.extend(u64_le(5));
+    let mut acquire = vec![0x19];
+    acquire.extend(u64_le(3));
+    acquire.extend(text_bytes("ann"));
+    acquire.extend(i64_le(-7));
+    let mut retire_claim = vec![0x1A];
+    retire_claim.extend(u64_le(6));
+    let mut transfer = vec![0x1B];
+    transfer.extend(u64_le(6));
+    transfer.extend(text_bytes("bob"));
+    transfer.extend(i64_le(80));
+    vec![
+        vec![0x10],
+        add,
+        retire_kind,
+        create_node,
+        label_node,
+        retire_node,
+        create_edge,
+        label_edge,
+        retire_edge,
+        acquire,
+        retire_claim,
+        transfer,
+    ]
+}
+
+fn golden_records() -> [Record; 12] {
+    [
+        Record::Genesis,
+        Record::Op(Op::AddKind {
+            kind: kind("person"),
+        }),
+        Record::Op(Op::RetireKind {
+            kind: kind("person"),
+        }),
+        Record::Op(Op::CreateNode {
+            kind: kind("person"),
+            value: Some("ann".into()),
+        }),
+        Record::Op(Op::LabelNode {
+            node: 3,
+            kind: kind("person"),
+            value: None,
+        }),
+        Record::Op(Op::RetireNode { node: 3 }),
+        Record::Op(Op::CreateEdge {
+            src: 3,
+            dst: 4,
+            kind: kind("link"),
+        }),
+        Record::Op(Op::LabelEdge {
+            edge: 5,
+            kind: kind("link"),
+        }),
+        Record::Op(Op::RetireEdge { edge: 5 }),
+        Record::Op(Op::AcquireClaim {
+            node: 3,
+            holder: "ann".into(),
+            expires_at: -7,
+        }),
+        Record::Op(Op::RetireClaim { claim: 6 }),
+        Record::Op(Op::TransferClaim {
+            old: 6,
+            holder: "bob".into(),
+            expires_at: 80,
+        }),
+    ]
+}
+
+fn golden_replay_log() -> Vec<LogEvent> {
+    vec![
+        genesis(0),
+        add_kind(2, 1, "person"),
+        add_kind(3, 2, "link"),
+        create_node(4, 3, "person", Some("ann")),
+        create_node(5, 4, "person", None),
+        create_edge(6, 5, 4, 5, "link"),
+        label_node(7, 6, 4, "person", None),
+        label_edge(8, 7, 6, "link"),
+        acquire(9, 8, 4, "ann", -7),
+        transfer(10, 9, 9, "bob", 80),
+        retire_claim(11, 10, 10),
+        retire_edge(12, 11, 6),
+        retire_node(13, 12, 5),
+        retire_kind(14, 13, "link"),
+    ]
+}
+
+fn assert_golden_codec() {
+    let expected = golden_payloads();
+    let records = golden_records();
+    assert_eq!(expected.len(), records.len());
+    for (payload, record) in expected.iter().zip(records.iter()) {
+        assert_eq!(&encode_record(record), payload);
+        assert_eq!(oracle::decode_record(payload).as_ref(), Some(record));
+    }
+}
+
+fn assert_create_edge_order(log: &[LogEvent]) {
+    assert_eq!(log[5].payload[0], 0x16);
+    assert_eq!(&log[5].payload[1..9], &u64_le(4));
+    assert_eq!(&log[5].payload[9..17], &u64_le(5));
+}
+
+#[test]
+fn oracle_golden_vectors_match_codec_and_trace() {
+    assert_golden_codec();
+    let log = golden_replay_log();
+    assert_create_edge_order(&log);
+    assert_match(std::slice::from_ref(&log));
+    let lines = oracle::render_outcome(&replay(&log));
+    assert!(lines.iter().any(|line| line.contains(" some:616e6e")));
+    assert!(lines.iter().any(|line| line.ends_with(" none")));
+}
+
 #[test]
 fn oracle_trace_batch_matches_lean() {
     let logs = vec![
         Vec::new(),
         vec![genesis(0)],
         all_ops_log(),
-        vec![genesis(0), raw(2, 1, vec![0x1a])],
+        vec![genesis(0), raw(2, 1, vec![0x1c])],
         vec![add_kind(1, 0, "person")],
     ];
     let lean_lines = run_lean(&logs);

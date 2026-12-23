@@ -43,16 +43,25 @@ def parseHexBytes (cs : List Char) : Option Bytes :=
   | ['-'] => some []
   | _ => parseHexLoop cs []
 
+def u64Limit : Nat := 18446744073709551616
+
+def i64Min : Int := -9223372036854775808
+
+def i64Max : Int := 9223372036854775807
+
 def parseInt64 (s : String) : Option Int64 :=
   match s.toInt? with
   | none => none
-  | some i => some (Int64.ofInt i)
+  | some i =>
+    if i64Min ≤ i && i ≤ i64Max then some (Int64.ofInt i) else none
 
 def parseNat (s : String) : Option Nat :=
   s.toNat?
 
 def parseU64 (s : String) : Option UInt64 :=
-  (parseNat s).map UInt64.ofNat
+  match parseNat s with
+  | none => none
+  | some n => if n < u64Limit then some (UInt64.ofNat n) else none
 
 def renderReject : Reject → String
   | .tooLarge => "tooLarge"
@@ -63,16 +72,14 @@ def renderReject : Reject → String
   | .kindUnknown => "kindUnknown"
   | .kindAlreadyRetired => "kindAlreadyRetired"
   | .kindInactive => "kindInactive"
+  | .nodeUnknown => "nodeUnknown"
   | .nodeRetired => "nodeRetired"
-  | .retireUnknownNode => "retireUnknownNode"
+  | .edgeUnknown => "edgeUnknown"
   | .edgeRetired => "edgeRetired"
   | .endpointUnknown => "endpointUnknown"
   | .endpointRetired => "endpointRetired"
-  | .endpointsChanged => "endpointsChanged"
-  | .retireUnknownEdge => "retireUnknownEdge"
   | .claimNodeUnknown => "claimNodeUnknown"
   | .claimNodeRetired => "claimNodeRetired"
-  | .claimIdUsed => "claimIdUsed"
   | .expiryNotFuture => "expiryNotFuture"
   | .nodeHeld => "nodeHeld"
   | .claimUnknown => "claimUnknown"
@@ -99,12 +106,12 @@ def renderValue : Option String → String
   | none => "none"
   | some s => s!"some:{textHex s}"
 
-def renderNodeEntry : NodeEntry UserKind → String
-  | .labeled k v => s!"labeled {textHex k.name} {renderValue v}"
+def renderNodeEntry : NodeEntry KindName → String
+  | .labeled k v => s!"labeled {textHex k} {renderValue v}"
   | .retired => "retired"
 
-def renderEdgeEntry : EdgeEntry UserKind → String
-  | .linked k => s!"linked {textHex k.name}"
+def renderEdgeEntry : EdgeEntry KindName → String
+  | .linked k => s!"linked {textHex k}"
   | .retired => "retired"
 
 def renderState (s : Store) : List String :=
@@ -115,12 +122,12 @@ def renderState (s : Store) : List String :=
   let claims := s.graph.claims.reverse
   [s!"state {s.lastId} {s.lastTime} {events.length} {kinds.length} {nodes.length} {edges.length} {claims.length}"] ++
     events.map (fun e => s!"event {e.id} {e.time}") ++
-      kinds.map (fun r => s!"kind {r.eventId} {textHex r.kind.name} {renderAction r.action}") ++
-        nodes.map (fun r => s!"node {r.eventId} {textHex r.node} {renderNodeEntry r.entry}") ++
+      kinds.map (fun r => s!"kind {r.eventId} {textHex r.kind} {renderAction r.action}") ++
+        nodes.map (fun r => s!"node {r.eventId} {r.node} {renderNodeEntry r.entry}") ++
           edges.map (fun r =>
-            s!"edge {r.eventId} {textHex r.edge} {textHex r.src} {textHex r.dst} {renderEdgeEntry r.entry}") ++
+            s!"edge {r.eventId} {r.edge} {r.src} {r.dst} {renderEdgeEntry r.entry}") ++
             claims.map (fun r =>
-              s!"claim {r.eventId} {textHex r.claim} {textHex r.node} {textHex r.holder} {renderStatus r.status} {r.expiresAt}")
+              s!"claim {r.eventId} {r.claim} {r.node} {textHex r.holder} {renderStatus r.status} {r.expiresAt}")
 
 def renderOutcome (o : Outcome) : List String :=
   let body :=

@@ -1,67 +1,58 @@
 #![forbid(unsafe_code)]
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UserKind {
-    name: String,
-}
+pub struct Kind(pub String);
 
-impl UserKind {
-    pub fn parse(name: &str) -> Option<Self> {
-        if name.starts_with("flygraph:") {
-            None
-        } else {
-            Some(Self {
-                name: name.to_string(),
-            })
-        }
-    }
-
+impl Kind {
     pub fn name(&self) -> &str {
-        &self.name
+        &self.0
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     AddKind {
-        kind: UserKind,
+        kind: Kind,
     },
     RetireKind {
-        kind: UserKind,
+        kind: Kind,
+    },
+    CreateNode {
+        kind: Kind,
+        value: Option<String>,
     },
     LabelNode {
-        node: String,
-        kind: UserKind,
+        node: u64,
+        kind: Kind,
         value: Option<String>,
     },
     RetireNode {
-        node: String,
+        node: u64,
     },
-    LinkEdge {
-        edge: String,
-        src: String,
-        dst: String,
-        kind: UserKind,
+    CreateEdge {
+        src: u64,
+        dst: u64,
+        kind: Kind,
+    },
+    LabelEdge {
+        edge: u64,
+        kind: Kind,
     },
     RetireEdge {
-        edge: String,
-        src: String,
-        dst: String,
+        edge: u64,
     },
     AcquireClaim {
-        node: String,
+        node: u64,
         holder: String,
         expires_at: i64,
-        claim: String,
     },
     RetireClaim {
-        claim: String,
+        claim: u64,
     },
     TransferClaim {
-        old: String,
+        old: u64,
         holder: String,
         expires_at: i64,
-        new: String,
     },
 }
 
@@ -81,16 +72,14 @@ pub enum RejectReason {
     KindUnknown,
     KindAlreadyRetired,
     KindInactive,
+    NodeUnknown,
     NodeRetired,
-    RetireUnknownNode,
+    EdgeUnknown,
     EdgeRetired,
     EndpointUnknown,
     EndpointRetired,
-    EndpointsChanged,
-    RetireUnknownEdge,
     ClaimNodeUnknown,
     ClaimNodeRetired,
-    ClaimIdUsed,
     ExpiryNotFuture,
     NodeHeld,
     ClaimUnknown,
@@ -110,16 +99,14 @@ impl RejectReason {
             Self::KindUnknown => "kindUnknown",
             Self::KindAlreadyRetired => "kindAlreadyRetired",
             Self::KindInactive => "kindInactive",
+            Self::NodeUnknown => "nodeUnknown",
             Self::NodeRetired => "nodeRetired",
-            Self::RetireUnknownNode => "retireUnknownNode",
+            Self::EdgeUnknown => "edgeUnknown",
             Self::EdgeRetired => "edgeRetired",
             Self::EndpointUnknown => "endpointUnknown",
             Self::EndpointRetired => "endpointRetired",
-            Self::EndpointsChanged => "endpointsChanged",
-            Self::RetireUnknownEdge => "retireUnknownEdge",
             Self::ClaimNodeUnknown => "claimNodeUnknown",
             Self::ClaimNodeRetired => "claimNodeRetired",
-            Self::ClaimIdUsed => "claimIdUsed",
             Self::ExpiryNotFuture => "expiryNotFuture",
             Self::NodeHeld => "nodeHeld",
             Self::ClaimUnknown => "claimUnknown",
@@ -175,22 +162,19 @@ impl KindAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KindRow {
     pub event_id: u64,
-    pub kind: UserKind,
+    pub kind: Kind,
     pub action: KindAction,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeEntry {
-    Labeled {
-        kind: UserKind,
-        value: Option<String>,
-    },
+    Labeled { kind: Kind, value: Option<String> },
     Retired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EdgeEntry {
-    Linked { kind: UserKind },
+    Linked { kind: Kind },
     Retired,
 }
 
@@ -212,24 +196,24 @@ impl ClaimStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeRow {
     pub event_id: u64,
-    pub node: String,
+    pub node: u64,
     pub entry: NodeEntry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdgeRow {
     pub event_id: u64,
-    pub edge: String,
-    pub src: String,
-    pub dst: String,
+    pub edge: u64,
+    pub src: u64,
+    pub dst: u64,
     pub entry: EdgeEntry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimRow {
     pub event_id: u64,
-    pub claim: String,
-    pub node: String,
+    pub claim: u64,
+    pub node: u64,
     pub holder: String,
     pub status: ClaimStatus,
     pub expires_at: i64,
@@ -299,6 +283,20 @@ fn decode_u32(bs: &[u8]) -> Option<(u32, &[u8])> {
     }
 }
 
+fn encode_u64(n: u64) -> Vec<u8> {
+    n.to_le_bytes().to_vec()
+}
+
+fn decode_u64(bs: &[u8]) -> Option<(u64, &[u8])> {
+    if bs.len() < 8 {
+        None
+    } else {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&bs[..8]);
+        Some((u64::from_le_bytes(raw), &bs[8..]))
+    }
+}
+
 fn encode_i64(n: i64) -> Vec<u8> {
     n.to_le_bytes().to_vec()
 }
@@ -353,12 +351,6 @@ fn decode_opt_string(bs: &[u8]) -> Option<(Option<String>, &[u8])> {
     }
 }
 
-fn decode_kind(bs: &[u8]) -> Option<(UserKind, &[u8])> {
-    let (name, rest) = decode_string(bs)?;
-    let kind = UserKind::parse(&name)?;
-    Some((kind, rest))
-}
-
 pub fn encode_record(record: &Record) -> Vec<u8> {
     match record {
         Record::Genesis => vec![0x10],
@@ -368,175 +360,170 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
 
 fn encode_op(op: &Op) -> Vec<u8> {
     match op {
-        Op::AddKind { kind } => {
-            let mut out = vec![0x11];
-            out.extend(encode_string(kind.name()));
-            out
-        }
-        Op::RetireKind { kind } => {
-            let mut out = vec![0x12];
-            out.extend(encode_string(kind.name()));
+        Op::AddKind { kind } => tagged_string(0x11, kind.name()),
+        Op::RetireKind { kind } => tagged_string(0x12, kind.name()),
+        Op::CreateNode { kind, value } => {
+            let mut out = tagged_string(0x13, kind.name());
+            out.extend(encode_opt_string(value));
             out
         }
         Op::LabelNode { node, kind, value } => {
-            let mut out = vec![0x13];
-            out.extend(encode_string(node));
+            let mut out = vec![0x14];
+            out.extend(encode_u64(*node));
             out.extend(encode_string(kind.name()));
             out.extend(encode_opt_string(value));
             out
         }
-        Op::RetireNode { node } => {
-            let mut out = vec![0x14];
-            out.extend(encode_string(node));
-            out
-        }
-        Op::LinkEdge {
-            edge,
-            src,
-            dst,
-            kind,
-        } => {
-            let mut out = vec![0x15];
-            out.extend(encode_string(edge));
-            out.extend(encode_string(src));
-            out.extend(encode_string(dst));
+        Op::RetireNode { node } => tagged_u64(0x15, *node),
+        Op::CreateEdge { src, dst, kind } => {
+            let mut out = vec![0x16];
+            out.extend(encode_u64(*src));
+            out.extend(encode_u64(*dst));
             out.extend(encode_string(kind.name()));
             out
         }
-        Op::RetireEdge { edge, src, dst } => {
-            let mut out = vec![0x16];
-            out.extend(encode_string(edge));
-            out.extend(encode_string(src));
-            out.extend(encode_string(dst));
+        Op::LabelEdge { edge, kind } => {
+            let mut out = tagged_u64(0x17, *edge);
+            out.extend(encode_string(kind.name()));
             out
         }
+        Op::RetireEdge { edge } => tagged_u64(0x18, *edge),
         Op::AcquireClaim {
             node,
             holder,
             expires_at,
-            claim,
-        } => {
-            let mut out = vec![0x17];
-            out.extend(encode_string(node));
-            out.extend(encode_string(holder));
-            out.extend(encode_i64(*expires_at));
-            out.extend(encode_string(claim));
-            out
-        }
-        Op::RetireClaim { claim } => {
-            let mut out = vec![0x18];
-            out.extend(encode_string(claim));
-            out
-        }
+        } => tagged_claim(0x19, *node, holder, *expires_at),
+        Op::RetireClaim { claim } => tagged_u64(0x1A, *claim),
         Op::TransferClaim {
             old,
             holder,
             expires_at,
-            new,
-        } => {
-            let mut out = vec![0x19];
-            out.extend(encode_string(old));
-            out.extend(encode_string(holder));
-            out.extend(encode_i64(*expires_at));
-            out.extend(encode_string(new));
-            out
-        }
+        } => tagged_claim(0x1B, *old, holder, *expires_at),
     }
+}
+
+fn tagged_string(tag: u8, text: &str) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend(encode_string(text));
+    out
+}
+
+fn tagged_u64(tag: u8, id: u64) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend(encode_u64(id));
+    out
+}
+
+fn tagged_claim(tag: u8, id: u64, holder: &str, expires_at: i64) -> Vec<u8> {
+    let mut out = tagged_u64(tag, id);
+    out.extend(encode_string(holder));
+    out.extend(encode_i64(expires_at));
+    out
 }
 
 fn decode_body(tag: u8, rest: &[u8]) -> Option<(Record, &[u8])> {
     match tag {
         0x10 => Some((Record::Genesis, rest)),
-        0x11 => decode_add_kind(rest),
-        0x12 => decode_retire_kind(rest),
-        0x13 => decode_label_node(rest),
-        0x14 => decode_retire_node(rest),
-        0x15 => decode_link_edge(rest),
-        0x16 => decode_retire_edge(rest),
-        0x17 => decode_acquire_claim(rest),
-        0x18 => decode_retire_claim(rest),
-        0x19 => decode_transfer_claim(rest),
+        0x11 => decode_kind_op(rest, |kind| Op::AddKind { kind }),
+        0x12 => decode_kind_op(rest, |kind| Op::RetireKind { kind }),
+        0x13 => decode_create_node(rest),
+        0x14 => decode_label_node(rest),
+        0x15 => decode_u64_op(rest, |node| Op::RetireNode { node }),
+        0x16 => decode_create_edge(rest),
+        0x17 => decode_label_edge(rest),
+        0x18 => decode_u64_op(rest, |edge| Op::RetireEdge { edge }),
+        0x19 => decode_acquire_claim(rest),
+        0x1A => decode_u64_op(rest, |claim| Op::RetireClaim { claim }),
+        0x1B => decode_transfer_claim(rest),
         _ => None,
     }
 }
 
-fn decode_add_kind(rest: &[u8]) -> Option<(Record, &[u8])> {
-    let (kind, tail) = decode_kind(rest)?;
-    Some((Record::Op(Op::AddKind { kind }), tail))
+fn decode_kind_op(rest: &[u8], wrap: fn(Kind) -> Op) -> Option<(Record, &[u8])> {
+    let (name, tail) = decode_string(rest)?;
+    Some((Record::Op(wrap(Kind(name))), tail))
 }
 
-fn decode_retire_kind(rest: &[u8]) -> Option<(Record, &[u8])> {
-    let (kind, tail) = decode_kind(rest)?;
-    Some((Record::Op(Op::RetireKind { kind }), tail))
+fn decode_u64_op(rest: &[u8], wrap: fn(u64) -> Op) -> Option<(Record, &[u8])> {
+    let (id, tail) = decode_u64(rest)?;
+    Some((Record::Op(wrap(id)), tail))
 }
 
-fn decode_label_node(rest: &[u8]) -> Option<(Record, &[u8])> {
-    let (node, after_node) = decode_string(rest)?;
-    let (kind, after_kind) = decode_kind(after_node)?;
+fn decode_create_node(rest: &[u8]) -> Option<(Record, &[u8])> {
+    let (name, after_kind) = decode_string(rest)?;
     let (value, tail) = decode_opt_string(after_kind)?;
-    Some((Record::Op(Op::LabelNode { node, kind, value }), tail))
-}
-
-fn decode_retire_node(rest: &[u8]) -> Option<(Record, &[u8])> {
-    let (node, tail) = decode_string(rest)?;
-    Some((Record::Op(Op::RetireNode { node }), tail))
-}
-
-fn decode_link_edge(rest: &[u8]) -> Option<(Record, &[u8])> {
-    let (edge, after_edge) = decode_string(rest)?;
-    let (src, after_src) = decode_string(after_edge)?;
-    let (dst, after_dst) = decode_string(after_src)?;
-    let (kind, tail) = decode_kind(after_dst)?;
     Some((
-        Record::Op(Op::LinkEdge {
-            edge,
-            src,
-            dst,
-            kind,
+        Record::Op(Op::CreateNode {
+            kind: Kind(name),
+            value,
         }),
         tail,
     ))
 }
 
-fn decode_retire_edge(rest: &[u8]) -> Option<(Record, &[u8])> {
-    let (edge, after_edge) = decode_string(rest)?;
-    let (src, after_src) = decode_string(after_edge)?;
-    let (dst, tail) = decode_string(after_src)?;
-    Some((Record::Op(Op::RetireEdge { edge, src, dst }), tail))
+fn decode_label_node(rest: &[u8]) -> Option<(Record, &[u8])> {
+    let (node, after_node) = decode_u64(rest)?;
+    let (name, after_kind) = decode_string(after_node)?;
+    let (value, tail) = decode_opt_string(after_kind)?;
+    Some((
+        Record::Op(Op::LabelNode {
+            node,
+            kind: Kind(name),
+            value,
+        }),
+        tail,
+    ))
+}
+
+fn decode_create_edge(rest: &[u8]) -> Option<(Record, &[u8])> {
+    let (src, after_src) = decode_u64(rest)?;
+    let (dst, after_dst) = decode_u64(after_src)?;
+    let (name, tail) = decode_string(after_dst)?;
+    Some((
+        Record::Op(Op::CreateEdge {
+            src,
+            dst,
+            kind: Kind(name),
+        }),
+        tail,
+    ))
+}
+
+fn decode_label_edge(rest: &[u8]) -> Option<(Record, &[u8])> {
+    let (edge, after_edge) = decode_u64(rest)?;
+    let (name, tail) = decode_string(after_edge)?;
+    Some((
+        Record::Op(Op::LabelEdge {
+            edge,
+            kind: Kind(name),
+        }),
+        tail,
+    ))
 }
 
 fn decode_acquire_claim(rest: &[u8]) -> Option<(Record, &[u8])> {
-    let (node, after_node) = decode_string(rest)?;
+    let (node, after_node) = decode_u64(rest)?;
     let (holder, after_holder) = decode_string(after_node)?;
-    let (expires_at, after_exp) = decode_i64(after_holder)?;
-    let (claim, tail) = decode_string(after_exp)?;
+    let (expires_at, tail) = decode_i64(after_holder)?;
     Some((
         Record::Op(Op::AcquireClaim {
             node,
             holder,
             expires_at,
-            claim,
         }),
         tail,
     ))
 }
 
-fn decode_retire_claim(rest: &[u8]) -> Option<(Record, &[u8])> {
-    let (claim, tail) = decode_string(rest)?;
-    Some((Record::Op(Op::RetireClaim { claim }), tail))
-}
-
 fn decode_transfer_claim(rest: &[u8]) -> Option<(Record, &[u8])> {
-    let (old, after_old) = decode_string(rest)?;
+    let (old, after_old) = decode_u64(rest)?;
     let (holder, after_holder) = decode_string(after_old)?;
-    let (expires_at, after_exp) = decode_i64(after_holder)?;
-    let (new, tail) = decode_string(after_exp)?;
+    let (expires_at, tail) = decode_i64(after_holder)?;
     Some((
         Record::Op(Op::TransferClaim {
             old,
             holder,
             expires_at,
-            new,
         }),
         tail,
     ))
@@ -565,87 +552,78 @@ fn value_size(v: &Option<String>) -> usize {
 pub fn op_size(op: &Op) -> usize {
     match op {
         Op::AddKind { kind } | Op::RetireKind { kind } => 1 + text_size(kind.name()),
-        Op::LabelNode { node, kind, value } => {
-            1 + text_size(node) + text_size(kind.name()) + value_size(value)
+        Op::CreateNode { kind, value } => 1 + text_size(kind.name()) + value_size(value),
+        Op::LabelNode { kind, value, .. } => 1 + 8 + text_size(kind.name()) + value_size(value),
+        Op::RetireNode { .. } | Op::RetireEdge { .. } | Op::RetireClaim { .. } => 1 + 8,
+        Op::CreateEdge { kind, .. } => 1 + 8 + 8 + text_size(kind.name()),
+        Op::LabelEdge { kind, .. } => 1 + 8 + text_size(kind.name()),
+        Op::AcquireClaim { holder, .. } | Op::TransferClaim { holder, .. } => {
+            1 + 8 + text_size(holder) + 8
         }
-        Op::RetireNode { node } => 1 + text_size(node),
-        Op::LinkEdge {
-            edge,
-            src,
-            dst,
-            kind,
-        } => 1 + text_size(edge) + text_size(src) + text_size(dst) + text_size(kind.name()),
-        Op::RetireEdge { edge, src, dst } => 1 + text_size(edge) + text_size(src) + text_size(dst),
-        Op::AcquireClaim {
-            node,
-            holder,
-            claim,
-            ..
-        } => 1 + text_size(node) + text_size(holder) + 8 + text_size(claim),
-        Op::RetireClaim { claim } => 1 + text_size(claim),
-        Op::TransferClaim {
-            old, holder, new, ..
-        } => 1 + text_size(old) + text_size(holder) + 8 + text_size(new),
     }
 }
 
-fn kind_known(kinds: &[KindRow], kind: &UserKind) -> bool {
+fn kind_known(kinds: &[KindRow], kind: &Kind) -> bool {
     kinds.iter().any(|r| r.kind == *kind)
 }
 
-fn kind_retired(kinds: &[KindRow], kind: &UserKind) -> bool {
+fn kind_retired(kinds: &[KindRow], kind: &Kind) -> bool {
     kinds
         .iter()
         .any(|r| r.kind == *kind && r.action == KindAction::Retire)
 }
 
-fn node_known(nodes: &[NodeRow], node: &str) -> bool {
+fn node_known(nodes: &[NodeRow], node: u64) -> bool {
     nodes.iter().any(|r| r.node == node)
 }
 
-fn node_retired(nodes: &[NodeRow], node: &str) -> bool {
+fn node_retired(nodes: &[NodeRow], node: u64) -> bool {
     nodes
         .iter()
         .any(|r| r.node == node && r.entry == NodeEntry::Retired)
 }
 
-fn edge_known(edges: &[EdgeRow], edge: &str) -> bool {
+fn edge_known(edges: &[EdgeRow], edge: u64) -> bool {
     edges.iter().any(|r| r.edge == edge)
 }
 
-fn edge_retired(edges: &[EdgeRow], edge: &str) -> bool {
+fn edge_retired(edges: &[EdgeRow], edge: u64) -> bool {
     edges
         .iter()
         .any(|r| r.edge == edge && r.entry == EdgeEntry::Retired)
 }
 
-fn endpoints_differ(edges: &[EdgeRow], edge: &str, src: &str, dst: &str) -> bool {
+fn edge_endpoints(edges: &[EdgeRow], edge: u64) -> Option<(u64, u64)> {
     edges
         .iter()
-        .any(|r| r.edge == edge && (r.src != src || r.dst != dst))
+        .find(|r| r.edge == edge)
+        .map(|r| (r.src, r.dst))
 }
 
-fn claim_known(claims: &[ClaimRow], claim: &str) -> bool {
-    claims.iter().any(|r| r.claim == claim)
+fn stored_endpoint_retired(state: &State, edge: u64) -> bool {
+    match edge_endpoints(&state.edges, edge) {
+        None => false,
+        Some((src, dst)) => node_retired(&state.nodes, src) || node_retired(&state.nodes, dst),
+    }
 }
 
-fn claim_retired(claims: &[ClaimRow], claim: &str) -> bool {
+fn claim_retired(claims: &[ClaimRow], claim: u64) -> bool {
     claims
         .iter()
         .any(|r| r.claim == claim && r.status == ClaimStatus::Retired)
 }
 
-fn lease_of<'a>(claims: &'a [ClaimRow], claim: &str) -> Option<&'a ClaimRow> {
+fn lease_of(claims: &[ClaimRow], claim: u64) -> Option<&ClaimRow> {
     claims
         .iter()
         .find(|r| r.claim == claim && r.status == ClaimStatus::Leased)
 }
 
-fn node_held(claims: &[ClaimRow], node: &str, ts: i64) -> bool {
+fn node_held(claims: &[ClaimRow], node: u64, ts: i64) -> bool {
     claims.iter().any(|r| {
         r.node == node
             && r.status == ClaimStatus::Leased
-            && !claim_retired(claims, &r.claim)
+            && !claim_retired(claims, r.claim)
             && ts < r.expires_at
     })
 }
@@ -667,6 +645,10 @@ fn limit_rules(state: &State, ts: i64, op: &Op) -> Vec<(RejectReason, bool)> {
     ]
 }
 
+fn kind_inactive(kinds: &[KindRow], kind: &Kind) -> bool {
+    !kind_known(kinds, kind) || kind_retired(kinds, kind)
+}
+
 fn kind_rules(kinds: &[KindRow], op: &Op) -> Vec<(RejectReason, bool)> {
     match op {
         Op::AddKind { kind } => vec![
@@ -677,99 +659,80 @@ fn kind_rules(kinds: &[KindRow], op: &Op) -> Vec<(RejectReason, bool)> {
             (RejectReason::KindUnknown, !kind_known(kinds, kind)),
             (RejectReason::KindAlreadyRetired, kind_retired(kinds, kind)),
         ],
-        Op::LabelNode { kind, .. } | Op::LinkEdge { kind, .. } => {
-            vec![(
-                RejectReason::KindInactive,
-                !kind_known(kinds, kind) || kind_retired(kinds, kind),
-            )]
+        Op::CreateNode { kind, .. }
+        | Op::LabelNode { kind, .. }
+        | Op::CreateEdge { kind, .. }
+        | Op::LabelEdge { kind, .. } => {
+            vec![(RejectReason::KindInactive, kind_inactive(kinds, kind))]
         }
         _ => Vec::new(),
     }
 }
 
-fn endpoint_rules(state: &State, edge: &str, src: &str, dst: &str) -> Vec<(RejectReason, bool)> {
-    vec![
-        (RejectReason::EdgeRetired, edge_retired(&state.edges, edge)),
-        (
-            RejectReason::EndpointUnknown,
-            !node_known(&state.nodes, src) || !node_known(&state.nodes, dst),
-        ),
-        (
-            RejectReason::EndpointRetired,
-            node_retired(&state.nodes, src) || node_retired(&state.nodes, dst),
-        ),
-        (
-            RejectReason::EndpointsChanged,
-            endpoints_differ(&state.edges, edge, src, dst),
-        ),
-    ]
-}
-
 fn graph_rules(state: &State, ts: i64, op: &Op) -> Vec<(RejectReason, bool)> {
     match op {
-        Op::AddKind { .. } | Op::RetireKind { .. } => Vec::new(),
-        Op::LabelNode { node, .. } => {
-            vec![(RejectReason::NodeRetired, node_retired(&state.nodes, node))]
-        }
-        Op::RetireNode { node } => vec![
-            (RejectReason::NodeRetired, node_retired(&state.nodes, node)),
+        Op::AddKind { .. } | Op::RetireKind { .. } | Op::CreateNode { .. } => Vec::new(),
+        Op::LabelNode { node, .. } | Op::RetireNode { node } => vec![
+            (RejectReason::NodeUnknown, !node_known(&state.nodes, *node)),
+            (RejectReason::NodeRetired, node_retired(&state.nodes, *node)),
+        ],
+        Op::CreateEdge { src, dst, .. } => vec![
             (
-                RejectReason::RetireUnknownNode,
-                !node_known(&state.nodes, node),
+                RejectReason::EndpointUnknown,
+                !node_known(&state.nodes, *src) || !node_known(&state.nodes, *dst),
+            ),
+            (
+                RejectReason::EndpointRetired,
+                node_retired(&state.nodes, *src) || node_retired(&state.nodes, *dst),
             ),
         ],
-        Op::LinkEdge { edge, src, dst, .. } => endpoint_rules(state, edge, src, dst),
-        Op::RetireEdge { edge, src, dst } => {
-            let mut rules = endpoint_rules(state, edge, src, dst);
-            rules.push((
-                RejectReason::RetireUnknownEdge,
-                !edge_known(&state.edges, edge),
-            ));
-            rules
-        }
+        Op::LabelEdge { edge, .. } => vec![
+            (RejectReason::EdgeUnknown, !edge_known(&state.edges, *edge)),
+            (RejectReason::EdgeRetired, edge_retired(&state.edges, *edge)),
+            (
+                RejectReason::EndpointRetired,
+                stored_endpoint_retired(state, *edge),
+            ),
+        ],
+        Op::RetireEdge { edge } => vec![
+            (RejectReason::EdgeUnknown, !edge_known(&state.edges, *edge)),
+            (RejectReason::EdgeRetired, edge_retired(&state.edges, *edge)),
+        ],
         Op::AcquireClaim {
-            node,
-            expires_at,
-            claim,
-            ..
+            node, expires_at, ..
         } => vec![
             (
                 RejectReason::ClaimNodeUnknown,
-                !node_known(&state.nodes, node),
+                !node_known(&state.nodes, *node),
             ),
             (
                 RejectReason::ClaimNodeRetired,
-                node_retired(&state.nodes, node),
+                node_retired(&state.nodes, *node),
             ),
-            (RejectReason::ClaimIdUsed, claim_known(&state.claims, claim)),
             (RejectReason::ExpiryNotFuture, *expires_at <= ts),
-            (RejectReason::NodeHeld, node_held(&state.claims, node, ts)),
+            (RejectReason::NodeHeld, node_held(&state.claims, *node, ts)),
         ],
-        Op::RetireClaim { claim } => match lease_of(&state.claims, claim) {
+        Op::RetireClaim { claim } => match lease_of(&state.claims, *claim) {
             None => vec![(RejectReason::ClaimUnknown, true)],
             Some(_) => vec![(
                 RejectReason::ClaimAlreadyRetired,
-                claim_retired(&state.claims, claim),
+                claim_retired(&state.claims, *claim),
             )],
         },
         Op::TransferClaim {
-            old,
-            expires_at,
-            new,
-            ..
-        } => match lease_of(&state.claims, old) {
+            old, expires_at, ..
+        } => match lease_of(&state.claims, *old) {
             None => vec![(RejectReason::ClaimUnknown, true)],
             Some(lease) => vec![
                 (
                     RejectReason::ClaimAlreadyRetired,
-                    claim_retired(&state.claims, old),
+                    claim_retired(&state.claims, *old),
                 ),
                 (
                     RejectReason::TransferNodeRetired,
-                    node_retired(&state.nodes, &lease.node),
+                    node_retired(&state.nodes, lease.node),
                 ),
                 (RejectReason::ClaimExpired, lease.expires_at <= ts),
-                (RejectReason::ClaimIdUsed, claim_known(&state.claims, new)),
                 (RejectReason::ExpiryNotFuture, *expires_at <= ts),
             ],
         },
@@ -786,8 +749,8 @@ pub fn check(state: &State, ts: i64, op: &Op) -> Option<RejectReason> {
 fn retired_row(id: u64, old: &ClaimRow) -> ClaimRow {
     ClaimRow {
         event_id: id,
-        claim: old.claim.clone(),
-        node: old.node.clone(),
+        claim: old.claim,
+        node: old.node,
         holder: old.holder.clone(),
         status: ClaimStatus::Retired,
         expires_at: old.expires_at,
@@ -822,9 +785,17 @@ fn apply_kinds(state: &mut State, id: u64, op: &Op) {
 fn apply_graph(state: &mut State, id: u64, op: &Op) {
     match op {
         Op::AddKind { .. } | Op::RetireKind { .. } => {}
+        Op::CreateNode { kind, value } => state.nodes.push(NodeRow {
+            event_id: id,
+            node: id,
+            entry: NodeEntry::Labeled {
+                kind: kind.clone(),
+                value: value.clone(),
+            },
+        }),
         Op::LabelNode { node, kind, value } => state.nodes.push(NodeRow {
             event_id: id,
-            node: node.clone(),
+            node: *node,
             entry: NodeEntry::Labeled {
                 kind: kind.clone(),
                 value: value.clone(),
@@ -832,43 +803,52 @@ fn apply_graph(state: &mut State, id: u64, op: &Op) {
         }),
         Op::RetireNode { node } => state.nodes.push(NodeRow {
             event_id: id,
-            node: node.clone(),
+            node: *node,
             entry: NodeEntry::Retired,
         }),
-        Op::LinkEdge {
-            edge,
-            src,
-            dst,
-            kind,
-        } => state.edges.push(EdgeRow {
+        Op::CreateEdge { src, dst, kind } => state.edges.push(EdgeRow {
             event_id: id,
-            edge: edge.clone(),
-            src: src.clone(),
-            dst: dst.clone(),
+            edge: id,
+            src: *src,
+            dst: *dst,
             entry: EdgeEntry::Linked { kind: kind.clone() },
         }),
-        Op::RetireEdge { edge, src, dst } => state.edges.push(EdgeRow {
-            event_id: id,
-            edge: edge.clone(),
-            src: src.clone(),
-            dst: dst.clone(),
-            entry: EdgeEntry::Retired,
-        }),
+        Op::LabelEdge { edge, kind } => {
+            if let Some((src, dst)) = edge_endpoints(&state.edges, *edge) {
+                state.edges.push(EdgeRow {
+                    event_id: id,
+                    edge: *edge,
+                    src,
+                    dst,
+                    entry: EdgeEntry::Linked { kind: kind.clone() },
+                });
+            }
+        }
+        Op::RetireEdge { edge } => {
+            if let Some((src, dst)) = edge_endpoints(&state.edges, *edge) {
+                state.edges.push(EdgeRow {
+                    event_id: id,
+                    edge: *edge,
+                    src,
+                    dst,
+                    entry: EdgeEntry::Retired,
+                });
+            }
+        }
         Op::AcquireClaim {
             node,
             holder,
             expires_at,
-            claim,
         } => state.claims.push(ClaimRow {
             event_id: id,
-            claim: claim.clone(),
-            node: node.clone(),
+            claim: id,
+            node: *node,
             holder: holder.clone(),
             status: ClaimStatus::Leased,
             expires_at: *expires_at,
         }),
         Op::RetireClaim { claim } => {
-            if let Some(old) = lease_of(&state.claims, claim).cloned() {
+            if let Some(old) = lease_of(&state.claims, *claim).cloned() {
                 state.claims.push(retired_row(id, &old));
             }
         }
@@ -876,13 +856,12 @@ fn apply_graph(state: &mut State, id: u64, op: &Op) {
             old,
             holder,
             expires_at,
-            new,
         } => {
-            if let Some(lease) = lease_of(&state.claims, old).cloned() {
+            if let Some(lease) = lease_of(&state.claims, *old).cloned() {
                 state.claims.push(retired_row(id, &lease));
                 state.claims.push(ClaimRow {
                     event_id: id,
-                    claim: new.clone(),
+                    claim: id,
                     node: lease.node,
                     holder: holder.clone(),
                     status: ClaimStatus::Leased,
@@ -1008,7 +987,7 @@ pub fn render_state(state: &State) -> Vec<String> {
         lines.push(format!(
             "node {} {} {}",
             r.event_id,
-            text_hex(&r.node),
+            r.node,
             render_node_entry(&r.entry)
         ));
     }
@@ -1016,9 +995,9 @@ pub fn render_state(state: &State) -> Vec<String> {
         lines.push(format!(
             "edge {} {} {} {} {}",
             r.event_id,
-            text_hex(&r.edge),
-            text_hex(&r.src),
-            text_hex(&r.dst),
+            r.edge,
+            r.src,
+            r.dst,
             render_edge_entry(&r.entry)
         ));
     }
@@ -1026,8 +1005,8 @@ pub fn render_state(state: &State) -> Vec<String> {
         lines.push(format!(
             "claim {} {} {} {} {} {}",
             r.event_id,
-            text_hex(&r.claim),
-            text_hex(&r.node),
+            r.claim,
+            r.node,
             text_hex(&r.holder),
             r.status.as_str(),
             r.expires_at
