@@ -6,7 +6,8 @@ mod oracle;
 
 use generators::{
     COVERAGE_MIN, LEAN_PAYLOAD_CEILING, PARITY_LOGS, SEED, coverage_logs, generate_corpus, genesis,
-    kind, op_event, parity_corpus, raw, sized_add_kind,
+    kind, op_event, option_marker_two_create_node, option_marker_two_label_node, parity_corpus,
+    raw, sized_add_kind,
 };
 use lean_runner::{assert_match, assert_match_batched, run_lean};
 use oracle::{
@@ -259,15 +260,8 @@ fn directed_claim_node_retired() {
     );
 }
 
-#[test]
-fn directed_option_tag_two_is_undecodable() {
-    let mut payload = encode_record(&Record::Op(Op::CreateNode {
-        kind: kind("person"),
-        value: None,
-    }));
-    let last = payload.len() - 1;
-    payload[last] = 2;
-    let log = vec![
+fn assert_option_tag_two_undecodable(payload: Vec<u8>, seq: u64) {
+    let mut log = vec![
         genesis(0),
         op_event(
             2,
@@ -276,10 +270,26 @@ fn directed_option_tag_two_is_undecodable() {
                 kind: kind("person"),
             },
         ),
-        raw(3, 2, payload),
     ];
+    if seq == 4 {
+        log.push(op_event(
+            3,
+            2,
+            Op::CreateNode {
+                kind: kind("person"),
+                value: None,
+            },
+        ));
+    }
+    log.push(raw(seq, seq as i64 - 1, payload));
     assert_match(std::slice::from_ref(&log));
-    assert_eq!(replay(&log).fault, Some((3, Fault::Undecodable)));
+    assert_eq!(replay(&log).fault, Some((seq, Fault::Undecodable)));
+}
+
+#[test]
+fn directed_option_tag_two_is_undecodable() {
+    assert_option_tag_two_undecodable(option_marker_two_create_node(), 3);
+    assert_option_tag_two_undecodable(option_marker_two_label_node(3), 4);
 }
 
 #[test]

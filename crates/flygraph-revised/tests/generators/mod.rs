@@ -254,23 +254,11 @@ fn weird_id(rng: &mut Rng, state: &State) -> u64 {
 }
 
 fn unused_kind(state: &State, i: usize) -> Kind {
-    kind(&format!("fresh{i}"))
-        .name()
-        .to_string()
-        .pipe_kind(state)
-}
-
-trait PipeKind {
-    fn pipe_kind(self, state: &State) -> Kind;
-}
-
-impl PipeKind for String {
-    fn pipe_kind(self, state: &State) -> Kind {
-        if kind_known(state, &Kind(self.clone())) {
-            Kind(format!("{self}x"))
-        } else {
-            Kind(self)
-        }
+    let name = format!("fresh{i}");
+    if kind_known(state, &Kind(name.clone())) {
+        Kind(format!("{name}x"))
+    } else {
+        Kind(name)
     }
 }
 
@@ -356,52 +344,88 @@ fn valid_acquire(rng: &mut Rng, state: &State, ts: i64) -> Option<Op> {
     }
 }
 
+fn fallback_valid(rng: &mut Rng, state: &State, ts: i64) -> Op {
+    if let Some(op) = valid_label_node(rng, state) {
+        op
+    } else if let Some(op) = valid_create_node(rng, state) {
+        op
+    } else if let Some(op) = valid_create_edge(rng, state) {
+        op
+    } else if let Some(op) = valid_acquire(rng, state, ts) {
+        op
+    } else {
+        valid_add_kind(rng, state)
+    }
+}
+
+fn valid_label_edge(rng: &mut Rng, state: &State) -> Option<Op> {
+    let edges = live_edges(state);
+    let kinds = live_kinds(state);
+    if edges.is_empty() || kinds.is_empty() {
+        None
+    } else {
+        Some(Op::LabelEdge {
+            edge: pick_u64(rng, &edges, 0),
+            kind: pick_kind_from(rng, &kinds),
+        })
+    }
+}
+
 fn valid_op(rng: &mut Rng, state: &State, ts: i64) -> Op {
-    match rng.usize(11) {
+    match rng.usize(16) {
         0 => valid_add_kind(rng, state),
-        1 => live_kinds(state)
-            .first()
-            .cloned()
-            .map(|k| Op::RetireKind { kind: k })
-            .unwrap_or_else(|| valid_add_kind(rng, state)),
-        2 => valid_create_node(rng, state).unwrap_or_else(|| valid_add_kind(rng, state)),
-        3 => valid_label_node(rng, state).unwrap_or_else(|| valid_add_kind(rng, state)),
-        4 => live_nodes(state)
-            .first()
-            .copied()
-            .map(|node| Op::RetireNode { node })
-            .unwrap_or_else(|| valid_add_kind(rng, state)),
-        5 => valid_create_edge(rng, state).unwrap_or_else(|| valid_add_kind(rng, state)),
-        6 => match (
-            live_edges(state).first().copied(),
-            live_kinds(state).first(),
-        ) {
-            (Some(edge), Some(k)) => Op::LabelEdge {
-                edge,
-                kind: k.clone(),
-            },
-            _ => valid_add_kind(rng, state),
-        },
-        7 => live_edges(state)
-            .first()
-            .copied()
-            .map(|edge| Op::RetireEdge { edge })
-            .unwrap_or_else(|| valid_add_kind(rng, state)),
-        8 => valid_acquire(rng, state, ts).unwrap_or_else(|| valid_add_kind(rng, state)),
-        9 => live_claims(state, ts)
-            .first()
-            .copied()
-            .map(|claim| Op::RetireClaim { claim })
-            .unwrap_or_else(|| valid_add_kind(rng, state)),
-        _ => live_claims(state, ts)
-            .first()
-            .copied()
-            .map(|old| Op::TransferClaim {
-                old,
-                holder: pick_holder(rng),
-                expires_at: ts + 8,
-            })
-            .unwrap_or_else(|| valid_add_kind(rng, state)),
+        1 => {
+            let kinds = live_kinds(state);
+            if kinds.is_empty() {
+                fallback_valid(rng, state, ts)
+            } else {
+                Op::RetireKind {
+                    kind: pick_kind_from(rng, &kinds),
+                }
+            }
+        }
+        2 | 3 => valid_create_node(rng, state).unwrap_or_else(|| fallback_valid(rng, state, ts)),
+        4 | 5 => valid_label_node(rng, state).unwrap_or_else(|| fallback_valid(rng, state, ts)),
+        6 => {
+            let nodes = live_nodes(state);
+            if nodes.is_empty() {
+                fallback_valid(rng, state, ts)
+            } else {
+                Op::RetireNode {
+                    node: pick_u64(rng, &nodes, 0),
+                }
+            }
+        }
+        7 | 8 => valid_create_edge(rng, state).unwrap_or_else(|| fallback_valid(rng, state, ts)),
+        9 | 10 => valid_label_edge(rng, state).unwrap_or_else(|| fallback_valid(rng, state, ts)),
+        11 => {
+            let edges = live_edges(state);
+            if edges.is_empty() {
+                fallback_valid(rng, state, ts)
+            } else {
+                Op::RetireEdge {
+                    edge: pick_u64(rng, &edges, 0),
+                }
+            }
+        }
+        12 | 13 => valid_acquire(rng, state, ts).unwrap_or_else(|| fallback_valid(rng, state, ts)),
+        14 | 15 => {
+            let claims = live_claims(state, ts);
+            if claims.is_empty() {
+                fallback_valid(rng, state, ts)
+            } else if rng.flag(2) {
+                Op::RetireClaim {
+                    claim: pick_u64(rng, &claims, 0),
+                }
+            } else {
+                Op::TransferClaim {
+                    old: pick_u64(rng, &claims, 0),
+                    holder: pick_holder(rng),
+                    expires_at: ts + 8,
+                }
+            }
+        }
+        _ => valid_label_edge(rng, state).unwrap_or_else(|| fallback_valid(rng, state, ts)),
     }
 }
 
@@ -483,58 +507,77 @@ fn break_kind(rng: &mut Rng, state: &State) -> Op {
 
 fn break_graph(rng: &mut Rng, state: &State, ts: i64) -> Op {
     let k = pick_kind_from(rng, &live_kinds(state));
-    match rng.usize(12) {
+    match rng.usize(20) {
         0 => Op::LabelNode {
             node: state.last_id() + 9,
             kind: k,
             value: None,
         },
-        1 => Op::RetireNode {
+        1 | 2 => Op::LabelNode {
+            node: pick_u64(rng, &retired_nodes(state), 0),
+            kind: k,
+            value: None,
+        },
+        3 => Op::RetireNode {
             node: pick_u64(rng, &retired_nodes(state), 0),
         },
-        2 => Op::CreateEdge {
+        4 => Op::CreateEdge {
             src: 0,
             dst: pick_u64(rng, &live_nodes(state), 1),
             kind: k,
         },
-        3 => Op::CreateEdge {
+        5 | 6 => Op::CreateEdge {
             src: pick_u64(rng, &retired_nodes(state), 0),
             dst: pick_u64(rng, &live_nodes(state), 1),
             kind: k,
         },
-        4 => Op::LabelEdge {
+        7 => Op::LabelEdge {
             edge: state.last_id() + 11,
-            kind: k,
+            kind: k.clone(),
         },
-        5 => Op::LabelEdge {
+        8 | 9 => Op::LabelEdge {
             edge: pick_u64(rng, &retired_edges(state), 0),
+            kind: k.clone(),
+        },
+        10 => Op::LabelEdge {
+            edge: pick_u64(rng, &live_edges(state), 0),
             kind: k,
         },
-        6 => Op::RetireEdge {
+        11 => Op::RetireEdge {
             edge: pick_u64(rng, &retired_edges(state), state.last_id() + 4),
         },
-        7 => Op::AcquireClaim {
+        12 => Op::AcquireClaim {
             node: state.last_id() + 13,
             holder: pick_holder(rng),
             expires_at: ts + 4,
         },
-        8 => Op::AcquireClaim {
+        13 => Op::AcquireClaim {
             node: pick_u64(rng, &retired_nodes(state), 0),
             holder: pick_holder(rng),
             expires_at: ts + 4,
         },
-        9 => Op::AcquireClaim {
-            node: pick_u64(rng, &live_nodes(state), 0),
+        14 | 15 => Op::AcquireClaim {
+            node: pick_u64(rng, &held_nodes(state, ts), 0),
+            holder: pick_holder(rng),
+            expires_at: ts + 8,
+        },
+        16 => Op::RetireClaim {
+            claim: pick_u64(rng, &retired_claims(state), 0),
+        },
+        17 => Op::TransferClaim {
+            old: pick_u64(rng, &retired_claims(state), 0),
+            holder: pick_holder(rng),
+            expires_at: ts + 8,
+        },
+        18 => Op::TransferClaim {
+            old: pick_u64(rng, &live_claims(state, ts), 0),
             holder: pick_holder(rng),
             expires_at: ts,
-        },
-        10 => Op::RetireClaim {
-            claim: pick_u64(rng, &retired_claims(state), 0),
         },
         _ => Op::TransferClaim {
             old: pick_u64(rng, &live_claims(state, ts), 0),
             holder: pick_holder(rng),
-            expires_at: ts,
+            expires_at: ts + 8,
         },
     }
 }
@@ -547,13 +590,35 @@ fn break_op(rng: &mut Rng, state: &State, ts: i64) -> Op {
     }
 }
 
-fn mutate_option_tag(payload: &mut [u8]) {
-    if payload.first() == Some(&0x13) && payload.len() > 6 {
-        let last = payload.len() - 1;
-        if payload[last] == 0 {
-            payload[last] = 2;
-        }
+fn stamp_option_tag_two(payload: &mut [u8], value: &str) {
+    if payload.len() < value.len() + 5 {
+        return;
     }
+    let idx = payload.len() - value.len() - 5;
+    if payload[idx] == 1 {
+        payload[idx] = 2;
+    }
+}
+
+pub fn option_marker_two_create_node() -> Vec<u8> {
+    let value = "ann";
+    let mut payload = encode_record(&Record::Op(Op::CreateNode {
+        kind: kind("person"),
+        value: Some(value.into()),
+    }));
+    stamp_option_tag_two(&mut payload, value);
+    payload
+}
+
+pub fn option_marker_two_label_node(node: u64) -> Vec<u8> {
+    let value = "ann";
+    let mut payload = encode_record(&Record::Op(Op::LabelNode {
+        node,
+        kind: kind("person"),
+        value: Some(value.into()),
+    }));
+    stamp_option_tag_two(&mut payload, value);
+    payload
 }
 
 fn bad_utf8_payload() -> Vec<u8> {
@@ -578,12 +643,11 @@ fn malformed_payload(rng: &mut Rng) -> Vec<u8> {
             payload
         }
         6 => {
-            let mut payload = encode_record(&Record::Op(Op::CreateNode {
-                kind: kind("person"),
-                value: None,
-            }));
-            mutate_option_tag(&mut payload);
-            payload
+            if rng.flag(2) {
+                option_marker_two_create_node()
+            } else {
+                option_marker_two_label_node(3)
+            }
         }
         _ => vec![0x10, 0x00],
     }
@@ -595,9 +659,50 @@ fn push_valid(rng: &mut Rng, log: &mut Vec<LogEvent>, state: &State) {
     log.push(op_event(seq, ts, valid_op(rng, state, ts)));
 }
 
+fn expired_claim(state: &State) -> Option<(u64, i64)> {
+    for row in &state.claims {
+        if row.status == crate::oracle::ClaimStatus::Leased
+            && !claim_retired(state, row.claim)
+            && row.expires_at > state.last_time()
+        {
+            return Some((row.claim, row.expires_at));
+        }
+    }
+    None
+}
+
 fn push_break(rng: &mut Rng, log: &mut Vec<LogEvent>, state: &State) {
-    let ts = next_time(rng, log);
     let seq = next_seq(log);
+    if rng.flag(5)
+        && let Some((claim, expires_at)) = expired_claim(state)
+    {
+        log.push(op_event(
+            seq,
+            expires_at,
+            Op::TransferClaim {
+                old: claim,
+                holder: pick_holder(rng),
+                expires_at: expires_at + 8,
+            },
+        ));
+        return;
+    }
+    let ts = next_time(rng, log);
+    let retired = retired_claims(state);
+    if rng.flag(3) && !retired.is_empty() {
+        let claim = pick_u64(rng, &retired, 0);
+        let op = if rng.flag(2) {
+            Op::RetireClaim { claim }
+        } else {
+            Op::TransferClaim {
+                old: claim,
+                holder: pick_holder(rng),
+                expires_at: ts + 8,
+            }
+        };
+        log.push(op_event(seq, ts, op));
+        return;
+    }
     log.push(op_event(seq, ts, break_op(rng, state, ts)));
 }
 
@@ -643,7 +748,7 @@ fn start_log(rng: &mut Rng) -> Vec<LogEvent> {
 
 pub fn generate_log(rng: &mut Rng) -> Vec<LogEvent> {
     let mut log = start_log(rng);
-    let steps = 1 + rng.usize(10);
+    let steps = 4 + rng.usize(12);
     for _ in 0..steps {
         let outcome = replay(&log);
         if outcome.fault.is_some() {
@@ -655,8 +760,8 @@ pub fn generate_log(rng: &mut Rng) -> Vec<LogEvent> {
         match outcome.state {
             None => log.push(genesis(0)),
             Some(state) => match rng.usize(10) {
-                0..=4 => push_valid(rng, &mut log, &state),
-                5..=7 => push_break(rng, &mut log, &state),
+                0..=5 => push_valid(rng, &mut log, &state),
+                6..=7 => push_break(rng, &mut log, &state),
                 8 => push_random(rng, &mut log, &state),
                 _ => push_faulty(rng, &mut log),
             },
@@ -907,7 +1012,6 @@ fn reject_graph_logs(i: usize) -> Vec<Vec<LogEvent>> {
 }
 
 fn reject_claim_logs(i: usize) -> Vec<Vec<LogEvent>> {
-    let k = kn(i);
     let h = hn(i);
     let mut claim_node_unknown = prefix_nodes(i);
     claim_node_unknown.push(op_event(
@@ -1020,7 +1124,6 @@ fn reject_claim_logs(i: usize) -> Vec<Vec<LogEvent>> {
             expires_at: t(i) + 50,
         },
     ));
-    let _ = k;
     vec![
         claim_node_unknown,
         claim_node_retired,
