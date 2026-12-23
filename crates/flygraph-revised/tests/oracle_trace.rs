@@ -7,7 +7,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use oracle::{
     ClaimStatus, Fault, LogEvent, Op, Outcome, Record, RejectReason, UserKind, encode_record,
@@ -283,19 +282,25 @@ fn lean_bin_fresh(bin: &Path, lean_dir: &Path) -> bool {
 fn lean_trace_bin() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_else(|e| panic!("{e:?}"))
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("flygraph-revised-lean-trace-{nanos}"));
+        let dir = std::env::temp_dir().join("flygraph-revised-lean-trace");
         fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e:?}"));
         let lean_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/lean");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("build.lock"))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        lock.lock().unwrap_or_else(|e| panic!("{e:?}"));
         let bin = dir.join("r8-trace");
-        if lean_bin_fresh(&bin, &lean_dir) {
+        let built = if lean_bin_fresh(&bin, &lean_dir) {
             bin
         } else {
             compile_lean_trace(&dir, &lean_dir)
-        }
+        };
+        lock.unlock().unwrap_or_else(|e| panic!("{e:?}"));
+        built
     })
 }
 
@@ -315,7 +320,7 @@ fn lean_input(logs: &[Vec<LogEvent>]) -> String {
     out
 }
 
-fn run_lean(logs: &[Vec<LogEvent>]) -> Vec<String> {
+fn run_lean_raw(input: &str) -> std::process::Output {
     let mut child = Command::new(lean_trace_bin())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -325,10 +330,14 @@ fn run_lean(logs: &[Vec<LogEvent>]) -> Vec<String> {
     {
         let mut stdin = child.stdin.take().unwrap_or_else(|| panic!("stdin"));
         stdin
-            .write_all(lean_input(logs).as_bytes())
+            .write_all(input.as_bytes())
             .unwrap_or_else(|e| panic!("{e:?}"));
     }
-    let output = child.wait_with_output().unwrap_or_else(|e| panic!("{e:?}"));
+    child.wait_with_output().unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn run_lean(logs: &[Vec<LogEvent>]) -> Vec<String> {
+    let output = run_lean_raw(&lean_input(logs));
     assert!(
         output.status.success(),
         "{}",
@@ -461,11 +470,6 @@ fn oracle_trace_replay_faults() {
         vec![add_kind(1, 0, "person")],
         vec![genesis(0), event(2, 1, Record::Genesis)],
         vec![genesis(10), add_kind(2, 5, "person")],
-        vec![
-            genesis(0),
-            add_kind(2, 1, "person"),
-            add_kind(3, 2, "person"),
-        ],
         vec![
             genesis(0),
             add_kind(2, 1, "person"),
@@ -613,12 +617,79 @@ fn oracle_trace_equal_times_and_label_unknown_node() {
     assert_match(&logs);
 }
 
+fn sized_kind_name(payload_len: usize) -> String {
+    "a".repeat(payload_len - 5)
+}
+
+fn add_kind_sized(sequence: u64, timestamp: i64, payload_len: usize) -> LogEvent {
+    add_kind(sequence, timestamp, &sized_kind_name(payload_len))
+}
+
 #[test]
 fn oracle_trace_too_large_payload_is_undecodable() {
     let payload = vec![0x11; oracle::MAX_PAYLOAD + 1];
     let log = vec![genesis(0), raw(2, 1, payload)];
     assert_match(std::slice::from_ref(&log));
     assert_eq!(replay(&log).fault, Some((2, Fault::Undecodable)));
+}
+
+#[test]
+fn oracle_max_payload_boundary() {
+    let valid = vec![genesis(0), add_kind_sized(2, 1, oracle::MAX_PAYLOAD)];
+    let over = vec![genesis(0), add_kind_sized(2, 1, oracle::MAX_PAYLOAD + 1)];
+    let valid_out = replay(&valid);
+    assert!(valid_out.fault.is_none());
+    let state = valid_out.state.expect("state");
+    assert_eq!(state.last_id(), 2);
+    assert_eq!(state.kinds.len(), 1);
+    assert_eq!(replay(&over).fault, Some((2, Fault::Undecodable)));
+    let over_raw = vec![genesis(0), raw(2, 1, vec![0x11; oracle::MAX_PAYLOAD + 1])];
+    assert_match(std::slice::from_ref(&over_raw));
+}
+
+#[test]
+fn oracle_trace_large_valid_payload_within_ceiling() {
+    let log = vec![genesis(0), add_kind_sized(2, 1, 100_000)];
+    assert_match(std::slice::from_ref(&log));
+    let outcome = replay(&log);
+    assert!(outcome.fault.is_none());
+}
+
+#[test]
+fn lean_runner_refuses_payload_above_ceiling() {
+    let log = vec![genesis(0), add_kind_sized(2, 1, 200_001)];
+    let output = run_lean_raw(&lean_input(std::slice::from_ref(&log)));
+    assert!(!output.status.success());
+}
+
+#[test]
+fn lean_runner_rejects_malformed_input() {
+    let bad_count = run_lean_raw("nope\n");
+    assert!(!bad_count.status.success());
+    let bad_event = run_lean_raw("1\n1\nnot-an-event\n");
+    assert!(!bad_event.status.success());
+}
+
+#[test]
+fn oracle_trace_empty_and_missing_label_values() {
+    let logs = vec![
+        vec![
+            genesis(0),
+            add_kind(2, 1, "person"),
+            label_node(3, 2, "n1", "person", None),
+        ],
+        vec![
+            genesis(0),
+            add_kind(2, 1, "person"),
+            label_node(3, 2, "n1", "person", Some("")),
+        ],
+    ];
+    assert_match(&logs);
+    let none_lines = oracle::render_outcome(&replay(&logs[0]));
+    let empty_lines = oracle::render_outcome(&replay(&logs[1]));
+    assert!(none_lines.iter().any(|line| line.ends_with(" none")));
+    assert!(empty_lines.iter().any(|line| line.ends_with(" some:-")));
+    assert_ne!(none_lines, empty_lines);
 }
 
 #[test]

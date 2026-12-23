@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserKind {
@@ -962,8 +961,8 @@ fn text_hex(s: &str) -> String {
 
 fn render_value(v: &Option<String>) -> String {
     match v {
-        None => "-".into(),
-        Some(s) => text_hex(s),
+        None => "none".into(),
+        Some(s) => format!("some:{}", text_hex(s)),
     }
 }
 

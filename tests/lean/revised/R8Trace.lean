@@ -96,8 +96,8 @@ def renderStatus : ClaimStatus → String
   | .retired => "retired"
 
 def renderValue : Option String → String
-  | none => "-"
-  | some s => textHex s
+  | none => "none"
+  | some s => s!"some:{textHex s}"
 
 def renderNodeEntry : NodeEntry UserKind → String
   | .labeled k v => s!"labeled {textHex k.name} {renderValue v}"
@@ -131,6 +131,8 @@ def renderOutcome (o : Outcome) : List String :=
   | none => body ++ ["ok"]
   | some (q, r) => body ++ [s!"fault {q} {renderReason r}"]
 
+def leanPayloadCeiling : Nat := 200000
+
 def parseLogEvent (line : String) : Option LogEvent :=
   match line.splitOn " " with
   | [seq, ts, hex] =>
@@ -140,56 +142,80 @@ def parseLogEvent (line : String) : Option LogEvent :=
     | _, _, _ => none
   | _ => none
 
+def fail (msg : String) : IO α :=
+  throw (IO.userError msg)
+
+def requireCount (s : String) : IO Nat :=
+  match parseNat s.trimAscii.toString with
+  | some n => pure n
+  | none => fail "malformed count"
+
+def guardPayload (ev : LogEvent) : IO LogEvent :=
+  if ev.payload.length > maxPayload then
+    pure ev
+  else if ev.payload.length > leanPayloadCeiling then
+    fail "payload exceeds runner ceiling"
+  else
+    pure ev
+
+def requireEvent (line : String) : IO LogEvent :=
+  match parseLogEvent line.trimAscii.toString with
+  | some ev => guardPayload ev
+  | none => fail "malformed event"
+
 def readEvents (stdin : IO.FS.Stream) (n : Nat) (acc : List LogEvent) : IO (List LogEvent) := do
   match n with
   | 0 => pure acc.reverse
   | n + 1 =>
     let line ← stdin.getLine
-    match parseLogEvent line.trimAscii.toString with
-    | some ev => readEvents stdin n (ev :: acc)
-    | none => readEvents stdin n acc
+    let ev ← requireEvent line
+    readEvents stdin n (ev :: acc)
 
 def runCases (stdin : IO.FS.Stream) (n : Nat) : IO Unit := do
   match n with
   | 0 => pure ()
   | n + 1 =>
     let countLine ← stdin.getLine
-    let count := (parseNat countLine.trimAscii.toString).getD 0
+    let count ← requireCount countLine
     let log ← readEvents stdin count []
     for line in renderOutcome (replay log) do
       IO.println line
     runCases stdin n
 
-def takeEvents (lines : List String) (n : Nat) (acc : List LogEvent) : List LogEvent × List String :=
+def takeEvents (lines : List String) (n : Nat) (acc : List LogEvent) : IO (List LogEvent × List String) := do
   match n with
-  | 0 => (acc.reverse, lines)
+  | 0 => pure (acc.reverse, lines)
   | n + 1 =>
     match lines with
-    | [] => (acc.reverse, [])
+    | [] => fail "malformed event"
     | line :: rest =>
-      match parseLogEvent line with
-      | some ev => takeEvents rest n (ev :: acc)
-      | none => takeEvents rest n acc
+      let ev ← requireEvent line
+      takeEvents rest n (ev :: acc)
 
 def runLines (lines : List String) (n : Nat) : IO Unit := do
   match n with
   | 0 => pure ()
   | n + 1 =>
     match lines with
-    | [] => pure ()
+    | [] => fail "malformed count"
     | countLine :: rest =>
-      let count := (parseNat countLine).getD 0
-      let (log, leftover) := takeEvents rest count []
+      let count ← requireCount countLine
+      let (log, leftover) ← takeEvents rest count []
       for line in renderOutcome (replay log) do
         IO.println line
       runLines leftover n
 
+def dropTrailingEmpty (lines : List String) : List String :=
+  match lines.reverse with
+  | "" :: rest => rest.reverse
+  | _ => lines
+
 def runText (text : String) : IO Unit := do
-  let lines := (text.splitOn "\n").map (fun line => line.trimAscii.toString)
+  let lines := dropTrailingEmpty ((text.splitOn "\n").map (fun line => line.trimAscii.toString))
   match lines with
-  | [] => pure ()
+  | [] => fail "malformed count"
   | countLine :: rest =>
-    let n := (parseNat countLine).getD 0
+    let n ← requireCount countLine
     runLines rest n
 
 end RevisedAlgebra
@@ -202,5 +228,5 @@ def main (args : List String) : IO Unit := do
   | [] =>
     let stdin ← IO.getStdin
     let line ← stdin.getLine
-    let n := (RevisedAlgebra.parseNat line.trimAscii.toString).getD 0
+    let n ← RevisedAlgebra.requireCount line
     RevisedAlgebra.runCases stdin n
