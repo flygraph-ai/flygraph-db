@@ -30,7 +30,7 @@ theorem mem_edges_from (s : Store) (h : Inv s) (n d : NodeId) (e : EdgeId) :
     obtain ⟨hs, hd⟩ := edge_endpoints_fixed s h b r hb hr he
     exact ⟨b, ⟨hb, ⟨hid, hs⟩, by rw [he]; exact live⟩, he, hd⟩
 
-private theorem edge_rows_newest_first (s : Store) (h : Reachable s) :
+theorem edge_rows_newest_first (s : Store) (h : Reachable s) :
     s.graph.edges.Pairwise fun newer older => older.eventId < newer.eventId := by
   induction h with
   | genesis t0 => exact .nil
