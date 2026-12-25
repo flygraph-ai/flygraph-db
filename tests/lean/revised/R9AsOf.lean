@@ -3,7 +3,7 @@ set_option linter.unusedSimpArgs false
 
 namespace RevisedAlgebra
 
-def upTo {L : Type} (s : State L) (q : EventId) : State L :=
+private def upTo {L : Type} (s : State L) (q : EventId) : State L :=
   { events := s.events.filter fun e => decide (e.id ≤ q)
     kinds := s.kinds.filter fun r => decide (r.eventId ≤ q)
     graph :=
@@ -14,7 +14,7 @@ def upTo {L : Type} (s : State L) (q : EventId) : State L :=
 def asOf {L : Type} (s : State L) (q : EventId) : Option (State L) :=
   if 1 ≤ q ∧ q ≤ s.lastId then some (upTo s q) else none
 
-theorem asOf_some_iff (s p : Store) (q : EventId) :
+private theorem asOf_some_iff (s p : Store) (q : EventId) :
     asOf s q = some p ↔ (1 ≤ q ∧ q ≤ s.lastId) ∧ p = upTo s q := by
   unfold asOf
   split
@@ -23,7 +23,7 @@ theorem asOf_some_iff (s p : Store) (q : EventId) :
   · rename_i h
     simp [h]
 
-theorem event_id_bound (s : Store) (h : Inv s) : ∀ e ∈ s.events, e.id ≤ s.lastId := by
+private theorem event_id_bound (s : Store) (h : Inv s) : ∀ e ∈ s.events, e.id ≤ s.lastId := by
   intro e he
   have hd := h.dense
   unfold EventsDense at hd
@@ -32,7 +32,7 @@ theorem event_id_bound (s : Store) (h : Inv s) : ∀ e ∈ s.events, e.id ≤ s.
   have hl := lastId_length s h.dense
   exact UInt64.le_iff_toNat_le.mpr (by omega)
 
-theorem upTo_last (s : Store) (h : Inv s) : upTo s s.lastId = s := by
+private theorem upTo_last (s : Store) (h : Inv s) : upTo s s.lastId = s := by
   have le {id : EventId} (b : id.toNat ≤ s.lastId.toNat) : id ≤ s.lastId :=
     UInt64.le_iff_toNat_le.mpr b
   have he : s.events.filter (fun e => decide (e.id ≤ s.lastId)) = s.events :=
@@ -51,14 +51,14 @@ theorem as_of_last (s : Store) (h : Inv s) : asOf s s.lastId = some s :=
   (asOf_some_iff _ _ _).mpr
     ⟨⟨UInt64.le_iff_toNat_le.mpr (lastId_pos s h), UInt64.le_refl _⟩, (upTo_last s h).symm⟩
 
-theorem filter_new_rows {α : Type} (f : α → EventId) (new old : List α) (id q : EventId)
+private theorem filter_new_rows {α : Type} (f : α → EventId) (new old : List α) (id q : EventId)
     (fresh : ∀ r ∈ new, f r = id) (before : ¬ id ≤ q) :
     (new ++ old).filter (fun r => decide (f r ≤ q)) = old.filter fun r => decide (f r ≤ q) := by
   rw [List.filter_append, List.filter_eq_nil_iff.mpr, List.nil_append]
   intro r hr
   simpa [fresh r hr] using before
 
-theorem step_keeps_past (s s' : Store) (ts : Timestamp) (op : Op KindName)
+private theorem step_keeps_past (s s' : Store) (ts : Timestamp) (op : Op KindName)
     (hs : step s ts op = .ok s') (q : EventId) (past : q ≤ s.lastId) : upTo s' q = upTo s q := by
   have next := nextId_toNat s ((step_ok_iff _ _ _ _).mp hs).1.idFree
   have before : ¬ s.lastId + 1 ≤ q := by
