@@ -318,6 +318,22 @@ theorem encodable_iff_decodes (r : Record) :
     decodeRecord (encodeRecord r) = some r ↔ recordSize r ≤ maxPayload ∧ r.inRange :=
   ⟨fun h => (encode_decode _ _ h).2, fun h => decode_encode r h.1 h.2⟩
 
+theorem tsFits_of_range (t : Timestamp) (low : minTime ≤ t) (high : t ≤ maxTime) :
+    tsFits t = true := by
+  simp only [tsFits, beq_iff_eq]
+  exact Int64.toInt_ofInt_of_le low (Int.lt_of_le_of_lt high (by decide))
+
+theorem inRange_of_expiryFits (o : Op KindName) (h : expiryFits o = true) :
+    (Record.op o).inRange := by
+  cases o with
+  | acquireClaim _ _ x =>
+    have := of_decide_eq_true h
+    exact tsFits_of_range x this.1 this.2
+  | transferClaim _ _ x =>
+    have := of_decide_eq_true h
+    exact tsFits_of_range x this.1 this.2
+  | _ => trivial
+
 theorem v1_payload_refused (w : GraphStoreSpec.WriteOp) :
     decodeRecord (GraphBridge.encodeGraphOp w) = none := by
   unfold decodeRecord

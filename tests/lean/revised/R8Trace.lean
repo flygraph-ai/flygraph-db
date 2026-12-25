@@ -84,8 +84,10 @@ def parseU64 (s : String) : Option UInt64 :=
 
 def renderReject : Reject → String
   | .tooLarge => "tooLarge"
+  | .expiryOutOfRange => "expiryOutOfRange"
   | .idsExhausted => "idsExhausted"
   | .clockRewind => "clockRewind"
+  | .clockTooFar => "clockTooFar"
   | .kindWasRetired => "kindWasRetired"
   | .kindExists => "kindExists"
   | .kindUnknown => "kindUnknown"
