@@ -26,7 +26,9 @@ def readOne (m : Option Store) (e : LogEvent) : Except Reason Store :=
   else
     match decodeRecord e.payload, m with
     | none, _ => .error .undecodable
-    | some .genesis, none => .ok (genesis e.timestamp.toInt)
+    | some .genesis, none =>
+      if e.timestamp.toInt ≤ maxClock then .ok (genesis e.timestamp.toInt)
+      else .error (.rejected .clockTooFar)
     | some .genesis, some _ => .error .repeatedGenesis
     | some (.op _), none => .error .missingGenesis
     | some (.op o), some s =>
@@ -51,6 +53,7 @@ def replay (log : List LogEvent) : Outcome := replayFrom none log
 inductive Good : Option Store → List LogEvent → Option Store → Prop where
   | nil (m) : Good m [] m
   | genesis (e rest m) (seq : e.seq = 1) (record : decodeRecord e.payload = some .genesis)
+      (ceiling : e.timestamp.toInt ≤ maxClock)
       (tail : Good (some (genesis e.timestamp.toInt)) rest m) : Good none (e :: rest) m
   | op (s e rest m o) (seq : e.seq = s.lastId + 1)
       (record : decodeRecord e.payload = some (.op o)) (valid : Valid s e.timestamp.toInt o)
@@ -68,22 +71,26 @@ def write (s : Store) (now : Timestamp) (op : Op KindName) : Except Reject (LogE
   | .ok s' => .ok (⟨s.lastId + 1, ts.toInt64, encodeRecord (.op op)⟩, s')
 
 inductive Written : List LogEvent → Store → Prop where
-  | start (t0) (range : tsFits t0 = true) : Written [firstEvent t0] (genesis t0)
-  | write (log s now op e s') (before : Written log s) (clock : tsFits now = true)
-      (range : (Record.op op).inRange) (accepted : write s now op = .ok (e, s')) :
+  | start (t0) (low : minTime ≤ t0) (ceiling : t0 ≤ maxClock) : Written [firstEvent t0] (genesis t0)
+  | write (log s now op e s') (before : Written log s)
+      (accepted : write s now op = .ok (e, s')) :
       Written (log ++ [e]) s'
 
 theorem readOne_ok_iff (m : Option Store) (e : LogEvent) (s' : Store) :
     readOne m e = .ok s' ↔
       e.seq = expectedSeq m ∧
-        ((m = none ∧ decodeRecord e.payload = some .genesis ∧ s' = genesis e.timestamp.toInt) ∨
+        ((m = none ∧ decodeRecord e.payload = some .genesis ∧ e.timestamp.toInt ≤ maxClock ∧
+            s' = genesis e.timestamp.toInt) ∨
           ∃ s o, m = some s ∧ decodeRecord e.payload = some (.op o) ∧
             Valid s e.timestamp.toInt o ∧ s' = apply s e.timestamp.toInt o) := by
   unfold readOne
   by_cases hq : e.seq = expectedSeq m
   · simp only [hq, ne_eq, not_true_eq_false, ite_false, true_and]
     rcases hd : decodeRecord e.payload with _ | (_ | o) <;> cases m with
-    | none => simp [eq_comm]
+    | none =>
+      first
+        | simp; done
+        | (by_cases hc : e.timestamp.toInt ≤ maxClock <;> simp [hc, eq_comm])
     | some s =>
       first
         | simp; done
@@ -116,14 +123,14 @@ theorem replay_succeeds_iff_good (m m' : Option Store) (log : List LogEvent) :
         rw [hr] at h
         have tail := (ih _).mp h
         obtain ⟨hq, h1 | ⟨s0, o, h1⟩⟩ := (readOne_ok_iff m e s).mp hr
-        · obtain ⟨rfl, hd, rfl⟩ := h1
-          exact .genesis _ _ _ hq hd tail
+        · obtain ⟨rfl, hd, hc, rfl⟩ := h1
+          exact .genesis _ _ _ hq hd hc tail
         · obtain ⟨rfl, hd, hv, rfl⟩ := h1
           exact .op _ _ _ _ _ hq hd hv tail
     · intro h
       cases h with
-      | genesis _ _ _ hq hd tail =>
-        have := (readOne_ok_iff none e _).mpr ⟨hq, .inl ⟨rfl, hd, rfl⟩⟩
+      | genesis _ _ _ hq hd hc tail =>
+        have := (readOne_ok_iff none e _).mpr ⟨hq, .inl ⟨rfl, hd, hc, rfl⟩⟩
         rw [this]; exact (ih _).mpr tail
       | op s _ _ _ o hq hd hv tail =>
         have := (readOne_ok_iff (some s) e _).mpr ⟨hq, .inr ⟨s, o, rfl, hd, hv, rfl⟩⟩
@@ -176,7 +183,7 @@ theorem good_events (m m' : Option Store) (log : List LogEvent) (h : Good m log 
         eventsOf m := by
   induction h with
   | nil m => simp
-  | genesis e rest m hq _ _ ih =>
+  | genesis e rest m hq _ _ _ ih =>
     rw [ih]; simp [genesis, hq, eventsOf]
   | op s e rest m o hq _ _ _ ih =>
     rw [ih]; simp [apply, hq, eventsOf]
@@ -185,7 +192,7 @@ theorem good_reachable (m m' : Option Store) (log : List LogEvent) (h : Good m l
     (∀ s, m = some s → Reachable s) → ∀ s, m' = some s → Reachable s := by
   induction h with
   | nil m => exact id
-  | genesis e rest m _ _ _ ih => exact fun _ => ih fun s hs => by cases hs; exact .genesis _
+  | genesis e rest m _ _ _ _ ih => exact fun _ => ih fun s hs => by cases hs; exact .genesis _
   | op s e rest m o _ _ hv _ ih =>
     exact fun hm => ih fun s1 hs => by
       cases hs
@@ -226,13 +233,19 @@ theorem replay_fault_position (log : List LogEvent) (m : Option Store) (q : Even
     rw [h4, expectedSeq, UInt64.toNat_add, hl]
     exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.succ_le_succ (hl ▸ hi.bounded)) top)
 
-theorem effective_fits (s : Store) (now : Timestamp) (h1 : tsFits s.lastTime = true)
-    (h2 : tsFits now = true) : tsFits (effectiveTime s now) = true := by
-  unfold effectiveTime; split <;> assumption
+theorem effective_not_before (s : Store) (now : Timestamp) :
+    s.lastTime ≤ effectiveTime s now := by
+  unfold effectiveTime
+  split
+  · assumption
+  · exact Int.le_refl _
+
+theorem valid_time_fits (s : Store) (ts : Timestamp) (op : Op KindName)
+    (low : minTime ≤ s.lastTime) (hv : Valid s ts op) : tsFits ts = true :=
+  tsFits_of_range ts (Int.le_trans low hv.clock) (Int.le_trans hv.ceiling (by decide))
 
 theorem write_then_read (s s' : Store) (now : Timestamp) (op : Op KindName) (e : LogEvent)
-    (last : tsFits s.lastTime = true) (clock : tsFits now = true)
-    (range : (Record.op op).inRange) (h : write s now op = .ok (e, s')) :
+    (low : minTime ≤ s.lastTime) (h : write s now op = .ok (e, s')) :
     decodeRecord e.payload = some (.op op) ∧ readOne (some s) e = .ok s' ∧
       e.timestamp.toInt = s'.lastTime ∧ e.seq = s'.lastId := by
   unfold write at h
@@ -243,8 +256,8 @@ theorem write_then_read (s s' : Store) (now : Timestamp) (op : Op KindName) (e :
     simp only [Except.ok.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
     obtain ⟨hv, rfl⟩ := (step_ok_iff _ _ _ _).mp hs
-    have hd := decode_encode (.op op) hv.fits range
-    have ht := ts_roundtrip _ (effective_fits s now last clock)
+    have hd := decode_encode (.op op) hv.fits (inRange_of_expiryFits op hv.expiry)
+    have ht := ts_roundtrip _ (valid_time_fits s _ op low hv)
     refine ⟨hd, ?_, ht, rfl⟩
     rw [readOne_ok_iff]
     refine ⟨rfl, .inr ⟨s, op, rfl, hd, ?_, ?_⟩⟩
@@ -310,40 +323,51 @@ theorem transfer_claim_id_is_seq (s s' : Store) (now : Timestamp) (o : ClaimId) 
       refine ⟨old, lease, ?_⟩
       simp only [apply, applyGraph, lease]
 
-theorem int64_fits (t : Int64) : tsFits t.toInt = true := by
-  simp [tsFits]
+theorem write_ok {s s' : Store} {now : Timestamp} {op : Op KindName} {e : LogEvent}
+    (accepted : write s now op = .ok (e, s')) :
+    Valid s (effectiveTime s now) op ∧ s' = apply s (effectiveTime s now) op := by
+  unfold write at accepted
+  simp only at accepted
+  split at accepted
+  · cases accepted
+  · rename_i s1 hs
+    simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
+    obtain ⟨_, rfl⟩ := accepted
+    exact (step_ok_iff _ _ _ _).mp hs
 
-theorem written_last_fits (log : List LogEvent) (s : Store) (h : Written log s) :
-    tsFits s.lastTime = true := by
+theorem written_time_bounds (log : List LogEvent) (s : Store) (h : Written log s) :
+    minTime ≤ s.lastTime ∧ s.lastTime ≤ maxClock := by
   induction h with
-  | start t0 range => exact range
-  | write log s now op e s' _ clock range accepted ih =>
-    have := (write_then_read s s' now op e ih clock range accepted).2.2.1
-    rw [← this]; exact int64_fits _
+  | start t0 low ceiling => exact ⟨low, ceiling⟩
+  | write log s now op e s' _ accepted ih =>
+    obtain ⟨hv, rfl⟩ := write_ok accepted
+    exact ⟨Int.le_trans ih.1 hv.clock, hv.ceiling⟩
 
 theorem written_replays (log : List LogEvent) (s : Store) (h : Written log s) :
     replay log = ⟨some s, none⟩ := by
   induction h with
-  | start t0 range =>
+  | start t0 low ceiling =>
     have hd := decode_encode .genesis (by decide) trivial
+    have ht := ts_roundtrip t0 (tsFits_of_range t0 low (Int.le_trans ceiling (by decide)))
     have : readOne none (firstEvent t0) = .ok (genesis t0) := by
       rw [readOne_ok_iff]
-      exact ⟨rfl, .inl ⟨rfl, hd, by simp only [firstEvent, ts_roundtrip t0 range]⟩⟩
+      exact ⟨rfl, .inl ⟨rfl, hd, by simp only [firstEvent, ht]; exact ceiling,
+        by simp only [firstEvent, ht]⟩⟩
     simp only [replay, replayFrom, this]
-  | write log s now op e s' before clock range accepted ih =>
-    have := (write_then_read s s' now op e (written_last_fits log s before) clock range accepted).2.1
+  | write log s now op e s' before accepted ih =>
+    have := (write_then_read s s' now op e (written_time_bounds log s before).1 accepted).2.1
     unfold replay at *
     rw [replay_append, ih]
     simp only [replayFrom, this]
 
 theorem read_is_write (s s' : Store) (e : LogEvent) (h : readOne (some s) e = .ok s') :
-    ∃ op, (Record.op op).inRange ∧ write s e.timestamp.toInt op = .ok (e, s') := by
+    ∃ op, write s e.timestamp.toInt op = .ok (e, s') := by
   obtain ⟨hq, h1 | ⟨s0, o, h1⟩⟩ := (readOne_ok_iff _ e s').mp h
   · cases h1.1
   · obtain ⟨hs, hd, hv, rfl⟩ := h1
     cases hs
     have he := encode_decode _ _ hd
-    refine ⟨o, he.2.2, ?_⟩
+    refine ⟨o, ?_⟩
     have ht : effectiveTime s e.timestamp.toInt = e.timestamp.toInt := by
       simp [effectiveTime, hv.clock]
     simp only [write, ht, (step_ok_iff _ _ _ _).mpr ⟨hv, rfl⟩, Except.ok.injEq, Prod.mk.injEq,
@@ -362,8 +386,8 @@ theorem written_extend (log rest : List LogEvent) (s s' : Store) (h : Written lo
     | error r => rw [ho] at hr; simp at hr
     | ok s1 =>
       rw [ho] at hr
-      obtain ⟨op, range, hw⟩ := read_is_write s s1 e ho
-      have := ih (log ++ [e]) s1 (.write log s _ op e s1 h (int64_fits _) range hw) hr
+      obtain ⟨op, hw⟩ := read_is_write s s1 e ho
+      have := ih (log ++ [e]) s1 (.write log s _ op e s1 h hw) hr
       simpa using this
 
 theorem written_iff_replays (log : List LogEvent) (s : Store) :
@@ -378,7 +402,7 @@ theorem written_iff_replays (log : List LogEvent) (s : Store) :
     | ok s1 =>
       rw [ho] at h
       obtain ⟨hq, h1 | ⟨s0, o, h1⟩⟩ := (readOne_ok_iff _ e s1).mp ho
-      · obtain ⟨_, hd, rfl⟩ := h1
+      · obtain ⟨_, hd, hc, rfl⟩ := h1
         have he := encode_decode _ _ hd
         have hfe : e = firstEvent e.timestamp.toInt := by
           rcases e with ⟨sq, tm, pl⟩
@@ -386,7 +410,7 @@ theorem written_iff_replays (log : List LogEvent) (s : Store) :
           refine ⟨?_, by simp⟩
           exact hq
         have := written_extend [firstEvent e.timestamp.toInt] rest _ s
-          (.start _ (int64_fits _)) h
+          (.start _ (Int64.le_toInt _) hc) h
         rw [← hfe] at this
         exact this
       · cases h1.1
@@ -411,19 +435,41 @@ theorem every_prefix_replays (before after : List LogEvent) (s : Store)
 
 theorem step_room {s s' : Store} {now : Timestamp} {op : Op KindName} {e : LogEvent}
     (accepted : write s now op = .ok (e, s')) : s.lastId.toNat < maxEventId := by
-  unfold write at accepted
-  simp only at accepted
-  split at accepted
-  · cases accepted
-  · rename_i s1 hs
-    exact ((step_ok_iff _ _ _ _).mp hs).1.idFree
+  exact (write_ok accepted).1.idFree
+
+theorem acquire_after_any_write (log : List LogEvent) (s : Store) (h : Written log s)
+    (now ttl : Timestamp) (n : NodeId) (holder : String) (clock : now ≤ maxClock)
+    (fits : opSize (.acquireClaim n holder (effectiveTime s now + ttl)) ≤ maxPayload)
+    (idFree : s.lastId.toNat < maxEventId) (live : NodeLive s.graph n)
+    (free : ∀ r, LiveLease s.graph (effectiveTime s now) r → r.node ≠ n)
+    (positive : 0 < ttl) (short : ttl ≤ maxTime - maxClock) :
+    ∃ e s', write s now (.acquireClaim n holder (effectiveTime s now + ttl)) = .ok (e, s') := by
+  have bounds := written_time_bounds log s h
+  have start := effective_not_before s now
+  have top : effectiveTime s now ≤ maxClock := by
+    unfold effectiveTime
+    split
+    · exact clock
+    · exact bounds.2
+  have low := Int.le_trans bounds.1 start
+  have future : effectiveTime s now < effectiveTime s now + ttl :=
+    Int.lt_add_of_pos_right _ positive
+  have high : effectiveTime s now + ttl ≤ maxTime := by
+    have := Int.add_le_add top short
+    rwa [show maxClock + (maxTime - maxClock) = maxTime by decide] at this
+  have hv : Valid s (effectiveTime s now) (.acquireClaim n holder (effectiveTime s now + ttl)) :=
+    { fits, idFree, clock := start, ceiling := top
+      expiry := decide_eq_true ⟨Int.le_trans low (Int.le_of_lt future), high⟩
+      rule := .acquireClaim _ _ _ live future free }
+  simp only [write, (step_ok_iff _ _ _ _).mpr ⟨hv, rfl⟩]
+  exact ⟨_, _, rfl⟩
 
 def appendExpected (log : List LogEvent) (seq : UInt64) (e : LogEvent) : Option (List LogEvent) :=
   if log.length + 1 = seq.toNat then some (log ++ [e]) else none
 
 theorem expected_append_safe (log more log' : List LogEvent) (s s' : Store) (now : Timestamp)
-    (op : Op KindName) (e : LogEvent) (before : Written log s) (clock : tsFits now = true)
-    (range : (Record.op op).inRange) (accepted : write s now op = .ok (e, s'))
+    (op : Op KindName) (e : LogEvent) (before : Written log s)
+    (accepted : write s now op = .ok (e, s'))
     (appended : appendExpected (log ++ more) (s.lastId + 1) e = some log') :
     Written log' s' := by
   have hl := (replay_ids_and_times log s (written_replays log s before)).2.2
@@ -436,7 +482,7 @@ theorem expected_append_safe (log more log' : List LogEvent) (s s' : Store) (now
     subst this
     simp only [List.append_nil, Option.some.injEq] at appended
     subst appended
-    exact .write log s now op e s' before clock range accepted
+    exact .write log s now op e s' before accepted
   · cases appended
 
 def readOneFacts (m : Option (Store × Facts KindName)) (e : LogEvent) :
@@ -445,7 +491,9 @@ def readOneFacts (m : Option (Store × Facts KindName)) (e : LogEvent) :
   else
     match decodeRecord e.payload, m with
     | none, _ => .error .undecodable
-    | some .genesis, none => .ok (genesis e.timestamp.toInt, emptyFacts)
+    | some .genesis, none =>
+      if e.timestamp.toInt ≤ maxClock then .ok (genesis e.timestamp.toInt, emptyFacts)
+      else .error (.rejected .clockTooFar)
     | some .genesis, some _ => .error .repeatedGenesis
     | some (.op _), none => .error .missingGenesis
     | some (.op o), some (s, f) =>
@@ -461,7 +509,12 @@ theorem readOneFacts_eq (m : Option Store) (e : LogEvent) (h : ∀ s, m = some s
   by_cases hq : e.seq = expectedSeq m
   · simp only [hq, ne_eq, not_true_eq_false, ite_false]
     rcases decodeRecord e.payload with _ | (_ | o) <;> cases m with
-    | none => first | rfl | exact congrArg Except.ok (by rw [facts_genesis])
+    | none =>
+      first
+        | rfl
+        | (by_cases hc : e.timestamp.toInt ≤ maxClock
+           · simp only [Option.map_none, hc, ite_true, Except.map, facts_genesis]
+           · simp only [Option.map_none, hc, ite_false, Except.map])
     | some s =>
       first
         | rfl
@@ -508,7 +561,7 @@ theorem replayFacts_eq (m : Option Store) (log : List LogEvent)
       refine ih (some s) fun s1 hs => ?_
       cases hs
       obtain ⟨_, h1 | ⟨s0, o, h1⟩⟩ := (readOne_ok_iff m e s).mp hr
-      · rw [h1.2.2]; exact genesis_inv _
+      · rw [h1.2.2.2]; exact genesis_inv _
       · obtain ⟨hs0, _, hv, hs1⟩ := h1
         exact step_inv s0 s _ o (h s0 hs0) ((step_ok_iff _ _ _ _).mpr ⟨hv, hs1⟩)
 

@@ -25,8 +25,10 @@ inductive Op (L : Type) where
 
 inductive Reject where
   | tooLarge
+  | expiryOutOfRange
   | idsExhausted
   | clockRewind
+  | clockTooFar
   | kindWasRetired
   | kindExists
   | kindUnknown
@@ -181,6 +183,14 @@ def genesisPayloadBytes : Nat := 1
 def maxPayload : Nat :=
   frameLimit - frameCountBytes - (recordHeaderBytes + genesisPayloadBytes) - recordHeaderBytes
 def maxEventId : Nat := 2 ^ 63 - 1
+def minTime : Timestamp := -9223372036854775808
+def maxTime : Timestamp := 9223372036854775807
+def maxClock : Timestamp := 4611686018427387904
+
+def expiryFits {L : Type} : Op L → Bool
+  | .acquireClaim _ _ x => decide (minTime ≤ x ∧ x ≤ maxTime)
+  | .transferClaim _ _ x => decide (minTime ≤ x ∧ x ≤ maxTime)
+  | _ => true
 
 def textSize (s : String) : Nat := 4 + s.utf8ByteSize
 
@@ -209,8 +219,10 @@ def firstBroken : Rules → Option Reject
 
 def limitRules (s : State KindName) (ts : Timestamp) (op : Op KindName) : Rules :=
   [(.tooLarge, decide (maxPayload < opSize op)),
+   (.expiryOutOfRange, !expiryFits op),
    (.idsExhausted, decide (maxEventId ≤ s.lastId.toNat)),
-   (.clockRewind, decide (ts < s.lastTime))]
+   (.clockRewind, decide (ts < s.lastTime)),
+   (.clockTooFar, decide (maxClock < ts))]
 
 def kindRules {L : Type} [DecidableEq L] (kinds : List (KindRow L)) : Op L → Rules
   | .addKind k => [(.kindWasRetired, kindRetired kinds k), (.kindExists, kindKnown kinds k)]
@@ -374,8 +386,10 @@ inductive ValidRule (s : State KindName) (ts : Timestamp) : Op KindName → Prop
 
 structure Valid (s : State KindName) (ts : Timestamp) (op : Op KindName) : Prop where
   fits : opSize op ≤ maxPayload
+  expiry : expiryFits op = true
   idFree : s.lastId.toNat < maxEventId
   clock : s.lastTime ≤ ts
+  ceiling : ts ≤ maxClock
   rule : ValidRule s ts op
 
 theorem maxPayload_value : maxPayload = 16777171 := by decide
@@ -497,7 +511,8 @@ theorem edgeEndpoints_of_listed {L : Type} {g : Graph L} {e : EdgeId} (h : EdgeL
 theorem check_none_iff_valid (s : State KindName) (ts : Timestamp) (op : Op KindName) :
     check s ts op = none ↔ Valid s ts op := by
   have split : check s ts op = none ↔
-      (opSize op ≤ maxPayload ∧ s.lastId.toNat < maxEventId ∧ s.lastTime ≤ ts) ∧
+      (opSize op ≤ maxPayload ∧ expiryFits op = true ∧ s.lastId.toNat < maxEventId ∧
+        s.lastTime ≤ ts ∧ ts ≤ maxClock) ∧
       ((∀ p ∈ kindRules s.kinds op, p.2 = false) ∧ ∀ p ∈ graphRules s.graph ts op, p.2 = false) := by
     unfold check rules
     rw [firstBroken_none]
@@ -615,7 +630,8 @@ theorem check_none_iff_valid (s : State KindName) (ts : Timestamp) (op : Op Kind
           | transferClaim _ _ _ old' hl' h1 h2 h3 h4 =>
             rw [hl] at hl'; cases hl'; exact ⟨by simp, h1, h2, h3, h4⟩
   rw [split, rule]
-  exact ⟨fun ⟨⟨a, b, c⟩, d⟩ => ⟨a, b, c, d⟩, fun ⟨a, b, c, d⟩ => ⟨⟨a, b, c⟩, d⟩⟩
+  exact ⟨fun ⟨⟨a, b, c, d, e⟩, f⟩ => ⟨a, b, c, d, e, f⟩,
+    fun ⟨a, b, c, d, e, f⟩ => ⟨⟨a, b, c, d, e⟩, f⟩⟩
 
 theorem step_ok_iff (s s' : State KindName) (ts : Timestamp) (op : Op KindName) :
     step s ts op = .ok s' ↔ Valid s ts op ∧ s' = apply s ts op := by
@@ -1249,8 +1265,8 @@ theorem activeKinds_iff (s : State KindName) (h : Inv s) (k : KindName) :
 
 theorem any_fresh_kind_accepted (s : State KindName) (ts : Timestamp) (k : KindName)
     (fits : opSize (.addKind k) ≤ maxPayload) (idFree : s.lastId.toNat < maxEventId)
-    (clock : s.lastTime ≤ ts) (fresh : ¬ KindListed s.kinds k) :
+    (clock : s.lastTime ≤ ts) (ceiling : ts ≤ maxClock) (fresh : ¬ KindListed s.kinds k) :
     step s ts (.addKind k) = .ok (apply s ts (.addKind k)) :=
-  (step_ok_iff _ _ _ _).mpr ⟨⟨fits, idFree, clock, .addKind k fresh⟩, rfl⟩
+  (step_ok_iff _ _ _ _).mpr ⟨⟨fits, rfl, idFree, clock, ceiling, .addKind k fresh⟩, rfl⟩
 
 end RevisedAlgebra
